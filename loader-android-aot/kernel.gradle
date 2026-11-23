@@ -1,0 +1,482 @@
+// Init script scoped to the writable kernel snapshot. Both changes are part of
+// the javac tasks, so every consumer (including D8) sees the same patched bytes.
+import groovy.json.JsonSlurper
+import java.nio.charset.StandardCharsets
+import java.util.zip.ZipFile
+import org.objectweb.asm.ClassReader
+import org.objectweb.asm.ClassWriter
+import org.objectweb.asm.Opcodes
+import org.objectweb.asm.commons.ClassRemapper
+import org.objectweb.asm.commons.SimpleRemapper
+import org.objectweb.asm.tree.*
+import java.security.MessageDigest
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+initscript {
+    repositories { mavenCentral() }
+    dependencies { classpath 'org.ow2.asm:asm-tree:9.9' }
+    dependencies { classpath 'org.ow2.asm:asm-commons:9.9' }
+}
+
+class KernelPatches implements Opcodes {
+    static final String GAME = 'com/shatteredpixel/shatteredpixeldungeon/'
+    static final String HOST = 'dev/spdmaker/android/AndroidHost'
+    static final String GDX_ACTIVITY = 'com/badlogic/gdx/backends/android/AndroidApplication'
+    static final String FILES_DESC = '(Lcom/badlogic/gdx/Files$FileType;Ljava/lang/String;)V'
+    private static final String MIXIN_CALLBACK = 'org/spongepowered/asm/mixin/injection/callback/'
+    private static final Map<String, String> CALLBACKS = ['CallbackInfo', 'CallbackInfoReturnable',
+            'Cancellable', 'CancellationException'].collectEntries { name ->
+        [(MIXIN_CALLBACK + name): 'dev/spdmaker/android/callback/' + name]
+    }
+
+    static ClassNode parse(byte[] bytes) {
+        def node = new ClassNode()
+        new ClassReader(bytes).accept(node, 0)
+        return node
+    }
+
+    static byte[] encode(ClassNode node) {
+        // Rebuild the constant pool: discarded build-time annotations shouldn't
+        // even leave stale Mixin class names in D8's inputs. No new branches.
+        def writer = new ClassWriter(0)
+        node.accept(writer)
+        return writer.toByteArray()
+    }
+
+    private static byte[] portable(ClassNode node) {
+        // ClassRemapper covers descriptors, stack frames and local variable tables.
+        def writer = new ClassWriter(0)
+        node.accept(new ClassRemapper(writer, new SimpleRemapper(CALLBACKS)))
+        byte[] bytes = writer.toByteArray()
+        String pool = new String(bytes, StandardCharsets.ISO_8859_1)
+        for (String prefix : ['org/spongepowered/asm/', 'org/objectweb/asm/', 'com/llamalad7/mixinextras/', 'net/fabricmc/']) {
+            if (pool.contains(prefix)) throw new GradleException("${node.name} still requires PC runtime: $prefix")
+        }
+        return bytes
+    }
+
+    static void callbacks(File source, File output) {
+        new ZipFile(source).withCloseable { jar ->
+            CALLBACKS.each { original, relocated ->
+                def entry = jar.getEntry(original + '.class')
+                if (entry == null) throw new GradleException("Missing Mixin callback class: $original")
+                def node = parse(jar.getInputStream(entry).withCloseable { it.bytes })
+                // Static methods generate injector descriptors using ASM. Only the instance ABI runs on ART.
+                node.methods.removeIf { method -> (method.access & ACC_STATIC) != 0 && method.name != '<clinit>' }
+                def target = new File(output, relocated + '.class')
+                target.parentFile.mkdirs()
+                target.bytes = portable(node)
+            }
+            def license = new File(output, 'META-INF/LICENSE-Mixin-Callbacks.txt')
+            license.parentFile.mkdirs()
+            license.bytes = jar.getInputStream(jar.getEntry('LICENSE.txt')).withCloseable { it.bytes }
+        }
+    }
+
+    static void weave(File compiled, File gameJar, File woven, Map targets) {
+        new ZipFile(gameJar).withCloseable { jar ->
+            for (String name in (targets.mixin + targets.asm).unique()) {
+                String path = name + '.class'
+                def androidClass = new File(compiled, path)
+                def entry = jar.getEntry(path)
+                if (!entry || !jar.getInputStream(entry).withCloseable { Arrays.equals(it.bytes, androidClass.bytes) }) {
+                    throw new GradleException("AOT base mismatch for $name: use a Phase 0 jar built from the pinned commit with the same JDK")
+                }
+                def node = parse(new File(woven, path).bytes)
+                if (node.name != name) throw new GradleException("Wrong exported class at $path: ${node.name}")
+                boolean merged = false
+                // Mixin annotates merged handlers with the originating mixin.
+                // Keep their implementations, not these transformer annotations.
+                for (def member in [node] + node.methods + node.fields) {
+                    for (def annotations in [member.visibleAnnotations, member.invisibleAnnotations]) {
+                        annotations?.removeIf { ann ->
+                            if (ann.desc == 'Lorg/spongepowered/asm/mixin/transformer/meta/MixinMerged;') {
+                                int index = ann.values.indexOf('mixin')
+                                if (index < 0 || !ann.values[index + 1].startsWith('dev.spdmaker.bridge.mixin.')) {
+                                    throw new GradleException("Unexpected mixin origin on $name: ${ann.values}")
+                                }
+                                merged = true
+                            }
+                            ann.desc.startsWith('Lorg/spongepowered/asm/') || ann.desc.startsWith('Lcom/llamalad7/mixinextras/')
+                        }
+                    }
+                }
+                if (targets.mixin.contains(name) && !merged) throw new GradleException("No shared bridge handler woven into $name")
+                androidClass.bytes = portable(node)
+            }
+        }
+    }
+
+    static void hook(File compiled) {
+        def host = parse(new File(compiled, HOST + '.class').bytes)
+        [start: '(Landroid/app/Activity;)V', configureFiles: FILES_DESC,
+         preferenceName: '(Ljava/lang/String;)Ljava/lang/String;'].each { name, desc ->
+            int required = ACC_PUBLIC | ACC_STATIC
+            if (!host.methods.any { it.name == name && it.desc == desc && (it.access & required) == required }) {
+                throw new GradleException("Missing public static AndroidHost.$name$desc")
+            }
+        }
+        def file = new File(compiled, GAME + 'android/AndroidLauncher.class')
+        def node = parse(file.bytes)
+        def method = node.methods.find { it.name == 'onCreate' && it.desc == '(Landroid/os/Bundle;)V' }
+        if (!method) throw new GradleException('AndroidLauncher.onCreate(Bundle) not found')
+        def insns = method.instructions
+        def counts = [start: 0, files: 0, preferences: 0]
+        for (def i in insns.toArray()) {
+            if (!(i instanceof MethodInsnNode)) continue
+            if (i.opcode == INVOKESPECIAL && i.owner == GDX_ACTIVITY && i.name == 'onCreate' && i.desc == method.desc) {
+                // Outside the first-launch guard: validate the instance again on recreation.
+                def start = new InsnList()
+                start.add(new VarInsnNode(ALOAD, 0))
+                start.add(new MethodInsnNode(INVOKESTATIC, HOST, 'start', '(Landroid/app/Activity;)V', false))
+                insns.insert(i, start)
+                counts.start++
+            } else if (i.opcode == INVOKESTATIC && i.owner == 'com/watabou/utils/FileUtils' &&
+                    i.name == 'setDefaultFileProperties' && i.desc == FILES_DESC) {
+                i.owner = HOST
+                i.name = 'configureFiles'
+                counts.files++
+            } else if (i.opcode == INVOKEVIRTUAL && i.owner == GDX_ACTIVITY && i.name == 'getPreferences' &&
+                    i.desc == '(Ljava/lang/String;)Lcom/badlogic/gdx/Preferences;' &&
+                    i.previous instanceof LdcInsnNode && i.previous.cst == 'ShatteredPixelDungeon') {
+                insns.insertBefore(i, new MethodInsnNode(INVOKESTATIC, HOST, 'preferenceName', '(Ljava/lang/String;)Ljava/lang/String;', false))
+                counts.preferences++
+            }
+        }
+        if (counts != [start: 1, files: 1, preferences: 1]) throw new GradleException("Android host hook drift: $counts")
+        file.bytes = encode(node)
+    }
+}
+
+/** The APK and its dynamic runtime never both define a game class. */
+abstract class Tier3Partition extends DefaultTask {
+    @Classpath abstract ListProperty<RegularFile> getJars()
+    @Classpath abstract ListProperty<Directory> getDirectories()
+    @Classpath abstract ConfigurableFileCollection getTools()
+    @InputFile abstract RegularFileProperty getD8Jar()
+    @InputFile abstract RegularFileProperty getAndroidJar()
+    @InputFile abstract RegularFileProperty getDesugarJar()
+    @OutputFile abstract RegularFileProperty getApkClasses()
+    @OutputDirectory abstract DirectoryProperty getAssets()
+
+    private static boolean game(String path) {
+        if (path.startsWith('com/shatteredpixel/shatteredpixeldungeon/android/')) {
+            return path.matches('.*(/AndroidLauncher|/AndroidPlatformSupport|/AndroidBackupHandler)(\\$.*)?\\.class')
+        }
+        return path.startsWith('com/shatteredpixel/shatteredpixeldungeon/') || path.startsWith('com/watabou/') ||
+                path.startsWith('dev/spdmaker/bridge/') ||
+                (path.startsWith('dev/spdmaker/mp/') && !path.startsWith('dev/spdmaker/mp/protocol/')) ||
+                path.matches('dev/spdmaker/android/(GameActivity|AndroidHost)(\\$.*)?\\.class')
+    }
+
+    @TaskAction void partition() {
+        File dir = new File(assets.get().asFile, 'spd-tier3')
+        dir.mkdirs()
+        File apk = apkClasses.get().asFile
+        apk.parentFile.mkdirs()
+        File program = new File(dir, 'game.jar')
+        Set<String> names = new HashSet<>()
+        ZipOutputStream parent = new ZipOutputStream(new FileOutputStream(apk))
+        ZipOutputStream child = new ZipOutputStream(new FileOutputStream(program))
+        try {
+            Closure accept = { String path, byte[] bytes ->
+                if (!path.endsWith('.class') || path.startsWith('META-INF/') || path.endsWith('/module-info.class') || path == 'module-info.class') return
+                if (!names.add(path)) throw new GradleException("Duplicate pre-DEX class: $path")
+                Tier3Partition.entry(Tier3Partition.game(path) ? child : parent, path, bytes)
+            }
+            for (RegularFile jar : jars.get()) {
+                new ZipFile(jar.asFile).withCloseable { file ->
+                    file.entries().each { e -> if (!e.directory && e.name.endsWith('.class')) accept(e.name, file.getInputStream(e).withCloseable { it.bytes }) }
+                }
+            }
+            for (Directory directory : directories.get()) {
+                if (!directory.asFile.isDirectory()) continue
+                directory.asFile.eachFileRecurse(groovy.io.FileType.FILES) { file ->
+                    if (file.name.endsWith('.class')) accept(directory.asFile.toPath().relativize(file.toPath()).toString().replace(File.separator, '/'), file.bytes)
+                }
+            }
+        } finally {
+            try { child.close() } finally { parent.close() }
+        }
+        ['dev/spdmaker/android/GameActivity.class', 'dev/spdmaker/android/AndroidHost.class',
+         'dev/spdmaker/bridge/ui/PlatformHostBridge.class',
+         'com/shatteredpixel/shatteredpixeldungeon/ShatteredPixelDungeon.class', 'com/watabou/noosa/Game.class'].each {
+            if (!names.contains(it)) throw new GradleException("Missing dynamic runtime class: $it")
+        }
+        ['androidx/activity/result/ActivityResultRegistry.class', 'dev/spdmaker/android/InstanceStore.class',
+         'dev/spdmaker/android/Tier3Runtime.class'].each {
+            if (!names.contains(it) || Tier3Partition.game(it)) throw new GradleException("Missing APK-side host class: $it")
+        }
+        // Include exactly the parent classes D8/Mixin may need for hierarchy analysis,
+        // plus name-only entries for the entire parent to enforce class ownership.
+        File cp = new File(dir, 'parent.jar')
+        new ZipOutputStream(new FileOutputStream(cp)).withCloseable { out ->
+            new ZipFile(apk).withCloseable { file ->
+                file.entries().each { e ->
+                    Tier3Partition.entry(out, e.name, file.getInputStream(e).withCloseable { it.bytes })
+                }
+            }
+            Tier3Partition.entry(out, 'spd-parent-classes.txt', names.findAll { !Tier3Partition.game(it) }.sort().join('\n').getBytes('UTF-8'))
+        }
+        File android = new File(dir, 'android.jar')
+        new ZipOutputStream(new FileOutputStream(android)).withCloseable { out ->
+            new ZipFile(androidJar.get().asFile).withCloseable { zip ->
+                zip.entries().each { e ->
+                    if (!e.directory && e.name.endsWith('.class')) Tier3Partition.entry(out, e.name, zip.getInputStream(e).withCloseable { it.bytes })
+                }
+            }
+        }
+        File config = new File(dir, 'desugar.json')
+        new ZipFile(desugarJar.get().asFile).withCloseable { zip ->
+            config.bytes = zip.getInputStream(zip.getEntry('META-INF/desugar/d8/desugar.json')).withCloseable { it.bytes }
+        }
+        File baseline = new File(dir, 'baseline.zip')
+        Tier3Partition.runD8(d8Jar.get().asFile, androidJar.get().asFile,
+                ['--desugared-lib', config.path, '--classpath', cp.path], baseline, [program.path])
+
+        File compilerClasses = new File(temporaryDir, 'compiler-classes.jar')
+        Set<String> entries = new HashSet<>()
+        Map<String, byte[]> metadata = [:]
+        new ZipOutputStream(new FileOutputStream(compilerClasses)).withCloseable { out ->
+            tools.files.sort { it.name }.each { input ->
+                if (input.isDirectory()) {
+                    input.eachFileRecurse(groovy.io.FileType.FILES) { file ->
+                        Tier3Partition.entry(out, input.toPath().relativize(file.toPath()).toString().replace(File.separator, '/'), file.bytes)
+                    }
+                } else new ZipFile(input).withCloseable { zip ->
+                    zip.entries().each { e ->
+                        if (e.directory) return
+                        String n = e.name
+                        if (n.startsWith('org/spongepowered/asm/util/logging/MessageRouter')) return
+                        if (n.endsWith('.class') && !n.startsWith('META-INF/') && !n.endsWith('module-info.class') &&
+                                !n.startsWith('org/spongepowered/tools/') && !n.startsWith('org/spongepowered/asm/service/mojang/') && !n.startsWith('org/spongepowered/asm/launch/MixinTweaker')) {
+                            if (!entries.add(n)) throw new GradleException("Duplicate compiler class: $n")
+                            byte[] bytes = zip.getInputStream(e).withCloseable { it.bytes }
+                            if (n == 'org/spongepowered/asm/util/JavaVersion.class') bytes = Tier3Partition.mixinJavaVersion(bytes)
+                            if (n == 'org/spongepowered/asm/util/asm/ASM.class') bytes = Tier3Partition.mixinAsmVersion(bytes)
+                            if (n.startsWith('org/spongepowered/asm/mixin/')) bytes = Tier3Partition.mixinDiagnostics(bytes)
+                            if (n.startsWith('org/spongepowered/asm/mixin/injection/callback/')) metadata[n] = bytes
+                            Tier3Partition.entry(out, n, bytes)
+                        } else if ((n.startsWith('META-INF/services/com.android.tools.r8.') || n.startsWith('com/android/tools/r8/') || n.startsWith('org/spongepowered/') || n == 'r8-version.properties' || n == 'resources/new_api_database.ser') && !n.endsWith('.class')) {
+                            metadata[n] = zip.getInputStream(e).withCloseable { it.bytes }
+                        } else if (n.toUpperCase(Locale.ROOT).contains('LICENSE') || n.toUpperCase(Locale.ROOT).contains('NOTICE')) {
+                            metadata["META-INF/licenses/${input.name}/${n.substring(n.lastIndexOf('/') + 1)}".toString()] = zip.getInputStream(e).withCloseable { it.bytes }
+                        }
+                    }
+                }
+            }
+        }
+        File toolDex = new File(temporaryDir, 'compiler.zip')
+        Tier3Partition.runD8(d8Jar.get().asFile, androidJar.get().asFile,
+                ['--desugared-lib', config.path], toolDex, [compilerClasses.path])
+        metadata['META-INF/services/org.spongepowered.asm.service.IMixinService'] = 'dev.spdmaker.android.compiler.OfflineService\n'.getBytes('UTF-8')
+        metadata['META-INF/services/org.spongepowered.asm.service.IGlobalPropertyService'] = 'dev.spdmaker.android.compiler.OfflineProperties\n'.getBytes('UTF-8')
+        new ZipOutputStream(new FileOutputStream(new File(dir, 'compiler.jar'))).withCloseable { out ->
+            new ZipFile(toolDex).withCloseable { zip ->
+                zip.entries().each { e -> if (e.name.endsWith('.dex')) Tier3Partition.entry(out, e.name, zip.getInputStream(e).withCloseable { it.bytes }) }
+            }
+            metadata.each { name, bytes -> Tier3Partition.entry(out, name, bytes) }
+        }
+        MessageDigest hash = MessageDigest.getInstance('SHA-256')
+        Map<String, String> sums = new TreeMap<>()
+        for (String name : ['android.jar', 'baseline.zip', 'compiler.jar', 'desugar.json', 'game.jar', 'parent.jar']) {
+            File asset = new File(dir, name)
+            MessageDigest item = MessageDigest.getInstance('SHA-256')
+            asset.withInputStream { inStream ->
+                byte[] bytes = new byte[32768]
+                int count
+                while ((count = inStream.read(bytes)) != -1) item.update(bytes, 0, count)
+            }
+            sums[name] = item.digest().encodeHex().toString()
+            hash.update((name + ':' + sums[name] + '\n').getBytes('UTF-8'))
+        }
+        new File(dir, 'pin.txt').text = hash.digest().encodeHex().toString()
+        new File(dir, 'checksums.txt').setText(sums.collect { name, sum -> "$name:$sum\n" }.join(''), 'UTF-8')
+    }
+
+    private static byte[] mixinJavaVersion(byte[] bytes) {
+        // Mixin tests JVM compatibility against java.version. ART does not run
+        // any input class files; ASM here reads and emits Java 11 class files.
+        def node = KernelPatches.parse(bytes)
+        def method = node.methods.find { it.name == 'resolveCurrentVersion' && it.desc == '()D' }
+        if (method == null) throw new GradleException('Pinned Mixin JavaVersion ABI changed')
+        method.instructions.clear()
+        method.tryCatchBlocks.clear()
+        method.localVariables?.clear()
+        method.instructions.add(new LdcInsnNode(11.0d))
+        method.instructions.add(new InsnNode(Opcodes.DRETURN))
+        method.maxStack = 2
+        method.maxLocals = 0
+        return KernelPatches.encode(node)
+    }
+
+    private static byte[] mixinAsmVersion(byte[] bytes) {
+        // Dex reflection does not preserve class-file field order. Mixin's scan
+        // stops at ACC_PUBLIC, which ART can return before the version constants.
+        def node = KernelPatches.parse(bytes)
+        def method = node.methods.find { it.name == 'detectVersion' && it.desc == '()I' }
+        def sentinel = method?.instructions?.find { it instanceof LdcInsnNode && it.cst == 'ACC_PUBLIC' }
+        if (sentinel == null) throw new GradleException('Pinned Mixin ASM detection changed')
+        sentinel.cst = '' // Scan the entire bundled Opcodes interface.
+        return KernelPatches.encode(node)
+    }
+
+    private static byte[] mixinDiagnostics(byte[] bytes) {
+        // Runtime Mixin uses the desktop annotation processor's diagnostic API.
+        // Keep the messages and severity, without loading javax.tools on ART.
+        String router = 'org/spongepowered/asm/util/logging/MessageRouter'
+        String messager = 'javax/annotation/processing/Messager'
+        String kind = 'javax/tools/Diagnostic$Kind'
+        def node = KernelPatches.parse(bytes)
+        boolean changed = false
+        node.methods.each { method ->
+            method.instructions.toArray().each { insn ->
+                if (insn instanceof MethodInsnNode && insn.owner == router) {
+                    if (insn.name != 'getMessager' || insn.desc != "()L${messager};") {
+                        throw new GradleException('Pinned Mixin diagnostic router ABI changed')
+                    }
+                    method.instructions.remove(insn)
+                    changed = true
+                } else if (insn instanceof FieldInsnNode && insn.owner == kind) {
+                    if (insn.opcode != Opcodes.GETSTATIC || insn.desc != "L${kind};") {
+                        throw new GradleException('Pinned Mixin diagnostic kind ABI changed')
+                    }
+                    method.instructions.set(insn, new LdcInsnNode(insn.name))
+                    changed = true
+                } else if (insn instanceof MethodInsnNode && insn.owner == messager) {
+                    if (insn.name != 'printMessage' || insn.desc != "(L${kind};Ljava/lang/CharSequence;)V") {
+                        throw new GradleException('Pinned Mixin diagnostic message ABI changed')
+                    }
+                    method.instructions.set(insn, new MethodInsnNode(Opcodes.INVOKESTATIC,
+                            'dev/spdmaker/android/compiler/OfflineService', 'diagnostic',
+                            '(Ljava/lang/String;Ljava/lang/CharSequence;)V', false))
+                    changed = true
+                }
+            }
+        }
+        return changed ? KernelPatches.encode(node) : bytes
+    }
+
+    private static void runD8(File d8, File android, List<String> options, File output, List<String> inputs) {
+        List<String> args = [new File(System.getProperty('java.home'), 'bin/java').path, '-Xmx1536m', '-cp', d8.path,
+                'com.android.tools.r8.D8', '--debug', '--min-api', '28', '--thread-count', '2', '--lib', android.path,
+                '--output', output.path] + options + inputs
+        if (new ProcessBuilder(args).inheritIO().start().waitFor() != 0) throw new GradleException("D8 could not build $output")
+    }
+
+    private static void entry(ZipOutputStream out, String name, byte[] content) {
+        ZipEntry e = new ZipEntry(name)
+        e.time = 0L
+        out.putNextEntry(e)
+        out.write(content)
+        out.closeEntry()
+    }
+}
+
+// AGP 9.2.0 can omit D8's RecordTag, needed by Cobalt below Android 35.
+// Apply the maintenance fix only to the staged kernel build (b/504996348).
+gradle.rootProject { root ->
+    root.buildscript.configurations.classpath.resolutionStrategy.force 'com.android.tools.build:gradle:9.2.1'
+    root.buildscript.repositories.mavenCentral()
+}
+
+gradle.beforeProject { p ->
+    if (p.path in [':core', ':SPD-classes']) {
+        p.pluginManager.withPlugin('java-library') {
+            def weavePlan = p.file(p.property('kernelWeavePlan'))
+            def targets = new JsonSlurper().parse(weavePlan)[p.name]
+            if (targets == null) throw new GradleException("Missing AOT weave plan for ${p.path}")
+            if (p.path == ':core') {
+                // javac can see the interfaces added to Bundle and other SPD-classes types.
+                p.dependencies.add('compileOnly', p.files(p.property('kernelRuntime')))
+            }
+            p.tasks.named('compileJava', JavaCompile) {
+                def woven = p.file(p.property('kernelWoven'))
+                def game = p.file(p.property('kernelGame'))
+                inputs.dir(woven)
+                inputs.file(game)
+                inputs.file(weavePlan)
+                // On changes we need fresh, pristine javac outputs, never the
+                // already-woven classes from an earlier incremental compile.
+                options.incremental = false
+                doLast { KernelPatches.weave(destinationDirectory.get().asFile, game, woven, targets) }
+            }
+        }
+    } else if (p.path == ':android') {
+        p.pluginManager.withPlugin('com.android.application') {
+            boolean tier3 = p.findProperty('kernelTier3') == 'true'
+            p.androidComponents.finalizeDsl { dsl ->
+                dsl.defaultConfig.applicationId = 'dev.spdmaker.kernel'
+                dsl.buildTypes.getByName('debug').applicationIdSuffix = '.debug'
+                dsl.compileOptions.coreLibraryDesugaringEnabled = true
+                dsl.sourceSets.getByName('debug').java.srcDir(p.property('kernelHost'))
+                def launcher = p.file(p.property('kernelLauncher'))
+                dsl.buildFeatures.buildConfig = true
+                dsl.buildTypes.getByName('debug').buildConfigField('String', 'SPD_KERNEL_VERSION',
+                        '"' + dsl.defaultConfig.versionName + '"')
+                dsl.buildTypes.getByName('debug').buildConfigField('boolean', 'SPD_TIER3', Boolean.toString(tier3))
+                if (tier3) {
+                    dsl.defaultConfig.minSdk = 28
+                    dsl.sourceSets.getByName('debug').java.srcDir(p.property('kernelTier3Host'))
+                }
+                dsl.sourceSets.getByName('debug').java.srcDir(new File(launcher, 'java'))
+            }
+            def mixinJars = p.fileTree(p.property('kernelPcLibraries')) { include 'sponge-mixin-*.jar' }
+            def callbackClasses = p.layout.buildDirectory.dir('kernel-callbacks')
+            def extractCallbacks = p.tasks.register('extractKernelCallbacks') {
+                inputs.files(mixinJars)
+                outputs.dir(callbackClasses)
+                doLast { KernelPatches.callbacks(mixinJars.singleFile, callbackClasses.get().asFile) }
+            }
+            def callbackJar = p.tasks.register('kernelCallbacksJar', Jar) {
+                dependsOn extractCallbacks
+                from callbackClasses
+            }
+            p.dependencies.add('debugImplementation', p.files(callbackJar))
+            p.dependencies.add('debugImplementation', p.files(p.property('kernelRuntime')))
+            p.dependencies.add('coreLibraryDesugaring', 'com.android.tools:desugar_jdk_libs:2.1.5')
+            // ActivityResultRegistry is usable with libGDX's plain Activity.
+            p.dependencies.add('debugImplementation', 'androidx.activity:activity:1.10.1')
+            if (tier3) {
+                def compilerLibs = p.fileTree(p.property('kernelPcLibraries')) { include 'sponge-mixin-*.jar', 'asm-*.jar' }
+                def androidJar = p.androidComponents.sdkComponents.sdkDirectory.map { it.file('platforms/android-36/android.jar') }
+                def d8Jar = p.androidComponents.sdkComponents.sdkDirectory.map { it.file('build-tools/36.0.0/lib/d8.jar') }
+                def desugar = p.configurations.detachedConfiguration(p.dependencies.create('com.android.tools:desugar_jdk_libs_configuration:2.1.5'))
+                desugar.transitive = false
+                def compileTools = p.tasks.register('compileTier3Tools', JavaCompile) {
+                    source p.fileTree(p.property('kernelCompiler')) { include '**/*.java' }
+                    classpath = p.files(compilerLibs, d8Jar, androidJar)
+                    sourceCompatibility = targetCompatibility = '11'
+                    options.release = 11
+                    options.compilerArgs += ['-proc:none']
+                    destinationDirectory = p.layout.buildDirectory.dir('tier3-compiler/classes')
+                }
+                p.androidComponents.onVariants(p.androidComponents.selector().withBuildType('debug')) { variant ->
+                    def partition = p.tasks.register('partitionTier3Runtime', Tier3Partition) {
+                        tools.from(compileTools.flatMap { it.destinationDirectory }, compilerLibs, d8Jar)
+                        it.d8Jar.set(d8Jar)
+                        it.androidJar.set(androidJar)
+                        it.desugarJar.set(p.layout.file(p.provider { desugar.singleFile }))
+                        assets.set(p.layout.buildDirectory.dir('tier3-assets'))
+                    }
+                    // Resolve the artifact types from this nested build's AGP, not the init script's loader.
+                    def agp = variant.artifacts.class.classLoader
+                    def all = agp.loadClass('com.android.build.api.variant.ScopedArtifacts$Scope').getField('ALL').get(null)
+                    def classes = agp.loadClass('com.android.build.api.artifact.ScopedArtifact$CLASSES').getField('INSTANCE').get(null)
+                    variant.artifacts.forScope(all).use(partition).toTransform(classes,
+                            { it.jars }, { it.directories }, { it.apkClasses })
+                    variant.sources.assets.addGeneratedSourceDirectory(partition) { it.assets }
+                }
+            }
+            // AGP registers variant javac tasks late. Require the actual debug
+            // producer by name rather than silently shipping an unhooked APK.
+            gradle.projectsEvaluated {
+                p.tasks.named('compileDebugJavaWithJavac', JavaCompile) {
+                    options.incremental = false
+                    doLast { KernelPatches.hook(destinationDirectory.get().asFile) }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "launcher",
+  "description": "Local main window only; native launcher commands handle files and processes.",
+  "windows": ["main"],
+  "permissions": [
+    "allow-releases", "allow-instances", "allow-create-instance", "allow-clone-instance",
+    "allow-mods", "allow-install-mod", "allow-toggle-mod", "allow-validate-instance",
+    "allow-install-runtime", "allow-play", "allow-game-output", "allow-export-pack",
+    "allow-import-pack", "allow-push-lua", "allow-pick-path"
+  ]
+}

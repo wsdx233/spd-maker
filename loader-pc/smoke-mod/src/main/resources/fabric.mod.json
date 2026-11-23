@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "id": "spd_smoke",
+  "version": "1.0.0",
+  "environment": "client",
+  "mixins": ["spd-smoke.mixins.json"],
+  "depends": {"spd_instance": "*"}
+}

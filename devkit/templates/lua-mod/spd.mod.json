@@ -1,0 +1,8 @@
+{
+  "id": "starter_blade",
+  "version": "1.0.0",
+  "environment": "both",
+  "platform": "universal",
+  "depends": { "spd_lua": "=1.0.0" },
+  "lua_entry": "main.lua"
+}

@@ -1,0 +1,4 @@
+accessWidener v2 official
+
+# Expose the actual watermark widget to the desktop acceptance probe.
+accessible field com/shatteredpixel/shatteredpixeldungeon/scenes/TitleScene version Lcom/watabou/noosa/BitmapText;

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <application android:allowBackup="false" tools:replace="android:allowBackup" tools:remove="android:backupAgent,android:fullBackupOnly">
+        <activity android:name="com.shatteredpixel.shatteredpixeldungeon.android.AndroidLauncher" tools:node="remove" />
+        <activity android:name="dev.spdmaker.android.GameActivity"
+            android:exported="true" android:process=":game" android:launchMode="singleTask"
+            android:label="SPD Maker"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <activity android:name="dev.spdmaker.android.RestartActivity"
+            android:exported="false" android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" />
+    </application>
+</manifest>

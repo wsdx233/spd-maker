@@ -1,0 +1,12 @@
+apply from: rootProject.file('gradle/pc-java.gradle')
+
+dependencies {
+    compileOnly files(spdGameJar)
+    compileOnly fabricLoader
+    compileOnly spongeMixin
+    compileOnly 'io.github.llamalad7:mixinextras-fabric:0.5.0@jar'
+}
+
+compileJava.doFirst {
+    if (!spdGameJar.isFile()) throw new GradleException("Missing ${spdGameJar}; run ./gradlew vanillaArtifacts first or supply -PspdGameJar=<jar>.")
+}

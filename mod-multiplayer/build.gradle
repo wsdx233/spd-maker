@@ -1,0 +1,33 @@
+apply from: rootProject.file('gradle/pc-mod.gradle')
+
+dependencies {
+    compileOnly project(':spd-api')
+    compileOnly project(':spd-game-bridge')
+    compileOnly project(':mod-lua')
+    implementation project(':mp-protocol')
+    implementation project(':mp-transport')
+}
+
+configurations { headless }
+dependencies {
+    compileOnly 'com.badlogicgames.gdx:gdx-backend-headless:1.14.0'
+    headless('com.badlogicgames.gdx:gdx-backend-headless:1.14.0') { transitive = false }
+}
+
+// Provider dependencies must live on Knot's side, since its application loader
+// intentionally cannot see the game or Fabric mods on the parent class path.
+tasks.named('jar', Jar) {
+    dependsOn configurations.runtimeClasspath
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    from({ (configurations.runtimeClasspath + configurations.headless).collect { zipTree(it) } }) {
+        exclude 'META-INF/MANIFEST.MF', 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA',
+                '**/module-info.class', 'META-INF/versions/**', 'META-INF/native-image/**', 'META-INF/native/**',
+                'META-INF/io.netty.versions.properties', 'META-INF/INDEX.LIST'
+    }
+}
+
+// Layout tests exercise native logical-pixel bounds without loading libGDX or starting a game.
+dependencies {
+    testImplementation files(spdGameJar)
+    testImplementation 'junit:junit:4.13.2'
+}

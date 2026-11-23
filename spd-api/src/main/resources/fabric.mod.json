@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "id": "spd_api",
+  "version": "1.0.0",
+  "name": "SPD Core API",
+  "environment": "*"
+}

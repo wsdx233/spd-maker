@@ -1,0 +1,10 @@
+apply from: rootProject.file('gradle/pc-java.gradle')
+
+dependencies {
+    compileOnly project(':spd-api')
+    compileOnly files(spdGameJar)
+    compileOnly project(':spd-game-bridge')
+    compileOnly project(':mod-lua')
+    compileOnly project(':mod-multiplayer')
+    compileOnly fabricLoader
+}

@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "id": "spd_multiplayer",
+  "version": "1.0.0",
+  "name": "SPD Multiplayer",
+  "depends": { "spd": "4.0.2", "spd_bridge": "*", "spd_lua": "*" }
+}

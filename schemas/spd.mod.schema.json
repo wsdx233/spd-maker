@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SPD mod metadata",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "version", "environment", "platform"],
+  "properties": {
+    "$schema": { "type": "string", "description": "Optional schema location for editors." },
+    "id": { "$ref": "#/$defs/modId" },
+    "version": { "$ref": "#/$defs/nonBlank" },
+    "environment": { "enum": ["client", "server", "both"] },
+    "platform": { "enum": ["universal", "pc", "android"] },
+    "depends": {
+      "description": "Required mod IDs mapped to version constraints. Omit or use an empty object for no dependencies.",
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/modId" },
+      "additionalProperties": { "$ref": "#/$defs/nonBlank" }
+    },
+    "entrypoints": {
+      "description": "JVM entrypoint groups mapped to ordered lists of implementation names.",
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/nonBlank" },
+      "additionalProperties": {
+        "type": "array",
+        "uniqueItems": true,
+        "items": { "$ref": "#/$defs/nonBlank" }
+      }
+    },
+    "mixins": {
+      "description": "Mixin configuration JSON resources relative to the mod root.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/resourcePath", "pattern": "\\.json$" }
+    },
+    "lua_entry": {
+      "description": "Lua script relative to the mod root. Omit for mods without a Lua entrypoint.",
+      "$ref": "#/$defs/resourcePath",
+      "pattern": "\\.lua$"
+    },
+    "lua_hooks": {
+      "description": "PC developer-mode return hooks keyed by a mod-local hook ID. The .lua file must register matching callbacks.",
+      "type": "object",
+      "propertyNames": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]*$", "maxLength": 128 },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["class", "method", "descriptor"],
+        "properties": {
+          "class": { "type": "string", "pattern": "^com\\.shatteredpixel\\.shatteredpixeldungeon\\.[A-Za-z_$][A-Za-z0-9_$.]*$" },
+          "method": { "type": "string", "pattern": "^[A-Za-z_$][A-Za-z0-9_$]*$" },
+          "descriptor": { "type": "string", "pattern": "^\\([^)]*\\).+$" }
+        }
+      }
+    }
+  },
+  "allOf": [
+    { "if": { "required": ["lua_hooks"] }, "then": { "required": ["lua_entry"] } },
+    { "if": { "required": ["lua_entry"] },
+      "then": { "not": { "anyOf": [{ "required": ["entrypoints"] }, { "required": ["mixins"] }] } } }
+  ],
+  "$defs": {
+    "modId": {
+      "description": "Lowercase ASCII identifier starting with a letter; digits, hyphens and underscores may follow.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]*$",
+      "not": { "pattern": "[^a-z0-9_-]" }
+    },
+    "nonBlank": { "type": "string", "pattern": "\\S" },
+    "resourcePath": {
+      "type": "string",
+      "pattern": "^[^/:\\\\]+(/[^/:\\\\]+)*$",
+      "not": { "pattern": "(^|/)\\.{1,2}(/|$)|[\\u0000-\\u001f]" }
+    }
+  }
+}

@@ -1,0 +1,860 @@
+package dev.spdmaker.mp.server;
+
+import dev.spdmaker.bridge.HeroArchetypes;
+import dev.spdmaker.lua.LuaMods;
+import dev.spdmaker.lua.LuaRoomPacks;
+import dev.spdmaker.mp.RoomRules;
+import dev.spdmaker.mp.protocol.Wire;
+import dev.spdmaker.mp.transport.NettyTransport;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.TimeUnit;
+
+/** Single-owner room. Netty callbacks only admit bounded messages to the authority thread. */
+public final class RoomServer implements AutoCloseable, NettyTransport.Listener {
+    private static final int MAX_INBOUND = 1024; // Only clients send to this listener.
+    private static final long DECISION_TIME = TimeUnit.MILLISECONDS.toNanos(Wire.DECISION_MILLIS);
+    private static final long WAIT_ME_TIME = TimeUnit.MILLISECONDS.toNanos(Wire.WAIT_ME_MILLIS);
+    private static final long CHAT_COOLDOWN = TimeUnit.MILLISECONDS.toNanos(450);
+    private static final long PING_COOLDOWN = TimeUnit.MILLISECONDS.toNanos(100);
+    private static final long MARK_COOLDOWN = TimeUnit.MILLISECONDS.toNanos(700);
+    private static final long ERROR_LINGER = TimeUnit.SECONDS.toNanos(1);
+
+    private final String version;
+    private final long seed;
+    private final Wire.Mode mode;
+    private final LuaMods.RoomShare share;
+    private final List<Pack> packs = new ArrayList<>();
+    private final ArrayBlockingQueue<Inbound> inbox = new ArrayBlockingQueue<>(128);
+    private final Map<NettyTransport.Peer, Connection> peers = new LinkedHashMap<>();
+    private final Map<Integer, Player> players = new LinkedHashMap<>();
+    private final Map<LevelWorldContext, Window> windows = new LinkedHashMap<>();
+    private NettyTransport.Endpoint endpoint;
+    private DungeonWorld world;
+    private Thread owner;
+    private int nextId = 1;
+    private int revision;
+    private int nextRound;
+    private int run;
+    private boolean defeated;
+    private Wire.RoomState roomState;
+    private long nextSnapshot;
+    private boolean dirty;
+    private volatile boolean closed;
+    private String failure;
+
+    private RoomServer(String version, long seed, Wire.Mode mode, LuaMods.RoomShare share) {
+        this.version = version;
+        this.seed = seed;
+        this.mode = java.util.Objects.requireNonNull(mode);
+        this.share = share;
+        for (LuaRoomPacks.Archive archive : share.archives()) packs.add(new Pack(archive));
+    }
+
+    public static RoomServer listen(InetSocketAddress bind, boolean webSocket, String gameVersion, long seed,
+                                    Wire.Mode mode) throws IOException {
+        String version = RoomRules.gameVersion(gameVersion);
+        if (version.isEmpty()) throw new IOException("A game version is required");
+        LuaMods.RoomShare share = LuaMods.shareForRoom();
+        try {
+            RoomServer room = new RoomServer(version, seed, mode, share);
+            room.endpoint = NettyTransport.listen(bind, webSocket, Wire.MAX_FRAME, room);
+            return room;
+        } catch (IOException | RuntimeException e) {
+            share.close();
+            throw e;
+        }
+    }
+
+    public InetSocketAddress address() { return endpoint.address(); }
+    public String failure() { return failure; }
+
+    @Override public void opened(NettyTransport.Peer peer) { enqueue(peer, 0, null); }
+    @Override public void closed(NettyTransport.Peer peer) { enqueue(peer, 1, null); }
+    @Override public void received(NettyTransport.Peer peer, byte[] payload) {
+        if (payload.length > MAX_INBOUND) peer.close();
+        else enqueue(peer, 2, payload);
+    }
+
+    private void enqueue(NettyTransport.Peer peer, int kind, byte[] payload) {
+        if (closed || !inbox.offer(new Inbound(peer, kind, payload))) peer.close();
+    }
+
+    public void tick() {
+        if (closed) return;
+        if (owner == null) owner = Thread.currentThread();
+        checkOwner();
+        try {
+            for (int i = 0; i < 64; i++) {
+                Inbound event = inbox.poll();
+                if (event == null) break;
+                dispatch(event, System.nanoTime());
+            }
+            long now = System.nanoTime();
+            expire(now);
+            if (world != null) {
+                if (!world.defeated()) advanceWindows(now);
+                if (!defeated && world.defeated()) settleDefeat();
+                for (String notice; (notice = world.takeNotice()) != null;) broadcast(new Wire.Message(0, "Room", notice));
+            }
+            if (dirty) publish(System.nanoTime());
+        } catch (RuntimeException | LinkageError e) {
+            failure = "The room stopped due to a game error";
+            System.err.println("[SPD Multiplayer] " + failure);
+            e.printStackTrace(System.err);
+            broadcast(new Wire.Error(failure));
+            close();
+        }
+    }
+
+    private void dispatch(Inbound event, long now) {
+        if (event.kind == 0) {
+            peers.put(event.peer, new Connection(event.peer, now));
+            return;
+        }
+        Connection connection = peers.get(event.peer);
+        if (connection == null) return;
+        if (event.kind == 1) {
+            drop(connection, now);
+            return;
+        }
+        if (connection.rejected) return;
+        try {
+            accept(connection, Wire.decode(event.payload), now);
+        } catch (IOException e) {
+            reject(connection, "Invalid room message", now);
+            if (connection.player != null) forgetAction(connection.player);
+        }
+    }
+
+    private void accept(Connection connection, Wire.Packet incoming, long now) throws IOException {
+        if (connection.player == null) {
+            if (!(incoming instanceof Wire.Hello)) throw new IOException("Expected hello");
+            hello(connection, (Wire.Hello) incoming, now);
+            return;
+        }
+        if (!connection.ready) {
+            if (incoming instanceof Wire.PackAck && !connection.packsDone) {
+                acknowledge(connection, ((Wire.PackAck) incoming).offset);
+            } else if (incoming instanceof Wire.Ready && connection.packsDone) {
+                connection.ready = true;
+                connection.player.joined = true;
+                connection.deadline = now + RoomRules.IDLE_NANOS;
+                dirty = true;
+            } else {
+                throw new IOException("Invalid handshake sequence");
+            }
+            return;
+        }
+        connection.deadline = now + RoomRules.IDLE_NANOS;
+        Player player = connection.player;
+        if (incoming instanceof Wire.Ping) {
+            if (now - connection.lastPing >= PING_COOLDOWN) {
+                connection.lastPing = now;
+                send(connection, new Wire.Pong(((Wire.Ping) incoming).token));
+            }
+        } else if (incoming instanceof Wire.MarkCell) {
+            markCell(connection, (Wire.MarkCell) incoming, now);
+        } else if (incoming instanceof Wire.Chat) {
+            String text = ((Wire.Chat) incoming).text.trim();
+            if (now - connection.lastChat >= CHAT_COOLDOWN && RoomRules.chat(text)) {
+                connection.lastChat = now;
+                broadcast(new Wire.Message(player.id, player.name, text));
+            }
+        } else if (incoming instanceof Wire.Start) {
+            if (world == null && connection.state != null && connection.state.phase == Wire.Phase.LOBBY
+                    && connection.state.run == run) {
+                if (player == leader()) start(now);
+                else send(connection, new Wire.Error("Only the room leader can start"));
+            }
+        } else if (incoming instanceof Wire.DefeatChoice) {
+            chooseAfterDefeat(player, (Wire.DefeatChoice) incoming, now);
+        } else if (incoming instanceof Wire.Action) {
+            act(player, (Wire.Action) incoming, now);
+        } else if (incoming instanceof Wire.BindQuickslot) {
+            Wire.BindQuickslot binding = (Wire.BindQuickslot) incoming;
+            if (acceptingWindow(player, binding.round, binding.depth, binding.branch, now) != null) {
+                String error = world.bindQuickslot(player.id, binding);
+                if (error == null) dirty = true;
+                else send(player.connection, new Wire.Error(error));
+            }
+        } else if (incoming instanceof Wire.WaitMe) {
+            waitMe(player, (Wire.WaitMe) incoming, now);
+        } else {
+            throw new IOException("Unexpected client packet");
+        }
+    }
+
+    private void markCell(Connection sender, Wire.MarkCell target, long now) {
+        Player player = sender.player;
+        if (now - sender.lastMark < MARK_COOLDOWN || world == null || !onlineHero(player)) return;
+        LevelWorldContext floor = world.currentFloor(player.id);
+        if (floor == null || target.depth != floor.depth || target.branch != floor.branch
+                || !world.seesCell(player.id, floor, target.cell)) return;
+        sender.lastMark = now;
+        Wire.MapMark mark = new Wire.MapMark(player.id, target);
+        for (Player recipient : players.values()) {
+            if (online(recipient) && world.seesCell(recipient.id, floor, target.cell)) send(recipient.connection, mark);
+        }
+    }
+
+    private void act(Player player, Wire.Action action, long now) {
+        Window window = acceptingWindow(player, action.round, action.depth, action.branch, now);
+        if (window == null) return;
+        if (action.command == Wire.Command.TALENT) {
+            if (window.actions.containsKey(player.id)) return;
+            String error = world.upgradeTalent(player.id, action);
+            if (error != null) send(player.connection, new Wire.Error(error));
+            else dirty = true;
+            return;
+        }
+        String error = world.validate(player.id, action);
+        if (error != null) {
+            send(player.connection, new Wire.Error(error));
+        } else {
+            world.stopAutomaticAction(player.id);
+            window.startClock(now);
+            window.actions.put(player.id, action);
+            dirty = true;
+        }
+    }
+
+    private void waitMe(Player player, Wire.WaitMe request, long now) {
+        Window window = acceptingWindow(player, request.round, request.depth, request.branch, now);
+        if (window == null) return;
+        if (request.lock) {
+            if (player.waitRounds > 0) return;
+            player.waitRounds = Wire.WAIT_ME_ROUNDS;
+        } else if (player.waitRounds > 0 || !window.waiting.add(player.id)) {
+            return;
+        }
+        window.actions.remove(player.id);
+        window.startClock(now);
+        String notice = request.lock ? " locked Wait Me for five decisions." : " asked the party to wait.";
+        broadcast(new Wire.Message(0, "Room", player.name + notice));
+        dirty = true;
+        world.stopAutomaticAction(player.id);
+    }
+
+    private Window acceptingWindow(Player player, int round, int depth, int branch, long now) {
+        if (world == null || !onlineHero(player) || world.incapacitated(player.id)) return null;
+        Window window = windows.get(world.currentFloor(player.id));
+        if (window == null || window.token(player.id) != round || window.depth != depth || window.branch != branch
+                || window.autoWaited.contains(player.id)
+                || (!window.actions.containsKey(player.id) && expired(window, player, now))) return null;
+        return window;
+    }
+
+    private boolean expired(Window window, Player player, long now) {
+        long deadline = deadline(window, player);
+        return deadline != Long.MAX_VALUE && now - deadline >= 0;
+    }
+
+    private long deadline(Window window, Player player) {
+        if (world.promptId(player.id) != 0) return world.promptOpenedAt(player.id) + WAIT_ME_TIME;
+        if (!window.clockStarted || !window.combat && !window.collectiveTravel && !isWaiting(window, player)) {
+            return Long.MAX_VALUE;
+        }
+        return Math.max(window.startedAt, window.admitted.getOrDefault(player.id, window.startedAt))
+                + (isWaiting(window, player) ? WAIT_ME_TIME : DECISION_TIME);
+    }
+
+    private static boolean isWaiting(Window window, Player player) {
+        return player.waitRounds > 0 || window.waiting.contains(player.id);
+    }
+
+    private void hello(Connection connection, Wire.Hello hello, long now) {
+        if (hello.version != Wire.VERSION || !hello.gameVersion.equals(version)) {
+            reject(connection, "Incompatible multiplayer protocol or SPD version", now);
+            return;
+        }
+        String name = hello.name.trim();
+        if (!RoomRules.name(name) || HeroArchetypes.roomClass(hello.heroClass) == null
+                || hello.heroClass == Wire.MODDED_HERO && !hello.archetypeId.equals(HeroArchetypes.configuredId())) {
+            reject(connection, "Invalid player name or class (custom heroes require the same archetype on the server)", now);
+            return;
+        }
+        Player player = null;
+        if (!hello.resumeToken.isEmpty()) {
+            if (RoomRules.token(hello.resumeToken)) for (Player member : players.values()) {
+                if (member.token.equals(hello.resumeToken)) { player = member; break; }
+            }
+            if (player == null || (player.connection == null && now >= player.expires)) {
+                reject(connection, "The reconnect window has expired", now);
+                return;
+            }
+        } else {
+            if (world != null || players.size() >= Wire.MAX_PLAYERS || nextId == Integer.MAX_VALUE) {
+                reject(connection, world != null ? "This expedition has already started" : "The room is full", now);
+                return;
+            }
+            int colors = 0;
+            for (Player member : players.values()) colors |= 1 << member.color;
+            player = new Player(nextId++, name, hello.heroClass, Integer.numberOfTrailingZeros(~colors));
+            players.put(player.id, player);
+        }
+        Connection previous = player.connection;
+        player.connection = connection;
+        forgetAction(player);
+        if (previous != null) {
+            previous.player = null;
+            previous.rejected = true;
+            previous.peer.close();
+        }
+        connection.player = player;
+        connection.deadline = now + RoomRules.PACK_DEADLINE_NANOS;
+        send(connection, new Wire.Welcome(player.id, player.token));
+        nextPack(connection);
+    }
+
+    private void nextPack(Connection connection) {
+        if (connection.packIndex == packs.size()) {
+            connection.packsDone = true;
+            send(connection, new Wire.PacksDone());
+            return;
+        }
+        Pack pack = packs.get(connection.packIndex);
+        connection.ack = connection.sent = 0;
+        send(connection, new Wire.PackStart(pack.archive.id, pack.archive.bytes.length, pack.hash));
+        sendChunks(connection, pack.archive.bytes);
+    }
+
+    private void acknowledge(Connection connection, int offset) throws IOException {
+        byte[] data = packs.get(connection.packIndex).archive.bytes;
+        if (offset != Math.min(connection.ack + Wire.CHUNK_SIZE, data.length) || offset > connection.sent) {
+            throw new IOException("Invalid pack acknowledgement");
+        }
+        connection.ack = offset;
+        if (offset == data.length) {
+            connection.packIndex++;
+            nextPack(connection);
+        } else {
+            sendChunks(connection, data);
+        }
+    }
+
+    private void sendChunks(Connection connection, byte[] data) {
+        while (connection.sent < data.length && connection.sent - connection.ack < RoomRules.PACK_WINDOW * Wire.CHUNK_SIZE) {
+            int offset = connection.sent;
+            connection.sent = Math.min(offset + Wire.CHUNK_SIZE, data.length);
+            send(connection, new Wire.PackData(offset, Arrays.copyOfRange(data, offset, connection.sent)));
+        }
+    }
+
+    private Player leader() {
+        for (Player member : players.values()) if (online(member)) return member;
+        return null;
+    }
+
+    private void settleDefeat() {
+        defeated = true;
+        resetWindows();
+        dirty = true;
+    }
+
+    private void chooseAfterDefeat(Player player, Wire.DefeatChoice choice, long now) {
+        if (!defeated || choice.run != run) return;
+        if (player != leader()) {
+            send(player.connection, new Wire.Error("Only the room leader can choose after defeat"));
+            return;
+        }
+        world.close();
+        world = null;
+        defeated = false;
+        // Keep the lobby roster, resume tokens, transports, and shared packs. Mirrors and prompts
+        // belong to one dungeon, even when the replacement starts on an identical floor.
+        for (Connection connection : peers.values()) {
+            connection.mirror = null;
+            connection.mirrorRevision = 0;
+            connection.promptId = 0;
+        }
+        if (choice.action == Wire.DefeatAction.RESTART) start(now);
+        else dirty = true;
+    }
+
+    private void resetWindows() {
+        for (LevelWorldContext floor : windows.keySet()) floor.resetForcedTurnClock();
+        windows.clear();
+        for (Player member : players.values()) {
+            member.waitRounds = 0;
+            world.clearPrompt(member.id);
+            world.stopAutomaticAction(member.id);
+        }
+    }
+
+    private void start(long now) {
+        List<DungeonWorld.Seat> seats = new ArrayList<>(Wire.MAX_PLAYERS);
+        for (Iterator<Player> it = players.values().iterator(); it.hasNext();) {
+            Player member = it.next();
+            if (member.joined) {
+                seats.add(new DungeonWorld.Seat(member.id, member.name, member.heroClass, member.color));
+            } else {
+                // A pending first-time join is not yet a member. A reconnect is still seated.
+                if (member.connection != null) reject(member.connection, "This expedition has already started", now);
+                it.remove();
+            }
+        }
+        world = new DungeonWorld(seats, seed, mode, id -> {
+            Player member = players.get(id);
+            return member != null && online(member);
+        });
+        ++run;
+        // Revisions and decision tokens never rewind: late packets from old runs cannot match.
+        syncWindows(System.nanoTime());
+        dirty = true;
+    }
+
+    private void syncWindows(long now) {
+        windows.keySet().removeIf(floor -> {
+            if (hasOnlineHero(floor)) return false;
+            floor.resetForcedTurnClock();
+            return true;
+        });
+        for (Player player : players.values()) {
+            if (!onlineHero(player)) continue;
+            LevelWorldContext floor = world.currentFloor(player.id);
+            Window window = windows.get(floor);
+            if (window == null) {
+                window = new Window(world.depth(floor), world.branch(floor), now, world.combat(floor));
+                windows.put(floor, window);
+                dirty = true;
+            } else if (floor != null && floor.rosterChanged) {
+                window.combat = world.combat(floor);
+                if (window.combat) window.startClock(now);
+                dirty = true;
+            }
+            // A hero arriving on an already active split floor still gets a full decision window.
+            window.admitted.putIfAbsent(player.id, now);
+            window.tokens.computeIfAbsent(player.id, unused -> ++nextRound);
+            if (floor != null) floor.rosterChanged = false;
+        }
+    }
+
+    private void advanceWindows(long now) {
+        syncWindows(now);
+        boolean resolved = false;
+        for (Iterator<Map.Entry<LevelWorldContext, Window>> it = windows.entrySet().iterator(); it.hasNext();) {
+            Map.Entry<LevelWorldContext, Window> entry = it.next();
+            LevelWorldContext floor = entry.getKey();
+            Window window = entry.getValue();
+            boolean capable = false;
+            for (Player player : players.values()) {
+                if (!onlineHero(player) || world.currentFloor(player.id) != floor) continue;
+                if (world.incapacitated(player.id)) {
+                    window.actions.remove(player.id);
+                    window.autoWaited.remove(player.id);
+                    if (world.promptId(player.id) != 0) {
+                        world.clearPrompt(player.id);
+                        dirty = true;
+                    }
+                    world.stopAutomaticAction(player.id);
+                } else {
+                    capable = true;
+                }
+            }
+            window.collectiveTravel = !window.combat && requiresCollectiveTravel(window);
+            boolean shared = window.combat || window.collectiveTravel;
+            // Combat continuations submit one decision at a time, but never vote for group travel.
+            if (window.collectiveTravel) {
+                window.actions.entrySet().removeIf(action -> world.isAutomaticStep(action.getKey(), action.getValue()));
+            } else {
+                queueAutomaticSteps(floor, window, now);
+            }
+            boolean ready = allReady(floor, window, shared, now);
+            boolean forced = floor.forcedTurnDue(now, !capable && hasOnlineHero(floor));
+            if (!ready && !forced) continue;
+
+            for (int id : window.actions.keySet()) {
+                Player player = players.get(id);
+                // A lock follows the player and is spent only when that player's decision settles.
+                if (player.waitRounds > 0) player.waitRounds--;
+            }
+            world.resolve(floor, window.actions, window.combat);
+            resolved = true;
+            if (world.defeated()) break;
+            if (forced) floor.forcedTurnSettled(System.nanoTime());
+            if (forced || shared || !window.waiting.isEmpty() || window.combat != world.combat(floor)) {
+                it.remove();
+            } else {
+                // Ordinary peaceful actions do not invalidate a teammate's in-flight click.
+                for (int id : window.actions.keySet()) window.tokens.put(id, ++nextRound);
+                window.actions.clear();
+                window.clockStarted = false;
+            }
+        }
+        if (!windows.isEmpty() && now - nextSnapshot >= 0) dirty = true;
+        if (resolved) {
+            if (!world.defeated()) world.finishTransitions();
+            long settled = System.nanoTime();
+            for (Map.Entry<LevelWorldContext, Window> entry : windows.entrySet()) {
+                LevelWorldContext floor = entry.getKey();
+                Window window = entry.getValue();
+                window.tokens.keySet().removeIf(id -> world.currentFloor(id) != floor);
+                window.admitted.keySet().retainAll(window.tokens.keySet());
+                window.waiting.retainAll(window.tokens.keySet());
+            }
+            if (!world.defeated()) syncWindows(settled);
+            for (Player player : players.values()) {
+                String error = world.takeTransitionError(player.id);
+                String actionError = world.takeActionError(player.id);
+                if (actionError != null && online(player)) send(player.connection, new Wire.Error(actionError));
+                if (error != null && online(player)) send(player.connection, new Wire.Error(error));
+            }
+            dirty = true;
+        }
+    }
+
+    private boolean requiresCollectiveTravel(Window window) {
+        for (Map.Entry<Integer, Wire.Action> action : window.actions.entrySet()) {
+            if (world.collectiveTravel(action.getKey(), action.getValue())) return true;
+        }
+        return false;
+    }
+
+    private void queueAutomaticSteps(LevelWorldContext floor, Window window, long now) {
+        for (Player player : players.values()) {
+            if (!onlineHero(player) || world.currentFloor(player.id) != floor || world.incapacitated(player.id)
+                    || window.actions.containsKey(player.id) || isWaiting(window, player)) continue;
+            Wire.Action step = world.nextAutomaticStep(player.id, window.token(player.id), window.depth, window.branch, now);
+            if (step != null) {
+                window.startClock(now);
+                window.actions.put(player.id, step);
+                dirty = true;
+            }
+        }
+    }
+
+    private boolean onlineHero(Player player) {
+        return online(player) && !world.finished() && world.alive(player.id);
+    }
+
+    private static boolean online(Player player) {
+        return player.connection != null && player.connection.ready && !player.connection.rejected;
+    }
+
+    private boolean hasOnlineHero(LevelWorldContext floor) {
+        for (Player player : players.values()) {
+            if (onlineHero(player) && world.currentFloor(player.id) == floor) return true;
+        }
+        return false;
+    }
+
+    private boolean allReady(LevelWorldContext floor, Window window, boolean shared, long now) {
+        boolean ready = true;
+        for (Player player : players.values()) {
+            if (!onlineHero(player) || world.currentFloor(player.id) != floor || window.actions.containsKey(player.id)) continue;
+            boolean capable = !world.incapacitated(player.id);
+            if (!expired(window, player, now)) {
+                if (capable && (shared || isWaiting(window, player))) ready = false;
+                continue;
+            }
+            boolean hadPrompt = world.promptId(player.id) != 0;
+            if (hadPrompt) {
+                world.clearPrompt(player.id);
+                dirty = true;
+            }
+            if (window.combat && capable && !hadPrompt) {
+                window.actions.put(player.id, new Wire.Action(window.token(player.id), window.depth, window.branch, Wire.Command.WAIT, 0));
+                window.autoWaited.add(player.id);
+                dirty = true;
+            }
+        }
+        if (ready && !window.combat && window.actions.isEmpty()) window.clockStarted = false;
+        return ready && !window.actions.isEmpty();
+    }
+
+    private void forgetAction(Player player) {
+        player.waitRounds = 0;
+        if (world == null) return;
+        world.clearPrompt(player.id);
+        world.forgetGiftOffers(player.id);
+        world.stopAutomaticAction(player.id);
+        LevelWorldContext floor = world.currentFloor(player.id);
+        Window window = windows.get(floor);
+        if (window == null) return;
+        if (!hasOnlineHero(floor)) {
+            windows.remove(floor);
+            floor.resetForcedTurnClock();
+        } else {
+            window.actions.remove(player.id);
+            window.waiting.remove(player.id);
+            window.autoWaited.remove(player.id);
+            window.admitted.remove(player.id);
+            window.tokens.remove(player.id);
+        }
+        dirty = true;
+    }
+
+    private void expire(long now) {
+        // Also forget overflow-dropped closes: a peer cannot occupy a room slot indefinitely.
+        for (Connection connection : new ArrayList<>(peers.values())) {
+            if (now >= connection.deadline) {
+                connection.peer.close();
+                drop(connection, now);
+            }
+        }
+        for (Iterator<Player> it = players.values().iterator(); it.hasNext();) {
+            Player player = it.next();
+            if (player.connection == null && now >= player.expires) {
+                it.remove();
+                if (world != null) {
+                    LevelWorldContext floor = world.currentFloor(player.id);
+                    world.remove(player.id);
+                    // Split contexts mark their changed roster; the group floor has no context object.
+                    if (mode == Wire.Mode.GROUP) {
+                        Window window = windows.get(floor);
+                        if (window != null) window.combat = world.combat(floor);
+                    }
+                }
+                dirty = true;
+            }
+        }
+    }
+
+    private void drop(Connection connection, long now) {
+        peers.remove(connection.peer);
+        Player player = connection.player;
+        if (player != null && player.connection == connection) {
+            player.connection = null;
+            player.expires = now + (world != null || player.joined ? RoomRules.RECONNECT_NANOS : 0L);
+            forgetAction(player);
+            dirty = true;
+        }
+    }
+
+    private void publish(long now) {
+        int sequence = ++revision;
+        dirty = false;
+        nextSnapshot = now + TimeUnit.SECONDS.toNanos(1);
+        Player leader = leader();
+        if (leader == null) return;
+        Wire.Phase phase = world == null ? Wire.Phase.LOBBY : defeated ? Wire.Phase.DEFEATED : Wire.Phase.PLAYING;
+        if (roomState == null || roomState.phase != phase || roomState.run != run || roomState.leaderId != leader.id) {
+            roomState = new Wire.RoomState(phase, run, leader.id);
+        }
+        for (Player player : players.values()) {
+            if (online(player) && player.connection.state != roomState) {
+                send(player.connection, roomState);
+                player.connection.state = roomState;
+            }
+        }
+        if (world == null) {
+            List<Wire.Entity> entities = new ArrayList<>(Wire.MAX_PLAYERS);
+            List<Wire.Member> members = new ArrayList<>(Wire.MAX_PLAYERS);
+            for (Player member : players.values()) {
+                if (online(member)) {
+                    entities.add(new Wire.Entity(member.id, Wire.Kind.PLAYER, member.name, 0, 0, 0, "", 0));
+                    members.add(new Wire.Member(member.id, member.name, 0, 0, -1, 0, 0, 0, member.heroClass, 0,
+                            Collections.emptyList(), Wire.Decision.READY, 0, member.color, null));
+                } else if (member.joined) {
+                    members.add(new Wire.Member(member.id, member.name, 0, 0, -1, 0, 0, 0, member.heroClass, 0,
+                            Collections.emptyList(), Wire.Decision.OFFLINE, 0, member.color, null));
+                }
+            }
+            broadcast(new Wire.Snapshot(sequence, 0, 0, 0, mode, Wire.Stair.NONE, 0, 0, false, 0,
+                    new byte[0], entities, Collections.emptyList(), 0, new byte[0], members));
+            return;
+        }
+        Map<Integer, Wire.Decision> decisions = new LinkedHashMap<>();
+        Map<Integer, Integer> waitRounds = new LinkedHashMap<>();
+        for (Player player : players.values()) {
+            Wire.Decision decision = decisionFor(player, windows.get(world.currentFloor(player.id)));
+            decisions.put(player.id, decision);
+            if (decision != Wire.Decision.OFFLINE && decision != Wire.Decision.DOWN && player.waitRounds > 0) {
+                waitRounds.put(player.id, player.waitRounds);
+            }
+        }
+        for (Player player : players.values()) {
+            if (!online(player)) continue;
+            Window window = windows.get(world.currentFloor(player.id));
+            boolean combat = window != null && window.combat;
+            Wire.Decision decision = decisions.get(player.id);
+            int left = 0;
+            if (window != null && (decision == Wire.Decision.THINKING || decision == Wire.Decision.WAIT_ME)) {
+                long deadline = deadline(window, player);
+                if (deadline != Long.MAX_VALUE) {
+                    long nanos = Math.max(0L, deadline - now);
+                    left = (int) TimeUnit.NANOSECONDS.toMillis(nanos + 999_999L);
+                }
+            }
+            send(player.connection, world.snapshot(player.id, sequence, window == null ? 0 : window.token(player.id), combat, left,
+                    decisions, waitRounds, window == null ? Collections.emptyMap() : window.actions));
+            publishMirror(player, sequence);
+            int promptId = world.promptId(player.id);
+            if (player.connection.promptId != promptId) {
+                send(player.connection, world.prompt(player.id));
+                player.connection.promptId = promptId;
+            }
+        }
+    }
+
+    private void publishMirror(Player player, int sequence) {
+        Connection connection = player.connection;
+        WorldMirror next = world.mirror(player.id);
+        try {
+            Wire.Mirror packet = next.packet(connection.mirror, sequence, connection.mirrorRevision);
+            if (packet != null) {
+                send(connection, packet);
+                connection.mirror = next;
+                connection.mirrorRevision = sequence;
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("Could not encode native room state", e);
+        }
+    }
+
+    private Wire.Decision decisionFor(Player player, Window window) {
+        if (!world.alive(player.id)) return Wire.Decision.DOWN;
+        if (!online(player) || world.finished()) return Wire.Decision.OFFLINE;
+        if (world.incapacitated(player.id)) return Wire.Decision.AUTO_WAIT;
+        if (window != null) {
+            if (window.autoWaited.contains(player.id)) return Wire.Decision.AUTO_WAIT;
+            if (window.actions.containsKey(player.id)) return Wire.Decision.READY;
+            if (isWaiting(window, player)) return Wire.Decision.WAIT_ME;
+        }
+        return Wire.Decision.THINKING;
+    }
+
+    private void broadcast(Wire.Packet packet) {
+        for (Connection connection : peers.values()) if (connection.ready && !connection.rejected) send(connection, packet);
+    }
+
+    private static void send(Connection connection, Wire.Packet packet) {
+        try {
+            connection.peer.send(Wire.encode(packet));
+        } catch (IOException e) {
+            throw new IllegalStateException("Invalid server packet: " + packet.getClass().getSimpleName(), e);
+        }
+    }
+
+    private static void reject(Connection connection, String reason, long now) {
+        send(connection, new Wire.Error(reason));
+        connection.rejected = true;
+        connection.deadline = now + ERROR_LINGER;
+    }
+
+    private void checkOwner() {
+        if (owner != null && owner != Thread.currentThread()) throw new IllegalStateException("Room authority is thread-confined");
+    }
+
+    @Override public void close() {
+        checkOwner();
+        if (closed) return;
+        closed = true;
+        try {
+            endpoint.close();
+            if (world != null) world.close();
+        } finally {
+            share.close();
+            inbox.clear();
+            peers.clear();
+            players.clear();
+            windows.clear();
+            packs.clear();
+            world = null;
+        }
+    }
+
+    private static final class Window {
+        final Map<Integer, Wire.Action> actions = new LinkedHashMap<>();
+        final Map<Integer, Long> admitted = new LinkedHashMap<>();
+        final Map<Integer, Integer> tokens = new LinkedHashMap<>();
+        final Set<Integer> waiting = new HashSet<>();
+        final Set<Integer> autoWaited = new HashSet<>();
+        final int depth, branch;
+        long startedAt;
+        boolean clockStarted;
+        boolean combat;
+        boolean collectiveTravel;
+
+        Window(int depth, int branch, long opened, boolean combat) {
+            this.depth = depth;
+            this.branch = branch;
+            if (combat) startClock(opened);
+            this.combat = combat;
+        }
+
+        int token(int seat) { return tokens.getOrDefault(seat, 0); }
+
+        void startClock(long now) {
+            if (!clockStarted) {
+                startedAt = now;
+                clockStarted = true;
+            }
+        }
+    }
+
+    private static final class Pack {
+        final LuaRoomPacks.Archive archive;
+        final byte[] hash;
+        Pack(LuaRoomPacks.Archive archive) {
+            this.archive = archive;
+            hash = RoomRules.sha256(archive.bytes);
+        }
+    }
+
+    private static final class Inbound {
+        final NettyTransport.Peer peer;
+        final int kind;
+        final byte[] payload;
+        Inbound(NettyTransport.Peer peer, int kind, byte[] payload) {
+            this.peer = peer;
+            this.kind = kind;
+            this.payload = payload;
+        }
+    }
+
+    private static final class Connection {
+        final NettyTransport.Peer peer;
+        Player player;
+        long deadline;
+        long lastChat;
+        long lastPing;
+        long lastMark;
+        int packIndex;
+        int ack;
+        int sent;
+        int mirrorRevision;
+        int promptId;
+        WorldMirror mirror;
+        Wire.RoomState state;
+        boolean ready;
+        boolean packsDone;
+        boolean rejected;
+        Connection(NettyTransport.Peer peer, long now) {
+            this.peer = peer;
+            deadline = now + RoomRules.IDLE_NANOS;
+            lastChat = now - CHAT_COOLDOWN;
+            lastPing = now - PING_COOLDOWN;
+            lastMark = now - MARK_COOLDOWN;
+        }
+    }
+
+    private static final class Player {
+        final int id;
+        final String name;
+        final int heroClass, color;
+        final String token = UUID.randomUUID().toString();
+        Connection connection;
+        boolean joined;
+        long expires;
+        int waitRounds;
+        Player(int id, String name, int heroClass, int color) {
+            this.id = id;
+            this.name = name;
+            this.heroClass = heroClass;
+            this.color = color;
+        }
+    }
+}

@@ -1,0 +1,8 @@
+{
+  "id": "hero_demo",
+  "version": "1.0.0",
+  "environment": "both",
+  "platform": "universal",
+  "depends": { "spd_api": "=1.0.0" },
+  "entrypoints": { "api": ["dev.spdmaker.example.WayfarerMod"] }
+}

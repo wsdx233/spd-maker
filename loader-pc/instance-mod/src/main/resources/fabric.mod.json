@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "spd_instance",
+  "version": "1.0.0",
+  "name": "SPD Instance Storage",
+  "environment": "*",
+  "mixins": ["spd_instance.mixins.json"],
+  "depends": {
+    "fabricloader": ">=0.18.4",
+    "spd": "=4.0.2",
+    "java": ">=11"
+  }
+}

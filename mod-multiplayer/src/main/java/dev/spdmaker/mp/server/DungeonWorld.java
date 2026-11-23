@@ -1,0 +1,2461 @@
+package dev.spdmaker.mp.server;
+
+import com.shatteredpixel.shatteredpixeldungeon.Dungeon;
+import com.shatteredpixel.shatteredpixeldungeon.Badges;
+import com.shatteredpixel.shatteredpixeldungeon.Statistics;
+import com.shatteredpixel.shatteredpixeldungeon.GamesInProgress;
+import com.shatteredpixel.shatteredpixeldungeon.QuickSlot;
+import com.shatteredpixel.shatteredpixeldungeon.actors.Actor;
+import com.shatteredpixel.shatteredpixeldungeon.actors.Char;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.AscensionChallenge;
+import com.shatteredpixel.shatteredpixeldungeon.actors.blobs.Blob;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Buff;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Light;
+import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Hero;
+import com.shatteredpixel.shatteredpixeldungeon.actors.hero.HeroAction;
+import com.shatteredpixel.shatteredpixeldungeon.actors.hero.HeroClass;
+import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Talent;
+import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Goo;
+import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Mob;
+import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.npcs.Blacksmith;
+import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.npcs.Imp;
+import com.shatteredpixel.shatteredpixeldungeon.items.Amulet;
+import com.shatteredpixel.shatteredpixeldungeon.items.Heap;
+import com.shatteredpixel.shatteredpixeldungeon.items.EquipableItem;
+import com.shatteredpixel.shatteredpixeldungeon.items.Item;
+import com.shatteredpixel.shatteredpixeldungeon.items.armor.ClassArmor;
+import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.Artifact;
+import com.shatteredpixel.shatteredpixeldungeon.items.bags.Bag;
+import com.shatteredpixel.shatteredpixeldungeon.items.bags.MagicalHolster;
+import com.shatteredpixel.shatteredpixeldungeon.items.bombs.Bomb;
+import com.shatteredpixel.shatteredpixeldungeon.items.keys.CrystalKey;
+import com.shatteredpixel.shatteredpixeldungeon.items.keys.IronKey;
+import com.shatteredpixel.shatteredpixeldungeon.items.keys.WornKey;
+import com.shatteredpixel.shatteredpixeldungeon.items.quest.EscapeCrystal;
+import com.shatteredpixel.shatteredpixeldungeon.items.quest.Pickaxe;
+import com.shatteredpixel.shatteredpixeldungeon.items.scrolls.Scroll;
+import com.shatteredpixel.shatteredpixeldungeon.items.scrolls.exotic.ScrollOfPassage;
+import com.shatteredpixel.shatteredpixeldungeon.items.spells.BeaconOfReturning;
+import com.shatteredpixel.shatteredpixeldungeon.items.wands.Wand;
+import com.shatteredpixel.shatteredpixeldungeon.journal.Notes;
+import com.shatteredpixel.shatteredpixeldungeon.levels.CityLevel;
+import com.shatteredpixel.shatteredpixeldungeon.levels.CavesLevel;
+import com.shatteredpixel.shatteredpixeldungeon.levels.HallsBossLevel;
+import com.shatteredpixel.shatteredpixeldungeon.levels.MiningLevel;
+import com.shatteredpixel.shatteredpixeldungeon.levels.Level;
+import com.shatteredpixel.shatteredpixeldungeon.levels.RegularLevel;
+import com.shatteredpixel.shatteredpixeldungeon.levels.Terrain;
+import com.shatteredpixel.shatteredpixeldungeon.levels.VaultLevel;
+import com.shatteredpixel.shatteredpixeldungeon.levels.features.Chasm;
+import com.shatteredpixel.shatteredpixeldungeon.levels.features.LevelTransition;
+import com.shatteredpixel.shatteredpixeldungeon.levels.rooms.Room;
+import com.shatteredpixel.shatteredpixeldungeon.levels.rooms.special.PitRoom;
+import com.shatteredpixel.shatteredpixeldungeon.levels.rooms.special.WeakFloorRoom;
+import com.shatteredpixel.shatteredpixeldungeon.messages.Messages;
+import com.shatteredpixel.shatteredpixeldungeon.sprites.ItemSpriteSheet;
+import com.shatteredpixel.shatteredpixeldungeon.ui.BuffIndicator;
+import com.shatteredpixel.shatteredpixeldungeon.windows.WndBag;
+import com.watabou.utils.PathFinder;
+import com.watabou.utils.Point;
+import com.watabou.utils.Random;
+import dev.spdmaker.bridge.Authority;
+import dev.spdmaker.bridge.ContentBundles;
+import dev.spdmaker.bridge.GameEvents;
+import dev.spdmaker.bridge.HeroArchetypes;
+import dev.spdmaker.bridge.ItemRoomConfirmations;
+import dev.spdmaker.bridge.ModDataComponent;
+import dev.spdmaker.bridge.RoomActionIndicator;
+import dev.spdmaker.bridge.RoomAscension;
+import dev.spdmaker.bridge.RoomAlchemy;
+import dev.spdmaker.bridge.RoomPrompts;
+import dev.spdmaker.bridge.RoomVault;
+import dev.spdmaker.bridge.RoomVisuals;
+import dev.spdmaker.mp.protocol.Wire;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
+import java.util.function.IntPredicate;
+
+/** In-memory co-op dungeon. All methods belong to the dedicated world thread. */
+public final class DungeonWorld implements AutoCloseable {
+    private static final int MAX_ACTS_PER_RESOLUTION = 8192;
+    private static final long AUTO_STEP_INTERVAL = TimeUnit.MILLISECONDS.toNanos(100);
+    private static final int REVIVAL_TURNS = 10;
+    private static final Comparator<Actor> TURN_ORDER = Comparator
+            .comparingDouble((Actor actor) -> access(actor).authorityTime())
+            .thenComparingInt(actor -> -access(actor).authorityPriority())
+            .thenComparingInt(Actor::id);
+
+    public static final class Seat {
+        public final int id;
+        public final String name;
+        public final int heroClass, color;
+
+        public Seat(int id, String name, int heroClass) {
+            this(id, name, heroClass, Math.floorMod(id - 1, Wire.MAX_PLAYERS));
+        }
+
+        Seat(int id, String name, int heroClass, int color) {
+            this.id = id;
+            this.name = name;
+            this.heroClass = heroClass;
+            this.color = color;
+        }
+    }
+
+    private static final class Fog {
+        final boolean[] fov, direct, visited, mapped;
+        final byte[] remembered;
+
+        Fog(Level level) {
+            fov = new boolean[level.length()];
+            direct = new boolean[level.length()];
+            visited = new boolean[level.length()];
+            mapped = level.mapped.clone();
+            remembered = new byte[level.length()];
+            Arrays.fill(remembered, (byte) 255);
+        }
+    }
+
+    static final class Player implements Authority.Member {
+        final Seat seat;
+        QuickSlot quickslot = new QuickSlot();
+        Hero hero;
+        LevelWorldContext floor;
+        Fog fog;
+        String arrival = "NONE";
+        final Authority.NotesState notes;
+        final Map<LevelWorldContext, Fog> memories;
+        Char target;
+        int highestAscent;
+        final IdentityHashMap<Item, Integer> ids = new IdentityHashMap<>();
+        int nextItem = 1;
+        PendingPrompt prompt;
+        Gift offeredGift;
+        long giftGeneration;
+        AutoAction automatic;
+        Wire.Action queuedStep;
+        Grave grave;
+
+        Player(Seat seat, boolean split) {
+            this.seat = seat;
+            notes = split ? new Authority.NotesState() : null;
+            memories = new IdentityHashMap<>();
+        }
+        @Override public Hero hero() { return hero; }
+        @Override public QuickSlot quickslot() { return quickslot; }
+        @Override public boolean[] fov() { return fog == null ? null : fog.fov; }
+        @Override public boolean[] directFov() { return fog == null ? null : fog.direct; }
+        @Override public boolean[] visited() { return fog == null ? null : fog.visited; }
+        @Override public boolean[] mapped() { return fog == null ? null : fog.mapped; }
+        @Override public Authority.NotesState notes() { return notes; }
+        @Override public Char lastTarget() { return target; }
+        @Override public void lastTarget(Char target) { this.target = target; }
+        boolean alive() { return hero != null && hero.isAlive(); }
+    }
+
+    private static final class Grave {
+        final Player owner;
+        final int cell;
+
+        Grave(Player owner) {
+            this.owner = owner;
+            cell = owner.hero.pos;
+        }
+    }
+
+    private static final class AutoAction {
+        final HeroAction cellAction;
+        final int target;
+        final Heap heap;
+        final Heap.Type heapType;
+        final Item heapItem;
+        final int terrain;
+        final Grave grave;
+        int turnsLeft;
+        long nextStepAt;
+        int interrupts, pos;
+
+        AutoAction(HeroAction cellAction, int target, Heap heap, int terrain) {
+            this.cellAction = cellAction;
+            this.target = target;
+            this.heap = heap;
+            this.heapType = heap == null ? null : heap.type;
+            this.heapItem = heap == null || cellAction instanceof HeroAction.OpenChest ? null : heap.peek();
+            this.terrain = terrain;
+            this.grave = null;
+        }
+
+        AutoAction(Grave grave) {
+            this.cellAction = null;
+            this.target = grave.owner.seat.id;
+            this.heap = null;
+            this.heapType = null;
+            this.heapItem = null;
+            this.terrain = 0;
+            this.grave = grave;
+            this.turnsLeft = REVIVAL_TURNS;
+        }
+    }
+
+    private static final class PendingPrompt {
+        final int id;
+        final long openedAt = System.nanoTime();
+        final LevelWorldContext floor;
+        final RoomPrompts.Request action;
+        final BooleanSupplier stillValid;
+        boolean collectiveTravel;
+        int openerId;
+
+        PendingPrompt(int id, LevelWorldContext floor, RoomPrompts.Request action) {
+            this(id, floor, action, null);
+        }
+
+        PendingPrompt(int id, LevelWorldContext floor, RoomPrompts.Request action, BooleanSupplier stillValid) {
+            this.id = id;
+            this.floor = floor;
+            this.action = action;
+            this.stillValid = stillValid;
+        }
+    }
+
+    private static final class Gift {
+        final Player sender, recipient;
+        final LevelWorldContext floor;
+        final Item item;
+        final int quantity;
+        final long generation;
+
+        Gift(Player sender, Player recipient, Item item) {
+            this.sender = sender;
+            this.recipient = recipient;
+            this.floor = sender.floor;
+            this.item = item;
+            this.quantity = item.quantity();
+            this.generation = ++sender.giftGeneration;
+        }
+    }
+
+    private static final class PartyTravel {
+        final Player lead;
+        final List<Player> travelers;
+        final Authority.Travel kind;
+        final int depth, branch;
+        final boolean intoPit;
+
+        PartyTravel(Player lead, List<Player> travelers, Authority.Travel kind, int depth, int branch, boolean intoPit) {
+            this.lead = lead;
+            this.travelers = travelers;
+            this.kind = kind;
+            this.depth = depth;
+            this.branch = branch;
+            this.intoPit = intoPit;
+        }
+    }
+
+    private static final class VaultEscape {
+        final Player lead;
+        final LevelTransition stairs;
+        final EscapeCrystal crystal;
+        final Item reward;
+        final int score;
+
+        VaultEscape(Player lead, LevelTransition stairs, EscapeCrystal crystal, Item reward, int score) {
+            this.lead = lead;
+            this.stairs = stairs;
+            this.crystal = crystal;
+            this.reward = reward;
+            this.score = score;
+        }
+    }
+
+    private final LinkedHashMap<Integer, Player> players = new LinkedHashMap<>();
+    private final Authority authority;
+    private final Wire.Mode mode;
+    private final IntPredicate online;
+    private final Map<Long, LevelWorldContext> floors = new LinkedHashMap<>();
+    private final Map<Player, LevelTransition> transitions = new LinkedHashMap<>();
+    private final Map<LevelWorldContext, PartyTravel> partyTravel = new LinkedHashMap<>();
+    private final Map<LevelWorldContext, VaultEscape> vaultEscapes = new LinkedHashMap<>();
+    private final Map<Player, LevelTransition> confirmedVaultEntries = new IdentityHashMap<>();
+    private final Map<Player, LevelTransition> confirmedAscensions = new IdentityHashMap<>();
+    private final Map<Integer, String> rejectedTransitions = new LinkedHashMap<>();
+    private final Map<Integer, String> rejectedActions = new LinkedHashMap<>();
+    private int nextPrompt;
+    private Authority.ActorAccess scheduler;
+    private LevelWorldContext activeFloor;
+    private final ArrayDeque<String> notices = new ArrayDeque<>();
+    private boolean closed;
+    private boolean partyLost;
+    private boolean partyWon;
+    private Player finishRequested;
+
+    public DungeonWorld(List<Seat> seats, long seed, Wire.Mode mode) {
+        this(seats, seed, mode, ignored -> true);
+    }
+
+    DungeonWorld(List<Seat> seats, long seed, Wire.Mode mode, IntPredicate online) {
+        this.online = online;
+        this.mode = java.util.Objects.requireNonNull(mode);
+        if (seats == null || seats.isEmpty() || seats.size() > Wire.MAX_PLAYERS) {
+            throw new IllegalArgumentException("Expected one to four seats");
+        }
+        for (Seat seat : seats) {
+            if (seat == null || seat.id <= 0 || HeroArchetypes.roomClass(seat.heroClass) == null
+                    || seat.name == null || seat.name.isEmpty()
+                    || players.putIfAbsent(seat.id, new Player(seat, mode == Wire.Mode.SPLIT)) != null) {
+                throw new IllegalArgumentException("Invalid seat");
+            }
+        }
+        authority = Authority.acquire(players.values(), seats.size());
+        try (Authority.Scope ignored = authority.enter()) {
+            Player first = firstLivingOrSeat();
+            Dungeon.seed = seed;
+            Dungeon.daily = Dungeon.dailyReplay = false;
+            Dungeon.customSeedText = "";
+            GamesInProgress.selectedClass = HeroArchetypes.roomClass(first.seat.heroClass);
+            Dungeon.quickslot = first.quickslot;
+            Dungeon.init();
+            // Dungeon.init resets the generator stack after its seeded initialization.
+            Random.pushGenerator(seed);
+            first.hero = Dungeon.hero;
+            scheduler = access(first.hero);
+            Authority.bind(first.hero);
+            for (Player player : players.values()) {
+                if (player == first) continue;
+                player.hero = new Hero();
+                try (Authority.Scope member = authority.route(player)) {
+                    Authority.bind(player.hero);
+                    player.hero.live();
+                    HeroArchetypes.roomClass(player.seat.heroClass).initHero(player.hero);
+                    GameEvents.dungeonReady(false, new ModDataComponent());
+                }
+            }
+            startFloor(first, 1);
+        } catch (RuntimeException | Error failure) {
+            try {
+                close();
+            } catch (RuntimeException | Error cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
+    }
+
+    public boolean alive(int seat) {
+        Player player = players.get(seat);
+        return !closed && player != null && player.alive();
+    }
+
+    boolean incapacitated(int seat) {
+        Player player = players.get(seat);
+        return player != null && player.alive() && incapacitated(player);
+    }
+
+    private static boolean incapacitated(Player player) {
+        // The same branch Hero.act uses for paralysis, sleep, frost and time stasis.
+        return player.hero.paralysed > 0;
+    }
+
+    boolean finished() { return partyWon || partyLost; }
+    boolean defeated() { return partyLost; }
+
+    LevelWorldContext currentFloor(int seat) {
+        Player player = players.get(seat);
+        return player == null ? null : player.floor;
+    }
+
+    boolean seesCell(int seat, LevelWorldContext floor, int cell) {
+        Player player = players.get(seat);
+        if (player == null || player.floor != floor) return false;
+        boolean[] visible = player.fov();
+        return visible != null && cell >= 0 && cell < visible.length && visible[cell];
+    }
+
+    int depth(LevelWorldContext floor) { return floor.depth; }
+    int branch(LevelWorldContext floor) { return floor.branch; }
+
+    public boolean combat(LevelWorldContext floor) {
+        if (closed || partyLost || partyWon) return false;
+        try (Authority.Scope world = authority.enter(); Authority.Scope mounted = mount(floor)) {
+            return inCombat();
+        }
+    }
+
+    private boolean inCombat() {
+        for (Mob mob : Dungeon.level.mobs) {
+            if (!mob.isAlive() || mob.alignment != Char.Alignment.ENEMY || mob.state == mob.PASSIVE) continue;
+            for (Player player : floorMembers()) {
+                if (player.alive() && (player.fov()[mob.pos] && mob.invisible <= 0
+                        || mob.state == mob.HUNTING && ((Authority.MobAccess) mob).authorityEnemySeen() && mob.fieldOfView != null
+                        && mob.fieldOfView[player.hero.pos] && player.hero.invisible <= 0)) return true;
+            }
+        }
+        return false;
+    }
+
+    public String validate(int seat, Wire.Action action) {
+        Player player = players.get(seat);
+        if (finished() || !alive(seat)) return "You cannot act";
+        try (Authority.Scope world = authority.enter(); Authority.Scope mounted = mount(player.floor);
+             Authority.Scope member = authority.route(player)) {
+            return validate(player, action);
+        }
+    }
+
+    String bindQuickslot(int seat, Wire.BindQuickslot binding) {
+        if (finished() || !alive(seat) || promptId(seat) != 0) return "You cannot assign a quickslot now";
+        if (binding.slot < 0 || binding.slot >= QuickSlot.SIZE) return "Invalid quickslot";
+        Player player = players.get(seat);
+        try (Authority.Scope world = authority.enter(); Authority.Scope mounted = mount(player.floor);
+             Authority.Scope member = authority.route(player)) {
+            if (binding.depth != Dungeon.depth || binding.branch != Dungeon.branch) return "That floor has changed";
+            Item item = item(player, binding.itemId);
+            if (item == null || !player.hero.belongings.contains(item) || item.defaultAction() == null) {
+                return "That item cannot be assigned to a quickslot";
+            }
+            Dungeon.quickslot.setSlot(binding.slot, item);
+            return null;
+        }
+    }
+
+    String upgradeTalent(int seat, Wire.Action action) {
+        if (finished() || !alive(seat)) return "You cannot upgrade talents";
+        Player player = players.get(seat);
+        try (Authority.Scope world = authority.enter(); Authority.Scope mounted = mount(player.floor);
+             Authority.Scope member = authority.route(player)) {
+            if (action.depth != Dungeon.depth || action.branch != Dungeon.branch) return "That floor has changed";
+            Hero hero = player.hero;
+            Talent choice = null;
+            for (int tier = 0; tier < hero.talents.size(); tier++) {
+                for (Map.Entry<Talent, Integer> entry : hero.talents.get(tier).entrySet()) {
+                    Talent talent = entry.getKey();
+                    if (!talent.name().equals(action.token)) continue;
+                    // Hero.upgradeTalent touches every tier containing this talent.
+                    if (choice != null || entry.getValue() >= talent.maxPoints() || hero.talentPointsAvailable(tier + 1) <= 0) {
+                        return "That talent cannot be upgraded";
+                    }
+                    choice = talent;
+                }
+            }
+            if (choice == null) return "That talent is not available";
+            hero.upgradeTalent(choice);
+            Statistics.qualifiedForRandomVictoryBadge = false;
+            return null;
+        }
+    }
+
+    int promptId(int seat) {
+        Player player = players.get(seat);
+        if (player == null || !player.alive() || finished() || player.prompt == null
+                || player.floor != player.prompt.floor) return 0;
+        if (player.prompt.stillValid != null && !player.prompt.stillValid.getAsBoolean()) {
+            player.prompt = null;
+            return 0;
+        }
+        RoomPrompts.Request request = player.prompt.action;
+        // Outfit validity reads the mounted Ghost quest and the authoritative rose slots.
+        if (request.kind == RoomPrompts.Kind.GHOST_OUTFIT) return player.prompt.id;
+        if (request.kind == RoomPrompts.Kind.REWARD ? !request.rewardInReach(player.hero)
+                : (request.progressionSource() != null || request.kind == RoomPrompts.Kind.UPGRADE
+                || request.kind == RoomPrompts.Kind.AUGMENT) && !request.validFor(player.hero)) {
+            player.prompt = null;
+            return 0;
+        }
+        return player.prompt.id;
+    }
+
+    long promptOpenedAt(int seat) { return players.get(seat).prompt.openedAt; }
+
+    void clearPrompt(int seat) {
+        Player player = players.get(seat);
+        if (player != null) player.prompt = null;
+    }
+
+    void forgetGiftOffers(int seat) {
+        Player player = players.get(seat);
+        if (player != null) {
+            player.offeredGift = null;
+            player.giftGeneration++;
+        }
+    }
+
+    void stopAutomaticAction(int seat) {
+        Player player = players.get(seat);
+        if (player != null) stopAutomaticAction(player);
+    }
+
+    private static void stopAutomaticAction(Player player) {
+        if (player.automatic != null && player.automatic.cellAction == null) player.hero.resting = false;
+        player.automatic = null;
+    }
+
+    private boolean canContinue(Player player, AutoAction automatic) {
+        Hero hero = player.hero;
+        return player.alive() && interrupts(hero) == automatic.interrupts && hero.pos == automatic.pos
+                && !hero.rooted && !incapacitated(player) && player.prompt == null
+                && (automatic.grave != null ? canRevive(player, automatic.grave)
+                        : automatic.cellAction != null || hero.resting);
+    }
+
+    private static int interrupts(Hero hero) {
+        return ((Authority.HeroAccess) hero).authorityInterrupts();
+    }
+
+    Wire.Action nextAutomaticStep(int seat, int round, int depth, int branch, long now) {
+        Player player = players.get(seat);
+        AutoAction automatic = player.automatic;
+        if (automatic == null) return null;
+        if (!canContinue(player, automatic)) {
+            stopAutomaticAction(player);
+            return null;
+        }
+        if (now - automatic.nextStepAt < 0) return null;
+        Wire.Command command = automatic.grave != null ? Wire.Command.REVIVE
+                : automatic.cellAction == null ? Wire.Command.REST : Wire.Command.NATIVE_CELL;
+        return player.queuedStep = new Wire.Action(round, depth, branch, command, automatic.target);
+    }
+
+    boolean isAutomaticStep(int seat, Wire.Action action) { return players.get(seat).queuedStep == action; }
+    private void continueAfterStep(Player player, AutoAction automatic, int beforeInterrupts) {
+        automatic.nextStepAt = System.nanoTime() + AUTO_STEP_INTERVAL;
+        automatic.interrupts = beforeInterrupts;
+        automatic.pos = player.hero.pos;
+        if (canContinue(player, automatic)) player.automatic = automatic;
+    }
+
+    Wire.Prompt prompt(int seat) {
+        int id = promptId(seat);
+        if (id == 0) return clearPromptPacket();
+        Player player = players.get(seat);
+        RoomPrompts.Request action = player.prompt.action;
+        List<Integer> items = java.util.Collections.emptyList();
+        List<String> options = java.util.Collections.emptyList();
+        Wire.PromptKind kind;
+        switch (action.kind) {
+            case CELL: return new Wire.Prompt(id, promptText(action.title), player.prompt.openerId);
+            case ITEM:
+                kind = action.alchemy ? Wire.PromptKind.ALCHEMY_ITEM : Wire.PromptKind.ITEM;
+                items = new ArrayList<>();
+                try (Authority.Scope scope = authority.enter(); Authority.Scope mounted = mount(player.floor);
+                     Authority.Scope member = authority.route(player)) {
+                    for (Item candidate : player.hero.belongings) {
+                        if (action.accepts(candidate)) items.add(player.ids.computeIfAbsent(candidate, ignored -> player.nextItem++));
+                        if (items.size() == Wire.MAX_PROMPT_ITEMS) break;
+                    }
+                }
+                break;
+            case OPTIONS:
+                kind = action.alchemy ? Wire.PromptKind.ALCHEMY_OPTIONS : Wire.PromptKind.OPTIONS;
+                options = new ArrayList<>(action.options.length);
+                for (String option : action.options) options.add(promptText(option));
+                break;
+            case ENCHANTMENT:
+                options = new ArrayList<>(action.options.length);
+                for (String option : action.options) options.add(promptText(option));
+                List<String> descriptions = new ArrayList<>(action.enchantmentInfo.size());
+                for (String text : action.enchantmentInfo) descriptions.add(boundedRewardText(text, Wire.MAX_ENCHANTMENT_INFO));
+                return new Wire.Prompt(id, promptText(action.title), promptText(action.body), options, descriptions);
+            case ALCHEMY:
+                return alchemyPrompt(id, player, action.workbench);
+            case SUBCLASS:
+            case ABILITY:
+                int sourceId = player.ids.computeIfAbsent(action.progressionSource(), ignored -> player.nextItem++);
+                return new Wire.Prompt(id, action.kind == RoomPrompts.Kind.SUBCLASS
+                        ? Wire.PromptKind.SUBCLASS : Wire.PromptKind.ABILITY, sourceId);
+            case BUY:
+                return new Wire.Prompt(id, Wire.PromptKind.BUY, action.stockCell() + 1);
+            case SELL:
+                int saleId = player.ids.computeIfAbsent(action.saleItem(), ignored -> player.nextItem++);
+                return new Wire.Prompt(id, Wire.PromptKind.SELL, saleId);
+            case UPGRADE:
+                int upgradeTarget = player.ids.computeIfAbsent(action.targetItem, ignored -> player.nextItem++);
+                int upgradeSource = action.upgradeDetached() ? 0
+                        : player.ids.computeIfAbsent(action.upgradeSource(), ignored -> player.nextItem++);
+                return new Wire.Prompt(id, new Wire.Upgrade(upgradeTarget, upgradeSource,
+                        action.upgradeDetached() ? nativeImage(action.upgradeSource()) : 0));
+            case AUGMENT:
+                int augmentId = player.ids.computeIfAbsent(action.targetItem, ignored -> player.nextItem++);
+                return new Wire.Prompt(id, Wire.PromptKind.AUGMENT, augmentId);
+            case GHOST_OUTFIT:
+                try (Authority.Scope scope = authority.enter(); Authority.Scope mounted = mount(player.floor);
+                     Authority.Scope member = authority.route(player)) {
+                    if (!action.validFor(player.hero)) {
+                        player.prompt = null;
+                        return clearPromptPacket();
+                    }
+                    int roseId = player.ids.computeIfAbsent(action.progressionSource(), ignored -> player.nextItem++);
+                    return new Wire.Prompt(id, Wire.PromptKind.GHOST_OUTFIT, roseId);
+                }
+            case REWARD:
+                return rewardPrompt(id, player, action);
+            case DIVINATION:
+                return divinationPrompt(id, player, action.discoveries);
+            default: throw new AssertionError(action.kind);
+        }
+        return new Wire.Prompt(id, kind, promptText(action.title), promptText(action.body), options, items);
+    }
+
+    private static Wire.Prompt clearPromptPacket() {
+        return new Wire.Prompt(0, Wire.PromptKind.NONE, "", "", java.util.Collections.emptyList(), java.util.Collections.emptyList());
+    }
+
+    private Wire.Prompt divinationPrompt(int id, Player player, RoomPrompts.Discoveries discoveries) {
+        List<Wire.Discovery> previews = new ArrayList<>(discoveries.items.size());
+        try (Authority.Scope scope = authority.enter(); Authority.Scope mounted = mount(player.floor);
+             Authority.Scope member = authority.route(player)) {
+            for (Item item : discoveries.items) {
+                String type = item.getClass().getName();
+                String prefix = "com.shatteredpixel.shatteredpixeldungeon.";
+                String key = type.startsWith(prefix) ? type.substring(prefix.length()) + ".name" : "";
+                previews.add(new Wire.Discovery(nativeImage(item), key, promptText(item.title())));
+            }
+        }
+        return new Wire.Prompt(id, new Wire.Divination(discoveries.scrollImage, previews));
+    }
+
+    private Wire.Prompt rewardPrompt(int id, Player player, RoomPrompts.Request action) {
+        List<Wire.RewardItem> previews = new ArrayList<>(Wire.REWARD_CHOICES);
+        try (Authority.Scope scope = authority.enter(); Authority.Scope mounted = mount(player.floor);
+             Authority.Scope member = authority.route(player)) {
+            if (!action.validFor(player.hero)) {
+                player.prompt = null;
+                return clearPromptPacket();
+            }
+            for (Item reward : action.rewardItems()) {
+                // Read the offer in this seat's vanilla context, without identifying or modifying it.
+                previews.add(new Wire.RewardItem(nativeImage(reward), promptText(reward.title()),
+                        boundedRewardText(reward.info(), Wire.MAX_REWARD_INFO)));
+            }
+        }
+        return new Wire.Prompt(id, promptText(action.title), boundedRewardText(action.body, Wire.MAX_REWARD_BODY), previews);
+    }
+
+    private static String boundedRewardText(String text, int bytesLeft) {
+        if (text == null) return "";
+        int end = 0;
+        while (end < text.length()) {
+            int cp = text.codePointAt(end);
+            int bytes = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+            if (bytes > bytesLeft) return text.substring(0, end);
+            bytesLeft -= bytes;
+            end += Character.charCount(cp);
+        }
+        return text;
+    }
+
+    private Wire.Prompt alchemyPrompt(int id, Player player, RoomAlchemy.Workbench workbench) {
+        List<Wire.AlchemyItem> inputs = new ArrayList<>(workbench.inputs.size());
+        List<Wire.AlchemyOutput> outputs = new ArrayList<>(workbench.outputs.size());
+        List<Integer> eligible = new ArrayList<>(workbench.eligible.size());
+        try (Authority.Scope scope = authority.enter(); Authority.Scope mounted = mount(player.floor);
+             Authority.Scope member = authority.route(player)) {
+            for (Item input : workbench.inputs) inputs.add(alchemyItem(input));
+            for (RoomAlchemy.Output output : workbench.outputs) {
+                outputs.add(new Wire.AlchemyOutput(alchemyItem(output.item), output.cost));
+            }
+            for (Item item : workbench.eligible) {
+                eligible.add(player.ids.computeIfAbsent(item, ignored -> player.nextItem++));
+            }
+        }
+        return new Wire.Prompt(id, new Wire.Alchemy(workbench.energy, workbench.toolkitEnergy,
+                workbench.canRepeat, inputs, outputs, eligible));
+    }
+
+    private static Wire.AlchemyItem alchemyItem(Item item) {
+        String info = item.info();
+        int end = info == null ? 0 : Math.min(1000, info.codePointCount(0, info.length()));
+        return new Wire.AlchemyItem(nativeImage(item), Math.max(0, item.quantity()), promptText(item.title()),
+                end == 0 ? "" : info.substring(0, info.offsetByCodePoints(0, end)));
+    }
+
+    private static String promptText(String text) {
+        if (text == null) return "";
+        int end = Math.min(120, text.codePointCount(0, text.length()));
+        return text.substring(0, text.offsetByCodePoints(0, end));
+    }
+
+    private boolean matchesPrompt(Player player, Wire.Action action) {
+        int id = promptId(player.seat.id);
+        if (id == 0 || !Integer.toString(id).equals(action.token)) return false;
+        RoomPrompts.Request request = player.prompt.action;
+        if (request.validFor(player.hero)) return true;
+        if (request.kind == RoomPrompts.Kind.REWARD) player.prompt = null;
+        return false;
+    }
+
+    private static String validatePromptResponse(Player player, int target) {
+        if (target == 0) return null;
+        RoomPrompts.Request request = player.prompt.action;
+        switch (request.kind) {
+            case CELL:
+                return cell(target - 1) && (player.fov()[target - 1] || player.visited()[target - 1] || player.mapped()[target - 1])
+                        ? null : "That target is not visible or explored";
+            case ITEM:
+                Item item = item(player, target);
+                return item != null && request.accepts(item) ? null : "That item can no longer be selected";
+            case OPTIONS:
+            case ENCHANTMENT:
+                return target <= request.options.length ? null : "Invalid option";
+            case ALCHEMY:
+                return request.workbench.accepts(target) ? null : "That workbench choice is not available";
+            case UPGRADE:
+                return target <= 2 ? null : "Invalid upgrade choice";
+            case AUGMENT:
+                return request.acceptsAugment(target) ? null : "That augmentation is not available";
+            case GHOST_OUTFIT:
+                return target <= 2 ? null : "Invalid outfit slot";
+            case REWARD:
+                return request.acceptsReward(target) ? null : "Invalid reward choice";
+            case DIVINATION:
+                return "Divination results can only be dismissed";
+            case SUBCLASS:
+            case ABILITY:
+                return request.acceptsProgression(target) ? null : "Invalid progression choice";
+            case BUY:
+            case SELL:
+                return request.acceptsTrade(target) ? null : "That trade choice is not available";
+            default: return "Invalid prompt";
+        }
+    }
+
+    /** Called only for validated inputs; following a route to a stair is not a travel request. */
+    boolean collectiveTravel(int seat, Wire.Action action) {
+        Player player = players.get(seat);
+        switch (action.command) {
+            case ASCEND:
+            case DESCEND:
+                return mode == Wire.Mode.GROUP;
+            case ITEM_ACTION:
+                return item(player, action.target) instanceof ScrollOfPassage && Scroll.AC_READ.equals(action.token);
+            case PROMPT_RESPONSE:
+                return action.target > 0 && player.prompt != null && player.prompt.collectiveTravel
+                        && (player.prompt.action.kind != RoomPrompts.Kind.OPTIONS || action.target == 1);
+            case NATIVE_CELL:
+                if (mode != Wire.Mode.GROUP || player.queuedStep == action) return false;
+                try (Authority.Scope world = authority.enter(); Authority.Scope mounted = mount(player.floor);
+                     Authority.Scope member = authority.route(player)) {
+                    return groupStairs(player, action.target) != null;
+                }
+            default:
+                return false;
+        }
+    }
+
+    private String validate(Player player, Wire.Action action) {
+        if (action == null || action.command == null || action.target < 0) return "Invalid action";
+        Hero hero = player.hero;
+        Level level = Dungeon.level;
+        if (action.depth != Dungeon.depth || action.branch != Dungeon.branch) return "That floor has changed";
+        int target = action.target;
+        if (action.command == Wire.Command.PROMPT_RESPONSE) {
+            if (!matchesPrompt(player, action)) return "That prompt has expired";
+            if (target != 0 && hero.paralysed > 0) return "You are paralysed";
+            return validatePromptResponse(player, target);
+        }
+        if (promptId(player.seat.id) != 0 && action.command != Wire.Command.WAIT) return "Answer or cancel the current prompt";
+        if (hero.paralysed > 0 && action.command != Wire.Command.WAIT) return "You are paralysed";
+        switch (action.command) {
+            case WAIT:
+                return target == 0 ? null : "Invalid wait";
+            case SEARCH:
+                return target == 0 ? null : "Invalid search";
+            case NATIVE_CELL:
+                return known(player, target) ? null : "That tile is not visible or explored";
+            case ITEM_ACTION:
+                return offeredAction(player, action, item(player, target)) != null
+                        ? null : "That item no longer offers this action";
+            case OFFER_GIFT:
+                return canOfferGift(player, players.get(target)) ? null : "That teammate cannot receive a gift here";
+            case REVIVE:
+                return canRevive(player, grave(target)) ? null : "That tombstone is no longer visible";
+            case ACTIVATE_SKILL:
+                return target > 0 && RoomActionIndicator.offeredBuffId() == target ? null : "That action is no longer available";
+            case REST:
+                return target <= 1 ? null : "Invalid rest mode";
+            case MOVE:
+                if (!cell(target) || !level.adjacent(hero.pos, target)) return "Move one tile at a time";
+                if (hero.rooted) return "You are rooted";
+                if (Actor.findChar(target) != null) return "Tile occupied";
+                int terrain = level.map[target];
+                if (terrain == Terrain.LOCKED_DOOR) return Notes.keyCount(new IronKey(Dungeon.depth)) > 0 ? null : "Need an iron key";
+                if (terrain == Terrain.CRYSTAL_DOOR) return Notes.keyCount(new CrystalKey(Dungeon.depth)) > 0 ? null : "Need a crystal key";
+                if (terrain == Terrain.LOCKED_EXIT) return Notes.keyCount(new WornKey(Dungeon.depth)) > 0 ? null : "Need a worn key";
+                return !level.pit[target] && (level.passable[target] || level.avoid[target]) ? null : "Tile blocked";
+            case ATTACK:
+                Mob enemy = enemy(player, target);
+                if (enemy == null) return "No visible enemy";
+                if (enemy.heroShouldInteract()) return enemy.canInteract(hero) ? null : "Enemy out of reach";
+                if (hero.isCharmedBy(enemy)) return "You are charmed";
+                return hero.canAttack(enemy) ? null : "Enemy out of reach";
+            case DESCEND:
+            case ASCEND:
+                if (target != 0) return "Invalid stair request";
+                LevelTransition stairs = transitionFor(hero, direction(action.command));
+                if (stairs == null) return mode == Wire.Mode.GROUP
+                        ? "Gather at the requested stairs" : "Stand on the requested stairs";
+                return transitionError(traveler(hero, stairs), stairs);
+            default:
+                return "Unsupported action";
+        }
+    }
+
+    String takeActionError(int seat) { return rejectedActions.remove(seat); }
+
+    private static String offeredAction(Player player, Wire.Action action, Item item) {
+        if (item == null || action.token == null || !player.hero.belongings.contains(item)) return null;
+        // Some vanilla execute overrides compare token identity rather than String equality.
+        for (String offered : item.actions(player.hero)) {
+            if (action.token.equals(offered)) return offered;
+        }
+        return null;
+    }
+
+    private Mob enemy(Player player, int id) {
+        Actor actor = Actor.findById(id);
+        if (!(actor instanceof Mob)) return null;
+        Mob mob = (Mob) actor;
+        return mob.isActive() && mob.alignment == Char.Alignment.ENEMY && mob.invisible == 0
+                && cell(mob.pos) && player.fov()[mob.pos] ? mob : null;
+    }
+
+    private static boolean cell(int cell) { return cell >= 0 && cell < Dungeon.level.length(); }
+
+    private static Item item(Player player, int id) {
+        for (Item item : player.hero.belongings) {
+            Integer known = player.ids.get(item);
+            if (known != null && known == id && item.quantity() > 0) return item;
+        }
+        return null;
+    }
+
+    private boolean canOfferGift(Player sender, Player recipient) {
+        return recipient != null && recipient != sender && online.test(sender.seat.id) && online.test(recipient.seat.id)
+                && sender.alive() && recipient.alive() && sender.floor == recipient.floor
+                && !(sender.floor.level instanceof VaultLevel)
+                && seesCell(sender.seat.id, sender.floor, recipient.hero.pos)
+                && seesCell(recipient.seat.id, sender.floor, sender.hero.pos)
+                && sender.floor.level.adjacent(sender.hero.pos, recipient.hero.pos);
+    }
+
+    private static boolean giftable(Player sender, Item item) {
+        return item.quantity() > 0 && !item.unique && !(item instanceof Bag || item instanceof Artifact
+                || item instanceof ClassArmor || item instanceof Pickaxe || item instanceof BeaconOfReturning
+                || item instanceof Bomb) && !item.isEquipped(sender.hero)
+                && sender.hero.belongings.contains(item) && sender.hero.belongings.backpack.contains(item);
+    }
+
+    private void selectGift(Player sender, Player recipient) {
+        long recipientGeneration = recipient.giftGeneration;
+        RoomPrompts.item(sender.hero, null, new WndBag.ItemSelector() {
+            @Override public String textPrompt() { return "Choose an item to give to " + recipient.seat.name; }
+            @Override public boolean itemSelectable(Item item) { return giftable(sender, item); }
+            @Override public void onSelect(Item item) {
+                if (item == null) return;
+                if (recipient.giftGeneration != recipientGeneration || !canOfferGift(sender, recipient)) {
+                    Authority.requirePresentation("That teammate can no longer receive the gift");
+                    return;
+                }
+                sender.offeredGift = new Gift(sender, recipient, item);
+            }
+        });
+    }
+
+    private boolean giftValid(Gift gift) {
+        return gift.sender.floor == gift.floor && gift.sender.giftGeneration == gift.generation
+                && canOfferGift(gift.sender, gift.recipient) && gift.item.quantity() == gift.quantity
+                && giftable(gift.sender, gift.item);
+    }
+
+    private void publishGifts() {
+        for (Player sender : floorMembers()) {
+            Gift gift = sender.offeredGift;
+            if (gift == null) continue;
+            sender.offeredGift = null;
+            Player recipient = gift.recipient;
+            if (!giftValid(gift) || promptId(recipient.seat.id) != 0) {
+                rejectedActions.put(sender.seat.id, "That teammate is no longer available to receive the gift");
+                continue;
+            }
+            stopAutomaticAction(recipient);
+            String body;
+            try (Authority.Scope member = authority.route(sender)) {
+                body = sender.seat.name + " offers " + gift.quantity + " × " + wireName(gift.item.name()) + ".";
+            }
+            RoomPrompts.Request request = RoomPrompts.optionRequest(recipient.hero, null, "Item gift", body,
+                    new String[]{"Accept", "Decline"}, choice -> {
+                        if (choice != null && choice == 0) acceptGift(gift);
+                    });
+            recipient.prompt = new PendingPrompt(++nextPrompt, gift.floor, request, () -> giftValid(gift));
+        }
+    }
+
+    private void acceptGift(Gift gift) {
+        if (!giftValid(gift)) return;
+        Player sender = gift.sender;
+        Item item = gift.item;
+        if (!canCollect(gift.recipient.hero.belongings.backpack, item)) {
+            Authority.requirePresentation("Your backpack has no room for this gift");
+            return;
+        }
+        try (Authority.Scope member = authority.route(sender)) {
+            item.detachAll(sender.hero.belongings.backpack);
+            sender.ids.remove(item);
+        }
+        if (!item.collect()) {
+            try (Authority.Scope member = authority.route(sender)) {
+                if (!item.collect()) Dungeon.level.drop(item, sender.hero.pos).sprite.drop(sender.hero.pos);
+            }
+            Authority.requirePresentation("This item could not be transferred");
+        }
+    }
+
+    private static boolean canCollect(Bag bag, Item item) {
+        for (Item entry : bag.items) {
+            if (entry instanceof Bag && ((Bag) entry).canHold(item) && canCollect((Bag) entry, item)) return true;
+        }
+        return bag.canHold(item);
+    }
+
+    private static Wire.Stair direction(Wire.Command command) {
+        return command == Wire.Command.ASCEND ? Wire.Stair.UP : Wire.Stair.DOWN;
+    }
+
+    private static Wire.Stair direction(LevelTransition transition) {
+        return transition.type == LevelTransition.Type.REGULAR_EXIT || transition.type == LevelTransition.Type.BRANCH_EXIT
+                ? Wire.Stair.DOWN : Wire.Stair.UP;
+    }
+
+    private LevelTransition transitionFor(Hero hero, Wire.Stair wanted) {
+        if (mode == Wire.Mode.SPLIT) {
+            LevelTransition transition = Dungeon.level.getTransition(hero.pos);
+            return transition != null && direction(transition) == wanted ? transition : null;
+        }
+        for (LevelTransition transition : Dungeon.level.transitions) {
+            if (direction(transition) == wanted && teamAtTransition(transition)) return transition;
+        }
+        return null;
+    }
+
+    private boolean teamAtTransition(LevelTransition transition) {
+        boolean onStairs = false;
+        int width = Dungeon.level.width();
+        for (Player player : floorMembers()) {
+            if (!player.alive()) continue;
+            int x = player.hero.pos % width, y = player.hero.pos / width;
+            if (x < transition.left - 1 || x > transition.right + 1 || y < transition.top - 1 || y > transition.bottom + 1) {
+                return false;
+            }
+            if (player.hero.rooted || player.hero.paralysed > 0) return false;
+            onStairs |= transition.inside(player.hero.pos);
+        }
+        return onStairs;
+    }
+
+    private Hero traveler(Hero requester, LevelTransition transition) {
+        if (mode == Wire.Mode.SPLIT) return requester;
+        Hero first = null;
+        boolean mine = transition.type == LevelTransition.Type.BRANCH_ENTRANCE
+                || transition.type == LevelTransition.Type.BRANCH_EXIT;
+        for (Player player : floorMembers()) {
+            // A gathered bearer must lead the ascent even when a teammate is standing
+            // on the actual stair cell. Otherwise a Group vote could bypass the curse.
+            if (!mine && player.alive() && direction(transition) == Wire.Stair.UP && hasAmulet(player.hero)) return player.hero;
+            if (player.alive() && transition.inside(player.hero.pos)) {
+                if (mine && player.hero.belongings.getItem(Pickaxe.class) != null) return player.hero;
+                if (first == null) first = player.hero;
+            }
+        }
+        return first == null ? requester : first;
+    }
+
+    private static boolean hasAmulet(Hero hero) {
+        return hero.belongings.getItem(Amulet.class) != null;
+    }
+
+    private String transitionError(Hero hero, LevelTransition transition) {
+        Level level = Dungeon.level;
+        if (!hero.isAlive() || hero.rooted || hero.paralysed > 0 || level.locked || !openLanding(level, transition)) {
+            return "The stairs are locked";
+        }
+        if (transition.type == LevelTransition.Type.SURFACE) {
+            return hasAmulet(hero) && hero.buff(AscensionChallenge.class) != null
+                    ? null : "Only the ascending Amulet bearer can leave for the surface";
+        }
+        if (transition.destDepth < 1 || transition.destBranch < 0 || transition.destType == null
+                || transition.destDepth == Dungeon.depth && transition.destBranch == Dungeon.branch) {
+            return "The stairs have no destination";
+        }
+        if (level instanceof VaultLevel) return "Use the escape crystal to leave the vault";
+        if (vaultEntrance(level, transition)) return vaultEntryError(hero);
+        if (transition.type == LevelTransition.Type.BRANCH_EXIT) {
+            if (!Blacksmith.Quest.given() || Blacksmith.Quest.completed()) return "The blacksmith has not opened the mine";
+            if (!Blacksmith.Quest.started() && hero.belongings.getItem(Pickaxe.class) == null) return "Bring the quest pickaxe";
+        }
+        if (level instanceof MiningLevel && !Blacksmith.Quest.completed() && hero.belongings.getItem(Pickaxe.class) == null) {
+            return "Bring the quest pickaxe";
+        }
+        if (hero.buff(AscensionChallenge.class) != null && transition.type == LevelTransition.Type.BRANCH_EXIT) {
+            return "The Amulet's curse keeps you on the main route";
+        }
+        return null;
+    }
+
+    private static boolean vaultEntrance(Level level, LevelTransition stairs) {
+        return level instanceof CityLevel && !(level instanceof VaultLevel) && stairs.type == LevelTransition.Type.BRANCH_EXIT;
+    }
+
+    private String vaultEntryError(Hero lead) {
+        if (!RoomVault.canEnter(lead)) return "The Imp's vault is not available to this hero";
+        if (mode == Wire.Mode.GROUP) {
+            for (Player teammate : floorMembers()) {
+                if (teammate.alive() && !RoomVault.canEnter(teammate.hero)) return "A teammate cannot enter the vault";
+            }
+        } else {
+            // One shared Imp quest; in Split the first entrant claims it until they escape or die.
+            for (Player player : players.values()) {
+                if (player.hero != lead && player.alive() && player.floor.level instanceof VaultLevel) {
+                    return "Another explorer is already in the vault";
+                }
+            }
+        }
+        return null;
+    }
+
+    private void offerVaultEntry(Player lead, LevelTransition stairs) {
+        try (Authority.Scope capture = RoomPrompts.capture(request -> openPrompt(lead, request, mode == Wire.Mode.GROUP, 0))) {
+            RoomVault.confirmEntry(lead.hero, () -> {
+                Level level = Dungeon.level;
+                boolean atStairs = mode == Wire.Mode.GROUP ? teamAtTransition(stairs) : level.getTransition(lead.hero.pos) == stairs;
+                String error = atStairs ? transitionError(lead.hero, stairs) : "Gather at the vault entrance";
+                if (error != null) Authority.requirePresentation(error);
+                else {
+                    confirmedVaultEntries.put(lead, stairs);
+                    transitions.put(lead, stairs);
+                }
+            });
+        }
+    }
+
+    private String requestVaultEscape(Hero hero, EscapeCrystal crystal, Item reward, int score) {
+        LevelWorldContext source = activeFloor;
+        Player lead = player(hero);
+        if (lead == null || lead.floor != source || !(source.level instanceof VaultLevel) || !lead.alive()
+                || !hero.belongings.contains(crystal) || !RoomVault.hasStash(crystal) || Imp.Quest.isCompleted()) {
+            return "The escape crystal is no longer available";
+        }
+        if (vaultEscapes.containsKey(source)) return "The party is already leaving the vault";
+        LevelTransition stairs = source.level.getTransition(LevelTransition.Type.BRANCH_ENTRANCE);
+        if (stairs == null || stairs.type != LevelTransition.Type.BRANCH_ENTRANCE) return "The vault has no exit";
+        vaultEscapes.put(source, new VaultEscape(lead, stairs, crystal, reward, score));
+        return null;
+    }
+
+    private static boolean startsAscension(Hero hero, LevelTransition transition) {
+        return Dungeon.level instanceof HallsBossLevel && transition.type == LevelTransition.Type.REGULAR_ENTRANCE
+                && hasAmulet(hero) && hero.buff(AscensionChallenge.class) == null;
+    }
+
+    private void offerAscension(Player bearer, LevelTransition stairs) {
+        if (bearer.prompt != null) return;
+        Hero hero = bearer.hero;
+        Item amulet = hero.belongings.getItem(Amulet.class);
+        try (Authority.Scope capture = RoomPrompts.capture(request -> openPrompt(bearer, request, mode == Wire.Mode.GROUP, 0))) {
+            ItemRoomConfirmations.options(hero, amulet, Messages.get(Amulet.class, "ascent_title"),
+                    Messages.get(Amulet.class, "ascent_desc"), new String[]{
+                            Messages.get(Amulet.class, "ascent_yes"), Messages.get(Amulet.class, "ascent_no")}, choice -> {
+                if (choice == null || choice != 0) return;
+                boolean gathered = mode == Wire.Mode.GROUP ? teamAtTransition(stairs)
+                        : Dungeon.level.getTransition(hero.pos) == stairs;
+                String error = gathered && hero.belongings.contains(amulet) && startsAscension(hero, stairs)
+                        ? transitionError(hero, stairs) : "Gather at the stairs with the Amulet";
+                if (error != null) Authority.requirePresentation(error);
+                else {
+                    confirmedAscensions.put(bearer, stairs);
+                    transitions.put(bearer, stairs);
+                }
+            });
+        }
+    }
+
+    private static boolean openLanding(Level level, LevelTransition transition) {
+        int center = transition.cell();
+        // Some boss stairs (e.g. DM-300 and Dwarf King) are passable but beyond a sealed gate.
+        return center >= 0 && center < level.length() && level.passable[center] && !level.pit[center]
+                && !level.invalidHeroPos(center);
+    }
+
+    private Wire.Stair stair(Hero hero) {
+        LevelTransition here = Dungeon.level.getTransition(hero.pos);
+        if (here != null && (mode == Wire.Mode.SPLIT || teamAtTransition(here))
+                && transitionError(traveler(hero, here), here) == null) return direction(here);
+        if (mode == Wire.Mode.GROUP) {
+            LevelTransition stairs = transitionFor(hero, Wire.Stair.DOWN);
+            if (stairs == null) stairs = transitionFor(hero, Wire.Stair.UP);
+            if (stairs != null && transitionError(traveler(hero, stairs), stairs) == null) return direction(stairs);
+        }
+        return Wire.Stair.NONE;
+    }
+
+    /** Group votes authorize one party transfer; split floors resolve only their own occupants. */
+    public void resolve(LevelWorldContext floor, Map<Integer, Wire.Action> actions, boolean combatRound) {
+        if (closed || partyLost || partyWon) return;
+        try (Authority.Scope world = authority.enter(); Authority.Scope mounted = mount(floor);
+             Authority.Scope travel = authority.travelWith(this::requestTravel);
+             Authority.Scope escape = RoomVault.captureEscape(this::requestVaultEscape)) {
+            List<Player> pending = new ArrayList<>();
+            List<Player> forced = new ArrayList<>();
+            for (Player player : floorMembers()) {
+                if (!player.alive()) continue;
+                if (incapacitated(player) && online.test(player.seat.id)) forced.add(player);
+                else if (actions.get(player.seat.id) != null) pending.add(player);
+            }
+            if (mode == Wire.Mode.GROUP && (queueGroupTravel(pending, actions, combatRound, Wire.Command.DESCEND)
+                    || queueGroupTravel(pending, actions, combatRound, Wire.Command.ASCEND))) return;
+            if (pending.isEmpty() && forced.isEmpty()) return;
+            boolean advancingForced = pending.isEmpty();
+            List<Player> advanced = new ArrayList<>(pending.size() + forced.size());
+            for (Player player : pending) {
+                if (access(player.hero).authorityTime() < Actor.now()) player.hero.timeToNow();
+            }
+            for (int iterations = 0; iterations < MAX_ACTS_PER_RESOLUTION; iterations++) {
+                pending.removeIf(player -> !player.alive());
+                forced.removeIf(player -> !player.alive() || !incapacitated(player));
+                if (firstLiving() == null) break;
+                Player nextPlayer = null;
+                Actor next = null;
+                for (Player player : pending) {
+                    if (next == null || TURN_ORDER.compare(player.hero, next) < 0) {
+                        nextPlayer = player;
+                        next = player.hero;
+                    }
+                }
+                float horizon = Float.POSITIVE_INFINITY;
+                if (next == null) {
+                    for (Player player : advanced) {
+                        if (player.alive()) horizon = Math.min(horizon, access(player.hero).authorityTime());
+                    }
+                    if (!Float.isFinite(horizon) && !(advancingForced && advanced.isEmpty() && !forced.isEmpty())) break;
+                }
+                if (advancingForced) {
+                    for (Player player : forced) {
+                        if (access(player.hero).authorityTime() < Actor.now()) player.hero.timeToNow();
+                        if (access(player.hero).authorityTime() < horizon
+                                && (next == null || TURN_ORDER.compare(player.hero, next) < 0)) {
+                            nextPlayer = player;
+                            next = player.hero;
+                        }
+                    }
+                }
+                Actor automatic = access(firstLivingOrSeat().hero).authorityNextNonHero(horizon);
+                if (automatic != null && (next == null || TURN_ORDER.compare(automatic, next) < 0)) {
+                    next = automatic;
+                    nextPlayer = null;
+                }
+                if (next == null) break;
+                if (iterations == MAX_ACTS_PER_RESOLUTION - 1) {
+                    throw new IllegalStateException("Actor timeline did not settle on " + floor.depth + ":" + floor.branch
+                            + ": " + next.getClass().getName() + " #" + next.id()
+                            + " at " + access(next).authorityTime() + " (now " + Actor.now() + ", horizon " + horizon + ")");
+                }
+                if (nextPlayer != null) {
+                    pending.remove(nextPlayer);
+                    forced.remove(nextPlayer);
+                    // A preceding mob/buff can change control even after a packet was accepted.
+                    if (incapacitated(nextPlayer) ? forcedTurn(nextPlayer)
+                            : submittedTurn(nextPlayer, actions.get(nextPlayer.seat.id))) {
+                        advanced.add(nextPlayer);
+                        // Opening a selector or declining a prompt does not advance sleeping allies.
+                        advancingForced = true;
+                    }
+                } else {
+                    simulate(next);
+                }
+                refreshVision(floor);
+                updateNotices();
+                if (partyTravel.containsKey(floor) || vaultEscapes.containsKey(floor)) break;
+            }
+            // Update native sight before publishing the next decision, so a discovery returns
+            // control instead of submitting a step that would only be interrupted on execution.
+            for (Player player : floor.members) {
+                AutoAction automatic = player.automatic;
+                if (automatic == null) continue;
+                if (canContinue(player, automatic)) {
+                    try (Authority.Scope member = authority.route(player)) {
+                        player.hero.checkVisibleMobs();
+                    }
+                }
+                if (!canContinue(player, automatic)) stopAutomaticAction(player);
+                else if (automatic.grave != null && automatic.turnsLeft == 0) {
+                    stopAutomaticAction(player);
+                    revive(player, automatic.grave);
+                }
+            }
+            publishGifts();
+            updateNotices();
+        }
+    }
+
+    private boolean queueGroupTravel(List<Player> pending, Map<Integer, Wire.Action> actions, boolean combatRound,
+                                     Wire.Command command) {
+        int votes = 0;
+        Player lead = null;
+        LevelTransition stairs = null;
+        for (Player player : pending) {
+            Wire.Action action = actions.get(player.seat.id);
+            if (player.queuedStep == action) continue; // An automatic step is not a vote to travel.
+            if (action.command != command && action.command != Wire.Command.NATIVE_CELL) continue;
+            try (Authority.Scope member = authority.route(player)) {
+                if (validate(player, action) != null) continue;
+                LevelTransition requested;
+                if (action.command == Wire.Command.NATIVE_CELL) {
+                    requested = reachableGroupStairs(player, action.target);
+                    if (requested == null || direction(requested) != direction(command)) continue;
+                    player.hero.checkVisibleMobs();
+                    try {
+                        if (!player.hero.handle(action.target)) continue;
+                        // Beside single-cell stairs in combat, vanilla selects Move; this is still a vote.
+                        if (!(player.hero.curAction instanceof HeroAction.LvlTransition
+                                || player.hero.curAction instanceof HeroAction.Move)) continue;
+                    } finally {
+                        player.hero.curAction = null;
+                    }
+                } else {
+                    requested = transitionFor(player.hero, direction(command));
+                }
+                if (stairs != null && stairs != requested) continue;
+                votes++;
+                stairs = requested;
+                lead = player(traveler(player.hero, stairs));
+            }
+            if (!combatRound) break;
+        }
+        if (lead == null || combatRound && votes != pending.size()) return false;
+        transitions.put(lead, stairs);
+        return true;
+    }
+
+    private LevelTransition reachableGroupStairs(Player player, int cell) {
+        Level level = Dungeon.level;
+        LevelTransition stairs = level.getTransition(cell);
+        return stairs != null && player.fov()[cell] && !level.plants.containsKey(cell) && teamAtTransition(stairs)
+                && transitionError(traveler(player.hero, stairs), stairs) == null ? stairs : null;
+    }
+
+    private LevelTransition groupStairs(Player player, int cell) {
+        LevelTransition stairs = reachableGroupStairs(player, cell);
+        // In peace, a mob, a heap, or an interactable door takes precedence over stairs.
+        if (stairs == null || Actor.findChar(cell) instanceof Mob || Dungeon.level.heaps.get(cell) != null) return null;
+        int terrain = Dungeon.level.map[cell];
+        return terrain == Terrain.ALCHEMY || terrain == Terrain.LOCKED_DOOR || terrain == Terrain.HERO_LKD_DR
+                || terrain == Terrain.CRYSTAL_DOOR || terrain == Terrain.LOCKED_EXIT ? null : stairs;
+    }
+
+    private boolean forcedTurn(Player player) {
+        Hero hero = player.hero;
+        Authority.ActorAccess access = access(hero);
+        float time = access.authorityTime();
+        player.queuedStep = null;
+        stopAutomaticAction(player);
+        try (Authority.Scope member = authority.route(player)) {
+            hero.curAction = hero.lastAction = null;
+            access.authorityBegin();
+            try {
+                access.authorityAct();
+            } finally {
+                access.authorityEnd();
+            }
+        }
+        return access.authorityTime() > time;
+    }
+
+    private boolean submittedTurn(Player player, Wire.Action action) {
+        boolean automaticStep = player.queuedStep == action;
+        AutoAction continuation = automaticStep ? player.automatic : null;
+        player.queuedStep = null;
+        if (automaticStep) {
+            // Another actor may have invalidated this step since the server queued it.
+            if (continuation == null || !canContinue(player, continuation)) {
+                stopAutomaticAction(player);
+                return false;
+            }
+            player.automatic = null;
+        } else {
+            stopAutomaticAction(player);
+        }
+        if (semantic(action.command)) return semanticTurn(player, action, continuation);
+        Hero hero = player.hero;
+        float time = access(hero).authorityTime();
+        int pos = hero.pos;
+        playerTurn(player, action);
+        return access(hero).authorityTime() > time || hero.pos != pos;
+    }
+
+    private static boolean semantic(Wire.Command command) {
+        return command == Wire.Command.NATIVE_CELL || command == Wire.Command.ITEM_ACTION
+                || command == Wire.Command.REST || command == Wire.Command.SEARCH || command == Wire.Command.PROMPT_RESPONSE
+                || command == Wire.Command.ACTIVATE_SKILL || command == Wire.Command.OFFER_GIFT
+                || command == Wire.Command.REVIVE;
+    }
+
+    private boolean semanticTurn(Player player, Wire.Action action, AutoAction continuation) {
+        Hero hero = player.hero;
+        Authority.ActorAccess access = access(hero);
+        try (Authority.Scope member = authority.route(player)) {
+            String error = validate(player, action);
+            if (error != null) {
+                if (continuation != null && continuation.cellAction == null) hero.resting = false;
+                rejectedActions.put(player.seat.id, error);
+                return false;
+            }
+            float time = access.authorityTime();
+            int pos = hero.pos;
+            Item owned = action.command == Wire.Command.ITEM_ACTION ? item(player, action.target) : null;
+            boolean travelPrompt = action.command == Wire.Command.NATIVE_CELL && Dungeon.level.pit[action.target]
+                    || mode == Wire.Mode.GROUP && owned instanceof EscapeCrystal
+                    || action.command == Wire.Command.PROMPT_RESPONSE && player.prompt.collectiveTravel;
+            access.authorityBegin();
+            try (Authority.Scope intent = Authority.semanticIntent(() -> {
+                if (finishRequested == null) finishRequested = player;
+            }); Authority.Scope capture = RoomPrompts.capture(request -> openPrompt(player, request, travelPrompt, action.openerId))) {
+                hero.curAction = null;
+                hero.resting = continuation != null && continuation.grave == null && continuation.cellAction == null;
+                switch (action.command) {
+                    case NATIVE_CELL:
+                        nativeCell(player, action.target, continuation);
+                        break;
+                    case ITEM_ACTION:
+                        String token = offeredAction(player, action, owned);
+                        if (token == null) rejectedActions.put(player.seat.id, "That item no longer offers this action");
+                        else ((Authority.ItemAccess) owned).authorityExecute(hero, token);
+                        break;
+                    case OFFER_GIFT:
+                        selectGift(player, players.get(action.target));
+                        break;
+                    case REVIVE:
+                        if (continuation == null) confirmRevival(player, grave(action.target));
+                        else spendRevivalTurn(player, continuation);
+                        break;
+                    case ACTIVATE_SKILL:
+                        if (!RoomActionIndicator.activate(action.target)) RoomActionIndicator.unavailable();
+                        break;
+                    case REST:
+                        if (continuation == null && action.target == 1) hero.checkVisibleMobs();
+                        int restInterrupts = interrupts(hero);
+                        if (continuation == null) hero.rest(action.target == 1);
+                        else hero.act(); // Vanilla spends subsequent rest ticks and can interrupt them.
+                        if (hero.resting) {
+                            continueAfterStep(player, continuation != null ? continuation : new AutoAction(null, 1, null, 0), restInterrupts);
+                        }
+                        break;
+                    case SEARCH:
+                        hero.search(true);
+                        break;
+                    case PROMPT_RESPONSE:
+                        RoomPrompts.Request request = player.prompt.action;
+                        player.prompt = null;
+                        Integer choice = action.target == 0 ? null : action.target - 1;
+                        request.respond(choice, request.kind == RoomPrompts.Kind.ITEM && action.target > 0
+                                ? item(player, action.target) : null);
+                        break;
+                    default:
+                        throw new AssertionError(action.command);
+                }
+            } catch (Authority.PresentationRequired blocked) {
+                rejectedActions.put(player.seat.id, blocked.getMessage());
+            } finally {
+                if (owned != null && !owned.usesTargeting && player.prompt != null) player.prompt.openerId = 0;
+                hero.curAction = hero.lastAction = null;
+                if (player.automatic == null || player.automatic.cellAction != null) hero.resting = false;
+                access.authorityEnd();
+            }
+            boolean advanced = access.authorityTime() > time || hero.pos != pos;
+            if (advanced) GameEvents.turn(hero);
+            return advanced;
+        }
+    }
+
+    private Grave grave(int seat) {
+        Player player = players.get(seat);
+        return player == null ? null : player.grave;
+    }
+
+    private boolean canRevive(Player player, Grave grave) {
+        return grave != null && player.alive() && !player.hero.rooted && players.get(grave.owner.seat.id) == grave.owner
+                && grave.owner.grave == grave && !grave.owner.alive() && grave.owner.floor == player.floor
+                && seesCell(player.seat.id, player.floor, grave.cell);
+    }
+
+    private void confirmRevival(Player player, Grave grave) {
+        RoomPrompts.Request request = RoomPrompts.optionRequest(player.hero, null,
+                "Revive " + grave.owner.seat.name + "?",
+                "Reviving this teammate takes " + REVIVAL_TURNS + " turns.",
+                new String[]{"Revive", "Cancel"}, choice -> {
+                    if (choice != null && choice == 0 && canRevive(player, grave)) {
+                        spendRevivalTurn(player, new AutoAction(grave));
+                    }
+                });
+        player.prompt = new PendingPrompt(++nextPrompt, player.floor, request, () -> canRevive(player, grave));
+    }
+
+    private void spendRevivalTurn(Player player, AutoAction automatic) {
+        // A ritual costs one real turn even under effects that replace Hero.spendConstant.
+        player.hero.fixTime(-Actor.TICK);
+        automatic.turnsLeft--;
+        continueAfterStep(player, automatic, interrupts(player.hero));
+    }
+
+    private void revive(Player rescuer, Grave grave) {
+        int[] cells = arrivalCells(Dungeon.level, grave.cell, 1, null, true);
+        if (cells == null) {
+            rejectedActions.put(rescuer.seat.id, "There is no free tile near that tombstone");
+            return;
+        }
+        Player owner = grave.owner;
+        Hero hero = owner.hero;
+        try (Authority.Scope member = authority.route(owner)) {
+            hero.pos = cells[0];
+            hero.HP = hero.HT;
+            ((Authority.HeroAccess) hero).authorityClearFloorState();
+            hero.fixTime(access(hero).authorityTime());
+            Actor.add(hero);
+            hero.live();
+            MagicalHolster holster = hero.belongings.getItem(MagicalHolster.class);
+            for (Item item : hero.belongings) {
+                if (item instanceof EquipableItem && item.isEquipped(hero)) ((EquipableItem) item).activate(hero);
+                else if (item instanceof Wand) {
+                    if (holster != null && holster.contains(item)) ((Wand) item).charge(hero, MagicalHolster.HOLSTER_SCALE_FACTOR);
+                    else ((Wand) item).charge(hero);
+                }
+            }
+            hero.updateHT(false);
+            hero.HP = hero.HT;
+        }
+        owner.grave = null;
+        refreshVision(owner.floor);
+        notices.add(owner.seat.name + " was revived by " + rescuer.seat.name + ".");
+    }
+
+    private void openPrompt(Player player, RoomPrompts.Request request, boolean collectiveTravel, int openerId) {
+        if (request.options != null && request.options.length > Wire.MAX_PROMPT_OPTIONS) {
+            Authority.requirePresentation("This prompt has too many options");
+        }
+        player.prompt = new PendingPrompt(++nextPrompt, player.floor, request);
+        player.prompt.collectiveTravel = collectiveTravel;
+        player.prompt.openerId = openerId;
+    }
+
+    private void nativeCell(Player player, int cell, AutoAction continuation) {
+        Hero hero = player.hero;
+        Level level = Dungeon.level;
+        if (continuation == null) hero.checkVisibleMobs();
+        Char occupant = player.fov()[cell] ? Actor.findChar(cell) : null;
+        Player teammate = occupant instanceof Hero ? player((Hero) occupant) : null;
+        if (continuation != null && !validNativeTarget(player, continuation)) return;
+        if (continuation == null && teammate != null && teammate != player) {
+            if (!teammate.alive() || !online.test(teammate.seat.id) || teammate.prompt != null
+                    || !level.adjacent(hero.pos, teammate.hero.pos)
+                    || level.pit[hero.pos] || level.pit[cell]
+                    || !level.passable[hero.pos] || !level.passable[cell]) {
+                rejectedActions.put(player.seat.id, "You can only swap with an available teammate on an adjacent walkable tile");
+                return;
+            }
+            hero.curAction = new HeroAction.Interact(teammate.hero);
+        } else if (continuation != null) {
+            hero.curAction = continuation.cellAction;
+        } else if (!hero.handle(cell)) {
+            return;
+        }
+        HeroAction action = hero.curAction;
+        if (action instanceof HeroAction.LvlTransition) {
+            LevelTransition stairs = Dungeon.level.getTransition(cell);
+            if (stairs.inside(hero.pos)) {
+                String error = transitionError(hero, stairs);
+                if (error != null || mode == Wire.Mode.GROUP) {
+                    rejectedActions.put(player.seat.id, error != null ? error : "The party must agree and gather at these stairs");
+                    return;
+                }
+                hero.spendAndNextConstant(Actor.TICK);
+                transitions.put(player, stairs);
+                return;
+            }
+            hero.curAction = new HeroAction.Move(cell);
+        } else if (continuation == null && !(action instanceof HeroAction.Move) && !player.fov()[cell]) {
+            // Vanilla can resolve live interactables at a remembered cell; don't disclose them through fog.
+            hero.curAction = new HeroAction.Move(cell);
+        }
+        int before = hero.pos, beforeInterrupts = interrupts(hero);
+        HeroAction selected = hero.curAction;
+        Heap heap = continuation == null && heapAction(selected) ? Dungeon.level.heaps.get(cell) : null;
+        Heap.Type heapType = heap == null ? null : heap.type;
+        Item heapItem = heap == null ? null : heap.peek();
+        int terrain = continuation == null ? Dungeon.level.map[cell] : 0;
+        if (continuation == null) hero.act();
+        else ((Authority.HeroAccess) hero).authorityContinueAction();
+        if (teammate != null && teammate != player && hero.pos == cell && teammate.hero.pos == before) {
+            stopAutomaticAction(teammate);
+        }
+        // Only retain a successful approach. Once vanilla executes the interaction (or stops),
+        // don't resolve the click again, even when interacting moved the hero.
+        if (hero.curAction == selected && hero.pos != before
+                && (!(selected instanceof HeroAction.Move) || hero.pos != cell)) {
+            if (continuation != null) continueAfterStep(player, continuation, beforeInterrupts);
+            else if (heap == null || heap.type == heapType && heap.peek() == heapItem) {
+                continueAfterStep(player, new AutoAction(selected, cell, heap, terrain), beforeInterrupts);
+            }
+        }
+    }
+
+    private static boolean heapAction(HeroAction action) {
+        return action instanceof HeroAction.PickUp || action instanceof HeroAction.OpenChest || action instanceof HeroAction.Buy;
+    }
+
+    private static boolean validNativeTarget(Player player, AutoAction automatic) {
+        HeroAction action = automatic.cellAction;
+        if (action instanceof HeroAction.Move) return true;
+        if (action instanceof HeroAction.Interact || action instanceof HeroAction.Attack) {
+            Char target = action instanceof HeroAction.Interact ? ((HeroAction.Interact) action).ch
+                    : ((HeroAction.Attack) action).target;
+            return target instanceof Mob && target.isAlive() && Actor.findById(target.id()) == target
+                    && cell(target.pos) && player.fov()[target.pos] && target.invisible <= 0
+                    && ((Mob) target).heroShouldInteract() == (action instanceof HeroAction.Interact);
+        }
+        int target = automatic.target;
+        if (!player.fov()[target]) return false;
+        if (heapAction(action)) {
+            Heap heap = Dungeon.level.heaps.get(target);
+            return heap != null && heap == automatic.heap && !heap.hidden && heap.type == automatic.heapType
+                    && heap.peek() != null && (automatic.heapItem == null || heap.peek() == automatic.heapItem);
+        }
+        if (action instanceof HeroAction.Mine && player.hero.belongings.getItem(Pickaxe.class) == null) return false;
+        return Dungeon.level.map[target] == automatic.terrain;
+    }
+
+    private void playerTurn(Player player, Wire.Action action) {
+        Hero hero = player.hero;
+        Authority.ActorAccess access = access(hero);
+        try (Authority.Scope member = authority.route(player)) {
+            boolean stairAction = action.command == Wire.Command.DESCEND || action.command == Wire.Command.ASCEND;
+            String error = validate(player, action);
+            if (action.command == Wire.Command.ATTACK && error != null) {
+                // A simultaneous attack may already have killed the target. Don't substitute a wait.
+                rejectedActions.put(player.seat.id, error);
+                return;
+            }
+            boolean valid = (!stairAction || mode == Wire.Mode.SPLIT) && error == null;
+            access.authorityBegin();
+            try {
+                hero.curAction = null;
+                hero.resting = false;
+                if (!valid || action.command == Wire.Command.WAIT) {
+                    GameEvents.turn(hero);
+                    hero.rest(false);
+                } else {
+                    switch (action.command) {
+                        case ASCEND:
+                        case DESCEND:
+                            LevelTransition stairs = transitionFor(hero, direction(action.command));
+                            GameEvents.turn(hero);
+                            hero.spendAndNextConstant(Actor.TICK);
+                            transitions.put(player, stairs);
+                            break;
+                        case MOVE:
+                            int terrain = Dungeon.level.map[action.target];
+                            hero.curAction = terrain == Terrain.LOCKED_DOOR || terrain == Terrain.CRYSTAL_DOOR || terrain == Terrain.LOCKED_EXIT
+                                    ? new HeroAction.Unlock(action.target) : new HeroAction.Move(action.target);
+                            access.authorityAct();
+                            break;
+                        case ATTACK:
+                            Mob target = enemy(player, action.target);
+                            hero.curAction = target.heroShouldInteract()
+                                    ? new HeroAction.Interact(target) : new HeroAction.Attack(target);
+                            access.authorityAct();
+                            break;
+                        default:
+                            throw new AssertionError(action.command);
+                    }
+                }
+            } finally {
+                hero.curAction = hero.lastAction = null;
+                access.authorityEnd();
+            }
+        }
+    }
+
+    private void simulate(Actor actor) {
+        Player player = firstLivingOrSeat();
+        if (actor instanceof Buff && ((Buff) actor).target instanceof Hero) {
+            Player owner = player((Hero) ((Buff) actor).target);
+            if (owner == null || !owner.alive()) {
+                ((Buff) actor).detach();
+                return;
+            }
+            player = owner;
+        } else if (actor instanceof Mob) {
+            Mob mob = (Mob) actor;
+            if (!mob.isAlive()) return;
+            try (Authority.Scope member = authority.route(player)) {
+                if (mob.fieldOfView == null) mob.fieldOfView = new boolean[Dungeon.level.length()];
+                Dungeon.level.updateFieldOfView(mob, mob.fieldOfView);
+                Hero nearest = Authority.nearest(mob, true);
+                Char priorEnemy = ((Authority.MobAccess) mob).authorityEnemy();
+                if (nearest == null && priorEnemy instanceof Hero && priorEnemy.isAlive()
+                        && (activeFloor == null || Actor.findById(priorEnemy.id()) == priorEnemy)) nearest = (Hero) priorEnemy;
+                if (nearest == null) nearest = Authority.nearest(mob, false);
+                if (nearest != null) player = player(nearest);
+            }
+        }
+        try (Authority.Scope member = authority.route(player)) {
+            Authority.ActorAccess access = access(actor);
+            if (access.authorityTime() < Actor.now()) actor.timeToNow();
+            float time = access.authorityTime();
+            access.authorityBegin();
+            try {
+                access.authorityAct();
+                if (access.authorityTime() <= time && Actor.findById(actor.id()) == actor) {
+                    // Some actors spend the routed hero's cooldown. An idle teammate may be
+                    // behind this floor clock, so adding a tick to the result can still stall.
+                    actor.timeToNow();
+                    actor.fixTime(-Actor.TICK);
+                }
+            } finally {
+                access.authorityEnd();
+            }
+        }
+    }
+
+    private LevelWorldContext floor(int depth, int branch) {
+        long key = ((long) branch << 32) | (depth & 0xffffffffL);
+        return floors.computeIfAbsent(key, unused -> new LevelWorldContext(depth, branch, Dungeon.seed));
+    }
+
+    private Iterable<Player> floorMembers() {
+        return activeFloor == null ? players.values() : activeFloor.members;
+    }
+
+    private Authority.Scope mount(LevelWorldContext context) {
+        if (context == null) return () -> { };
+        Authority.Scope scope = context.mount(authority, scheduler, mode == Wire.Mode.SPLIT);
+        activeFloor = context;
+        return () -> {
+            activeFloor = null;
+            scope.close();
+        };
+    }
+
+    private void generateFloor(LevelWorldContext floor, Player lead) {
+        if (floor.level != null) return;
+        try (Authority.Scope mounted = mount(floor); Authority.Scope member = authority.route(lead)) {
+            Level level;
+            try (Authority.Scope balance = authority.generateFloorBalance()) {
+                level = Dungeon.newLevel();
+            }
+            floor.level = Dungeon.level = level;
+            PathFinder.setMapSize(level.width(), level.height());
+            List<Mob> mobs = new ArrayList<>(level.mobs);
+            mobs.sort(Comparator.comparingInt(mob -> mob.pos));
+            for (Mob mob : mobs) {
+                Authority.bind(mob);
+                Actor.add(mob);
+                if (mob instanceof Goo) floor.goo = (Goo) mob;
+            }
+            for (Mob mob : mobs) mob.restoreEnemy();
+            for (Blob blob : level.blobs.values()) Actor.add(blob);
+            for (Heap heap : level.heaps.valueList()) Authority.bind(heap);
+            level.addRespawner();
+        }
+    }
+
+    private void arrive(Player player, LevelWorldContext floor, int cell) {
+        Level level = floor.level;
+        player.floor = floor;
+        player.fog = player.memories.computeIfAbsent(floor, ignored -> new Fog(level));
+        floor.members.add(player);
+        floor.rosterChanged = true;
+        Hero hero = player.hero;
+        hero.pos = cell;
+        hero.fieldOfView = player.directFov();
+        hero.viewDistance = hero.buff(Light.class) == null ? level.viewDistance : Math.max(Light.DISTANCE, level.viewDistance);
+        try (Authority.Scope member = authority.route(player)) {
+            Actor.add(hero); // Actor.add offsets the hero's and their buffs' relative delay by this floor's clock.
+        }
+    }
+
+    private String requestTravel(Hero hero, Authority.Travel kind, int cell) {
+        LevelWorldContext source = activeFloor;
+        Player lead = hero == null || source == null ? null : player(hero);
+        if (lead == null || !lead.alive()) return "You cannot travel";
+        PartyTravel queued = partyTravel.get(source);
+        if (queued != null) {
+            if (kind != Authority.Travel.FALL) return "The party is already leaving this floor";
+            if (queued.kind == Authority.Travel.FALL) return null;
+        }
+
+        boolean passage = kind == Authority.Travel.PASSAGE;
+        Level level = source.level;
+        if (level instanceof VaultLevel) return "Use the escape crystal to leave the vault";
+        if (!passage && (source.depth >= 26 || cell < 0 || cell >= level.length())) {
+            return "There is no floor below this fall";
+        }
+        if (kind == Authority.Travel.JUMP && (hero.rooted || hero.paralysed > 0 || !level.adjacent(hero.pos, cell)
+                || !level.pit[cell] || level.solid[cell] || Actor.findChar(cell) != null
+                || !(lead.fov()[cell] || lead.visited()[cell] || lead.mapped()[cell]))) {
+            return "That jump is no longer available";
+        }
+        if (passage && (!Dungeon.interfloorTeleportAllowed() || hero.buff(AscensionChallenge.class) != null)) {
+            return "Passage cannot be used on this floor";
+        }
+        int depth = passage ? Math.max(1, source.depth - 1 - (source.depth - 2) % 5) : source.depth + 1;
+        int branch = passage ? 0 : source.branch;
+        LevelWorldContext destination = floors.get(((long) branch << 32) | (depth & 0xffffffffL));
+        if (passage && destination != null && destination.level != null && destination.level.locked) {
+            return "The Passage destination is sealed";
+        }
+
+        List<Player> travelers = new ArrayList<>(source.members.size());
+        travelers.add(lead);
+        for (Player teammate : source.members) {
+            if (teammate == lead || !teammate.alive()) continue;
+            if (kind != Authority.Travel.FALL && level.distance(hero.pos, teammate.hero.pos) > 1) {
+                return passage ? "Gather your teammates before reading Passage" : "Gather your teammates before jumping";
+            }
+            if (passage && (hasAmulet(teammate.hero) || teammate.hero.buff(AscensionChallenge.class) != null)) {
+                return "Passage cannot carry an ascending hero or Amulet bearer";
+            }
+            travelers.add(teammate);
+        }
+        boolean intoPit = !passage && level instanceof RegularLevel && ((RegularLevel) level).room(cell) instanceof WeakFloorRoom;
+        partyTravel.put(source, new PartyTravel(lead, travelers, kind, depth, branch, intoPit));
+        return null;
+    }
+
+    private void transferParty(LevelWorldContext source, PartyTravel travel) {
+        List<Player> travelers = travel.travelers;
+        travelers.removeIf(player -> player.floor != source || !player.alive() || !source.members.contains(player));
+        if (travelers.isEmpty()) return;
+        Player lead = travelers.get(0);
+        boolean passage = travel.kind == Authority.Travel.PASSAGE;
+        if (travel.kind != Authority.Travel.FALL && lead != travel.lead) return;
+
+        LevelWorldContext destination = floor(travel.depth, travel.branch);
+        generateFloor(destination, lead);
+        int[] cells;
+        try (Authority.Scope mounted = mount(destination)) {
+            Level level = destination.level;
+            if (passage && level.locked) {
+                rejectTravel(lead, "The Passage destination is sealed");
+                return;
+            }
+            cells = passage ? arrivalCells(level, level.entrance(), travelers.size(),
+                    source == destination ? travelers : null, true) : fallArrivalCells(level, travel.intoPit, travelers.size());
+            if (cells == null) {
+                rejectTravel(lead, "There is no free space for the party to land");
+                return;
+            }
+        }
+
+        try (Authority.Scope mounted = mount(source)) {
+            try (Authority.Scope member = authority.route(lead)) {
+                Dungeon.updateLevelExplored();
+            }
+            for (Player player : travelers) {
+                transitions.remove(player); // Any stair intent was for the floor they are leaving.
+                if (travel.intoPit) {
+                    try (Authority.Scope member = authority.route(player)) {
+                        Notes.remove(Notes.Landmark.DISTANT_WELL);
+                    }
+                }
+                depart(player);
+            }
+            refreshVision(source);
+        }
+        try (Authority.Scope mounted = mount(destination)) {
+            for (int i = 0; i < travelers.size(); i++) {
+                Player player = travelers.get(i);
+                arrive(player, destination, cells[i]);
+                player.arrival = passage ? "RETURN" : "FALL";
+            }
+            if (!passage) {
+                for (Player player : travelers) {
+                    if (!player.alive()) continue;
+                    try (Authority.Scope member = authority.route(player)) {
+                        Chasm.heroLand();
+                    }
+                }
+            }
+            applyAscensionOnArrival(destination, travelers);
+            refreshVision(destination);
+            updateNotices();
+        }
+        notices.add(passage ? "The party used Passage to reach floor " + destination.depth + "."
+                : "The party fell to floor " + destination.depth + ".");
+    }
+
+    private static int[] fallArrivalCells(Level level, boolean intoPit, int count) {
+        if (intoPit && level instanceof RegularLevel) {
+            for (Room room : ((RegularLevel) level).rooms()) {
+                if (!(room instanceof PitRoom)) continue;
+                for (Point point : room.getPoints()) {
+                    int cell = level.pointToCell(point);
+                    if (!level.passable[cell] || level.pit[cell] || level.invalidHeroPos(cell)
+                            || Actor.findChar(cell) != null || level.traps.get(cell) != null) continue;
+                    int[] cells = arrivalCells(level, cell, count, null, true);
+                    if (cells != null) return cells;
+                }
+            }
+        }
+        // Prefer a vanilla respawn anchor; avoid fallCell's unbounded retries on a crowded resident floor.
+        int[] cells = arrivalCells(level, level.randomRespawnCell(null), count, null, true);
+        if (cells == null) cells = arrivalCells(level, level.entrance(), count, null, true);
+        if (cells != null) return cells;
+        boolean[] seen = new boolean[level.length()];
+        for (int cell = 0; cell < level.length(); cell++) {
+            if (seen[cell] || !level.passable[cell] || level.pit[cell] || level.invalidHeroPos(cell)) continue;
+            cells = arrivalCells(level, cell, count, null, true, seen);
+            if (cells != null) return cells;
+        }
+        return null;
+    }
+
+    /** Defer migrations until all due floors have settled, so arrivals never get a second turn in this tick. */
+    void finishTransitions() {
+        if (transitions.isEmpty() && partyTravel.isEmpty() && vaultEscapes.isEmpty() && finishRequested == null) return;
+        try (Authority.Scope world = authority.enter()) {
+            if (partyLost) return;
+            Player winner = finishRequested;
+            if (winner != null && winner.alive() && hasAmulet(winner.hero)) {
+                try (Authority.Scope mounted = mount(winner.floor)) {
+                    win(winner, false);
+                }
+                return;
+            }
+            for (Map.Entry<LevelWorldContext, PartyTravel> entry : partyTravel.entrySet()) {
+                transferParty(entry.getKey(), entry.getValue());
+            }
+            for (VaultEscape escape : vaultEscapes.values()) {
+                if (escape.lead.alive()) transfer(escape.lead, escape.stairs, escape);
+            }
+            for (Map.Entry<Player, LevelTransition> entry : transitions.entrySet()) {
+                if (partyWon) break;
+                Player player = entry.getKey();
+                if (player.alive()) transfer(player, entry.getValue(), null);
+            }
+        } finally {
+            transitions.clear();
+            partyTravel.clear();
+            vaultEscapes.clear();
+            confirmedVaultEntries.clear();
+            confirmedAscensions.clear();
+            finishRequested = null;
+        }
+    }
+
+    String takeTransitionError(int seat) { return rejectedTransitions.remove(seat); }
+
+    private void transfer(Player lead, LevelTransition stairs, VaultEscape escape) {
+        LevelWorldContext source = lead.floor;
+        Hero hero = lead.hero;
+        List<Player> travelers = new ArrayList<>(Wire.MAX_PLAYERS);
+        travelers.add(lead);
+        boolean vaultEntry = vaultEntrance(source.level, stairs);
+        boolean beginAscent;
+        try (Authority.Scope mounted = mount(source); Authority.Scope member = authority.route(lead)) {
+            boolean stillAtStairs = mode == Wire.Mode.SPLIT
+                    ? Dungeon.level.getTransition(hero.pos) == stairs : teamAtTransition(stairs);
+            String error = escape == null
+                    ? stillAtStairs ? transitionError(hero, stairs) : "The stairs are no longer usable"
+                    : Imp.Quest.isCompleted() || !hero.belongings.contains(escape.crystal)
+                        || escape.reward != null && !hero.belongings.contains(escape.reward) ? "The vault escape is no longer available" : null;
+            if (error != null) {
+                rejectTravel(lead, error);
+                return;
+            }
+            if (stairs.type == LevelTransition.Type.SURFACE) {
+                win(lead, true);
+                return;
+            }
+            if (vaultEntry && !confirmedVaultEntries.remove(lead, stairs)) {
+                offerVaultEntry(lead, stairs);
+                return;
+            }
+            beginAscent = startsAscension(hero, stairs);
+            if (beginAscent && !confirmedAscensions.remove(lead, stairs)) {
+                offerAscension(lead, stairs);
+                return;
+            }
+            if (mode == Wire.Mode.GROUP) {
+                for (Player player : source.members) if (player != lead && player.alive()) travelers.add(player);
+            }
+            if (escape != null) {
+                for (Player traveler : travelers) {
+                    if (!RoomVault.hasStash(traveler.hero.belongings.getItem(EscapeCrystal.class))) {
+                        rejectTravel(lead, "A traveler is missing their vault stash");
+                        return;
+                    }
+                }
+            }
+            Dungeon.updateLevelExplored();
+        }
+
+        LevelWorldContext destination = floor(stairs.destDepth, stairs.destBranch);
+        generateFloor(destination, lead);
+        int[] cells;
+        try (Authority.Scope mounted = mount(destination)) {
+            LevelTransition landing = destinationTransition(source, destination.level, stairs);
+            if (landing == null) {
+                rejectTravel(lead, "The destination has no matching stairs");
+                return;
+            }
+            if (destination.level.locked || !openLanding(destination.level, landing)) {
+                rejectTravel(lead, "The destination stairs are sealed");
+                return;
+            }
+            cells = arrivalCells(destination.level, landing.cell(), travelers.size());
+            if (cells == null) {
+                rejectTravel(lead, "There is no free space by the destination stairs");
+                return;
+            }
+        }
+
+        try (Authority.Scope mounted = mount(source)) {
+            if (beginAscent) {
+                for (Player traveler : travelers) {
+                    try (Authority.Scope member = authority.route(traveler)) {
+                        Buff.affect(traveler.hero, AscensionChallenge.class);
+                        traveler.highestAscent = source.depth;
+                    }
+                }
+                if (Statistics.highestAscent == 0) Statistics.highestAscent = source.depth;
+                notices.add(lead.seat.name + " began the Amulet's Ascension challenge.");
+            }
+            try (Authority.Scope member = authority.route(lead)) {
+                if (source.level instanceof CavesLevel && stairs.type == LevelTransition.Type.BRANCH_EXIT) Blacksmith.Quest.start();
+                if (source.level instanceof MiningLevel && !Blacksmith.Quest.completed()) Blacksmith.Quest.complete();
+            }
+            if (vaultEntry || escape != null) {
+                for (Player player : travelers) {
+                    try (Authority.Scope member = authority.route(player)) {
+                        if (vaultEntry) RoomVault.enter(player.hero);
+                        else RoomVault.restore(player.hero.belongings.getItem(EscapeCrystal.class),
+                                player == lead ? RoomVault.takeOneReward(escape.reward) : null, escape.score);
+                    }
+                }
+                if (escape != null) {
+                    try (Authority.Scope member = authority.route(lead)) {
+                        Imp.Quest.complete(escape.score);
+                    }
+                }
+            }
+            for (Player player : travelers) depart(player);
+            refreshVision(source);
+        }
+        try (Authority.Scope mounted = mount(destination)) {
+            for (int i = 0; i < travelers.size(); i++) {
+                Player player = travelers.get(i);
+                arrive(player, destination, cells[i]);
+                player.arrival = direction(stairs) == Wire.Stair.DOWN ? "DESCEND" : "ASCEND";
+            }
+            applyAscensionOnArrival(destination, travelers);
+            refreshVision(destination);
+        }
+        if (mode == Wire.Mode.GROUP) {
+            String verb = direction(stairs) == Wire.Stair.DOWN ? " descended to floor " : " ascended to floor ";
+            notices.add("The party" + verb + destination.depth + (destination.branch == 0 ? "." : " (branch " + destination.branch + ")."));
+        }
+    }
+
+    private static LevelTransition destinationTransition(LevelWorldContext source, Level level, LevelTransition from) {
+        // Level.getTransition(Type) falls back to an unrelated entrance if no matching type exists.
+        for (LevelTransition landing : level.transitions) {
+            if (landing.type == from.destType && landing.destDepth == source.depth && landing.destBranch == source.branch
+                    && landing.destType == from.type) return landing;
+        }
+        return null;
+    }
+
+    private void rejectTravel(Player lead, String message) {
+        if (mode == Wire.Mode.GROUP) notices.add(message);
+        else rejectedTransitions.put(lead.seat.id, message);
+    }
+
+    private void win(Player winner, boolean ascended) {
+        // Do not call Dungeon.win or switch scenes: those are solo rankings/UI operations.
+        try (Authority.Scope member = authority.route(winner)) {
+            Dungeon.updateLevelExplored();
+            Statistics.gameWon = true;
+            Statistics.ascended = ascended;
+        }
+        partyWon = true;
+        notices.add(winner.seat.name + (ascended ? " brought the Amulet to the surface!" : " claimed victory with the Amulet!"));
+    }
+
+    private void applyAscensionOnArrival(LevelWorldContext floor, List<Player> travelers) {
+        for (Player player : travelers) {
+            AscensionChallenge curse = player.hero.buff(AscensionChallenge.class);
+            if (curse == null || !player.alive()) continue;
+            int roomBest = Statistics.highestAscent;
+            int personalBest = player.highestAscent;
+            boolean prepare = !floor.ascentPrepared && floor.depth < personalBest;
+            List<Mob> residents = prepare ? new ArrayList<>(floor.level.mobs) : List.of();
+            try (Authority.Scope member = authority.route(player)) {
+                Statistics.highestAscent = personalBest;
+                RoomAscension.levelSwitch(curse, prepare);
+                player.highestAscent = Statistics.highestAscent;
+                if (prepare) {
+                    floor.ascentPrepared = true;
+                    // Vanilla rebuilds the actor registry at this point. Our floor is live:
+                    // unregister just the residents discarded by vanilla's reset.
+                    for (Mob mob : residents) {
+                        if (!floor.level.mobs.contains(mob) && Actor.findById(mob.id()) == mob) {
+                            for (Buff buff : mob.buffs()) access(buff).authorityUnregister();
+                            access(mob).authorityUnregister();
+                        }
+                    }
+                }
+                curse.saySwitch();
+            } finally {
+                Statistics.highestAscent = roomBest == 0 ? player.highestAscent : Math.min(roomBest, player.highestAscent);
+            }
+        }
+    }
+
+    private void depart(Player player) {
+        Hero hero = player.hero;
+        try (Authority.Scope member = authority.route(player)) {
+            Level.beforeTransition();
+            hero.interrupt();
+            hero.curAction = hero.lastAction = null;
+            ((Authority.HeroAccess) hero).authorityClearFloorState();
+            com.shatteredpixel.shatteredpixeldungeon.ui.QuickSlotButton.lastTarget = null;
+            unregisterForTravel(hero);
+            for (Buff buff : hero.buffs()) unregisterForTravel(buff);
+        }
+        leave(player);
+    }
+
+    private static void leave(Player player) {
+        stopAutomaticAction(player);
+        player.queuedStep = null;
+        player.prompt = null;
+        player.offeredGift = null;
+        player.giftGeneration++;
+        LevelWorldContext floor = player.floor;
+        floor.members.remove(player);
+        floor.rosterChanged = true;
+        for (Mob mob : floor.level.mobs) ((Authority.MobAccess) mob).authorityForgetEnemy(player.hero);
+        for (Player other : floor.members) if (other.target == player.hero) other.target = null;
+    }
+
+    private static void unregisterForTravel(Actor actor) {
+        float time = access(actor).authorityTime();
+        actor.fixTime(Math.min(time, Actor.now()));
+        access(actor).authorityUnregister();
+    }
+
+    private void startFloor(Player lead, int depth) {
+        LevelWorldContext initial = floor(depth, 0);
+        generateFloor(initial, lead);
+        try (Authority.Scope mounted = mount(initial)) {
+            int[] cells = arrivalCells(initial.level, initial.level.entrance(), players.size());
+            if (cells == null) throw new IllegalStateException("No free initial spawn tile");
+            int i = 0;
+            for (Player player : players.values()) arrive(player, initial, cells[i++]);
+            refreshVision(initial);
+        }
+    }
+
+
+    private static int[] arrivalCells(Level level, int center, int count) {
+        return arrivalCells(level, center, count, null, false);
+    }
+
+    private static int[] arrivalCells(Level level, int center, int count, List<Player> relocating, boolean validatePosition) {
+        return arrivalCells(level, center, count, relocating, validatePosition, null);
+    }
+
+    private static int[] arrivalCells(Level level, int center, int count, List<Player> relocating,
+                                      boolean validatePosition, boolean[] explored) {
+        if (center < 0 || center >= level.length()) return null;
+        ArrayDeque<Integer> queue = new ArrayDeque<>();
+        boolean[] seen = explored == null ? new boolean[level.length()] : explored;
+        int[] cells = new int[count];
+        int found = 0;
+        queue.add(center);
+        seen[center] = true;
+        while (!queue.isEmpty()) {
+            int cell = queue.remove();
+            if (level.passable[cell] && !level.pit[cell] && level.traps.get(cell) == null
+                    && (!validatePosition || !level.invalidHeroPos(cell)) && canClaim(Actor.findChar(cell), relocating)) {
+                cells[found++] = cell;
+                if (found == count) return cells;
+            }
+            for (int neighbor : PathFinder.NEIGHBOURS8) {
+                int next = cell + neighbor;
+                if (level.insideMap(next) && level.adjacent(cell, next) && !seen[next] && level.passable[next]
+                        && !level.pit[next] && (!validatePosition || !level.invalidHeroPos(next))) {
+                    seen[next] = true;
+                    queue.add(next);
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean canClaim(Char occupant, List<Player> relocating) {
+        if (occupant == null) return true;
+        if (relocating != null) for (Player player : relocating) if (player.hero == occupant) return true;
+        return false;
+    }
+
+    /** Recompute sight for the mounted floor, then update each seat's explored memory. */
+    void refreshVision(LevelWorldContext floor) {
+        Level level = floor.level;
+        boolean[] shared = floor.sharedVision;
+        if (shared == null) shared = floor.sharedVision = new boolean[level.length()];
+        else Arrays.fill(shared, false);
+        for (Player player : floor.members) {
+            if (!player.alive()) continue;
+            try (Authority.Scope member = authority.route(player)) {
+                Dungeon.observe();
+                boolean[] direct = player.directFov();
+                for (int i = 0; i < shared.length; i++) shared[i] |= direct[i];
+            }
+        }
+        for (Player player : floor.members) {
+            Fog fog = player.fog;
+            System.arraycopy(shared, 0, fog.fov, 0, shared.length);
+            for (int i = 0; i < shared.length; i++) {
+                if (shared[i]) fog.visited[i] = true;
+                if (shared[i] || fog.mapped[i] || (fog.visited[i] && fog.remembered[i] == (byte) 255)) {
+                    int tile = level.map[i];
+                    if (tile == Terrain.SECRET_DOOR) tile = Terrain.WALL;
+                    if (tile == Terrain.SECRET_TRAP) tile = Terrain.EMPTY;
+                    fog.remembered[i] = (byte) tile;
+                }
+            }
+        }
+    }
+
+    WorldMirror mirror(int seat) {
+        Player player = players.get(seat);
+        if (closed || player == null) throw new IllegalArgumentException("Unknown seat");
+        try (Authority.Scope world = authority.enter(); Authority.Scope mounted = mount(player.floor);
+             Authority.Scope member = authority.route(player)) {
+            return WorldMirror.capture(player, floorMembers(), player.fog.remembered);
+        }
+    }
+
+    public Wire.Snapshot snapshot(int seat, int revision, int round, boolean combat, int remainingMillis,
+                                  Map<Integer, Wire.Decision> decisions, Map<Integer, Integer> waitRounds,
+                                  Map<Integer, Wire.Action> actions) {
+        Player player = players.get(seat);
+        if (closed || player == null) throw new IllegalArgumentException("Unknown seat");
+        try (Authority.Scope world = authority.enter(); Authority.Scope mounted = mount(player.floor);
+             Authority.Scope member = authority.route(player)) {
+            Level level = Dungeon.level;
+            List<Wire.Entity> entities = new ArrayList<>();
+            for (Player other : floorMembers()) {
+                Hero hero = other.hero;
+                if (hero.pos >= 0 && hero.pos < level.length() && (player == other || other.alive() && player.fov()[hero.pos])) {
+                    entities.add(entity(other.seat.id, Wire.Kind.PLAYER, other.seat.name, hero));
+                }
+                Grave grave = other.grave;
+                if (grave != null && player.fov()[grave.cell]) {
+                    entities.add(new Wire.Entity(other.seat.id, Wire.Kind.TOMB, other.seat.name, grave.cell,
+                            0, 0, "", ItemSpriteSheet.TOMB));
+                }
+            }
+            List<Mob> mobs = new ArrayList<>(level.mobs);
+            mobs.sort(Comparator.comparingInt(Actor::id));
+            for (Mob mob : mobs) {
+                if (mob.isAlive() && mob.invisible <= 0 && player.fov()[mob.pos]
+                        && !RoomVisuals.hiddenMimic(mob)) {
+                    entities.add(new Wire.Entity(mob.id(), Wire.Kind.MOB, wireName(mob.name()), mob.pos,
+                            Math.max(0, mob.HP), Math.max(Math.max(0, mob.HP), mob.HT),
+                            spriteKey(mob), 0));
+                }
+            }
+            for (Heap heap : level.heaps.valueList()) {
+                if (!player.fov()[heap.pos] || heap.hidden || heap.peek() == null) continue;
+                String name = heap.type == Heap.Type.HEAP ? heap.peek().name() : heap.type.name().toLowerCase(java.util.Locale.ROOT).replace('_', ' ');
+                entities.add(new Wire.Entity(heap.pos + 1, Wire.Kind.HEAP, wireName(name), heap.pos,
+                        0, 0, heap.type.name(), heapImage(heap)));
+            }
+            List<Wire.Stack> inventory = new ArrayList<>();
+            for (Item item : player.hero.belongings) {
+                if (item.quantity() <= 0) continue;
+                int id = player.ids.computeIfAbsent(item, ignored -> player.nextItem++);
+                String content = ContentBundles.id(item);
+                if (inventory.size() < 256) inventory.add(new Wire.Stack(id, wireName(item.name()), item.quantity(),
+                        item.isEquipped(player.hero), content == null ? "" : content, nativeImage(item)));
+            }
+            player.ids.keySet().removeIf(item -> !player.hero.belongings.contains(item));
+            Wire.Stair stairs = partyWon || !player.alive() ? Wire.Stair.NONE : stair(player.hero);
+            byte[] visible = new byte[level.length()];
+            for (int i = 0; i < visible.length; i++) visible[i] = (byte) (player.fov()[i] ? 1 : 0);
+            List<Wire.Member> members = new ArrayList<>(players.size());
+            for (Player other : players.values()) {
+                Hero hero = other.hero;
+                boolean sameFloor = other.floor == player.floor;
+                int depth = other.floor == null ? Dungeon.depth : other.floor.depth;
+                int branch = other.floor == null ? Dungeon.branch : other.floor.branch;
+                List<Wire.Effect> effects = new ArrayList<>();
+                for (Buff buff : hero.buffs()) {
+                    int icon = buff.icon();
+                    if (icon >= 0 && icon < BuffIndicator.NONE && effects.size() < Wire.MAX_EFFECTS) {
+                        effects.add(new Wire.Effect(icon, wireName(buff.name())));
+                    }
+                }
+                effects.sort(Comparator.comparingInt((Wire.Effect effect) -> effect.icon).thenComparing(effect -> effect.name));
+                int hp = Math.max(0, hero.HP);
+                int cell = sameFloor ? Math.max(0, Math.min(hero.pos, level.length() - 1)) : -1;
+                Wire.Intent intent = sameFloor ? preview(player, other, actions.get(other.seat.id)) : null;
+                members.add(new Wire.Member(other.seat.id, other.seat.name, depth, branch, cell,
+                        hp, Math.max(hp, hero.HT), hero.lvl, other.seat.heroClass, hero.tier(), effects,
+                        decisions.getOrDefault(other.seat.id, Wire.Decision.OFFLINE), waitRounds.getOrDefault(other.seat.id, 0),
+                        other.seat.color, intent));
+            }
+            int theme = Math.min(4, (Dungeon.depth - 1) / 5);
+            return new Wire.Snapshot(revision, round, Dungeon.depth, Dungeon.branch, mode, stairs,
+                    level.width(), level.height(), combat, remainingMillis, player.fog.remembered.clone(), entities, inventory,
+                    theme, visible, members);
+        }
+    }
+
+    private Wire.Intent preview(Player viewer, Player owner, Wire.Action action) {
+        if (!owner.alive()) return null;
+        if (action == null) {
+            AutoAction ongoing = owner.automatic;
+            if (ongoing != null && canContinue(owner, ongoing)) {
+                if (ongoing.grave != null) {
+                    int cell = ongoing.grave.cell;
+                    if (!viewer.fov()[cell]) return null;
+                    return new Wire.Intent(Wire.IntentKind.INTERACT, cell, wireName(ongoing.grave.owner.seat.name),
+                            ongoing.turnsLeft, List.of());
+                }
+                if (ongoing.cellAction == null) {
+                    return new Wire.Intent(Wire.IntentKind.REST, known(viewer, owner.hero.pos) ? owner.hero.pos : -1,
+                            "", 0, List.of());
+                }
+                int destination = ongoing.target;
+                return new Wire.Intent(ongoing.cellAction instanceof HeroAction.Move
+                        ? Wire.IntentKind.MOVE : Wire.IntentKind.INTERACT,
+                        known(viewer, destination) ? destination : -1, "", 0, List.of());
+            }
+            if (owner.prompt != null) {
+                return new Wire.Intent(Wire.IntentKind.INTERACT, known(viewer, owner.hero.pos) ? owner.hero.pos : -1,
+                        "", 0, List.of());
+            }
+            return null;
+        }
+        Level level = Dungeon.level;
+        Hero hero = owner.hero;
+        Wire.IntentKind kind;
+        int destination = hero.pos, turns = 1;
+        String detail = "";
+        List<Integer> route = java.util.Collections.emptyList();
+        switch (action.command) {
+            case NATIVE_CELL:
+            case MOVE:
+                destination = action.target;
+                if (!cell(destination)) return null;
+                Char target = owner.fov()[destination] ? Actor.findChar(destination) : null;
+                if (target instanceof Mob && target.invisible <= 0 && !((Mob) target).heroShouldInteract()) {
+                    kind = Wire.IntentKind.ATTACK;
+                } else if (action.command == Wire.Command.NATIVE_CELL && owner.fov()[destination]
+                        && (target instanceof Hero && target != hero || target instanceof Mob && target.invisible <= 0
+                        || level.heaps.get(destination) != null
+                        && !level.heaps.get(destination).hidden || level.getTransition(destination) != null
+                        || level.map[destination] == Terrain.ALCHEMY || level.map[destination] == Terrain.LOCKED_DOOR
+                        || level.map[destination] == Terrain.CRYSTAL_DOOR || level.map[destination] == Terrain.LOCKED_EXIT)) {
+                    kind = Wire.IntentKind.INTERACT;
+                } else {
+                    kind = Wire.IntentKind.MOVE;
+                }
+                if (kind == Wire.IntentKind.MOVE && destination != hero.pos) {
+                    if (level.adjacent(hero.pos, destination)) {
+                        if (target == null && (level.passable[destination] || level.avoid[destination])) {
+                            route = java.util.Collections.singletonList(destination);
+                        }
+                    } else {
+                        boolean[] passable = new boolean[level.length()];
+                        for (int i = 0; i < passable.length; i++) passable[i] = owner.visited()[i] || owner.mapped()[i];
+                        for (int i = 0; i < passable.length; i++) passable[i] &= level.passable[i] || hero.flying && level.avoid[i];
+                        for (Char actor : Actor.chars()) {
+                            if (cell(actor.pos) && owner.fov()[actor.pos] && actor.invisible <= 0) passable[actor.pos] = false;
+                        }
+                        PathFinder.Path path = PathFinder.find(hero.pos, destination, passable);
+                        if (path != null) {
+                            turns = path.size();
+                            route = new ArrayList<>(Math.min(turns, Wire.MAX_PREVIEW_STEPS));
+                            for (int step : path) {
+                                if (route.size() >= Wire.MAX_PREVIEW_STEPS || !known(viewer, step)) break;
+                                route.add(step);
+                            }
+                        }
+                    }
+                }
+                break;
+            case ATTACK:
+                kind = Wire.IntentKind.ATTACK;
+                Mob foe = enemy(owner, action.target);
+                destination = foe == null ? -1 : foe.pos;
+                break;
+            case ITEM_ACTION:
+                kind = Wire.IntentKind.ITEM;
+                Item selected = item(owner, action.target);
+                if (selected != null) detail = wireName(selected.name());
+                break;
+            case OFFER_GIFT: kind = Wire.IntentKind.INTERACT; break;
+            case REVIVE:
+                kind = Wire.IntentKind.INTERACT;
+                Grave grave = grave(action.target);
+                if (grave == null || grave.owner.floor != viewer.floor || !viewer.fov()[grave.cell]) return null;
+                destination = grave.cell;
+                detail = wireName(grave.owner.seat.name);
+                break;
+            case ACTIVATE_SKILL: kind = Wire.IntentKind.SKILL; break;
+            case SEARCH: kind = Wire.IntentKind.SEARCH; break;
+            case ASCEND: case DESCEND: kind = Wire.IntentKind.STAIRS; break;
+            case REST:
+                kind = Wire.IntentKind.REST;
+                if (action.target == 1 || owner.queuedStep == action) turns = 0;
+                break;
+            case WAIT: kind = Wire.IntentKind.WAIT; break;
+            case PROMPT_RESPONSE:
+                kind = Wire.IntentKind.INTERACT;
+                if (owner.prompt != null && action.target > 0 && owner.prompt.action.kind == RoomPrompts.Kind.CELL) {
+                    destination = action.target - 1;
+                }
+                break;
+            default: return null;
+        }
+        if (!known(viewer, hero.pos)) route = java.util.Collections.emptyList();
+        if (!known(viewer, destination) || kind == Wire.IntentKind.ATTACK && !viewer.fov()[destination]) destination = -1;
+        if (!route.isEmpty() && !known(viewer, route.get(0))) route = java.util.Collections.emptyList();
+        return new Wire.Intent(kind, destination, detail, turns, route);
+    }
+
+    private static boolean known(Player player, int cell) {
+        return cell(cell) && (player.fov()[cell] || player.visited()[cell] || player.mapped()[cell]);
+    }
+
+    private static Wire.Entity entity(int id, Wire.Kind kind, String name, Char character) {
+        int hp = Math.max(0, character.HP);
+        return new Wire.Entity(id, kind, wireName(name), character.pos, hp, Math.max(hp, character.HT), "", 0);
+    }
+
+    private static String spriteKey(Mob mob) {
+        if (mob.spriteClass == null) return "";
+        String name = mob.spriteClass.getName();
+        return wireName(name.substring(name.lastIndexOf('.') + 1));
+    }
+
+    private static int nativeImage(Item item) {
+        int image = item.image();
+        return image >= 0 && image <= 511 ? image : ItemSpriteSheet.SOMETHING;
+    }
+
+    private static int heapImage(Heap heap) {
+        switch (heap.type) {
+            case CHEST: return ItemSpriteSheet.CHEST;
+            case LOCKED_CHEST: return ItemSpriteSheet.LOCKED_CHEST;
+            case CRYSTAL_CHEST: return ItemSpriteSheet.CRYSTAL_CHEST;
+            case TOMB: return ItemSpriteSheet.TOMB;
+            case SKELETON: return ItemSpriteSheet.BONES;
+            case REMAINS: return ItemSpriteSheet.REMAINS;
+            default: return nativeImage(heap.peek());
+        }
+    }
+
+    private static String wireName(String name) {
+        if (name == null || name.isEmpty()) return "Unknown";
+        int bytes = 0;
+        int end = 0;
+        while (end < name.length()) {
+            int cp = name.codePointAt(end);
+            if (cp >= 0xd800 && cp <= 0xdfff) return "Unknown";
+            bytes += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+            if (bytes > 96) break;
+            end += Character.charCount(cp);
+        }
+        return name.substring(0, end);
+    }
+
+    public void remove(int seat) {
+        if (closed) return;
+        Player player = players.get(seat);
+        if (player == null) return;
+        LevelWorldContext floor = player.floor;
+        try (Authority.Scope world = authority.enter(); Authority.Scope mounted = mount(floor)) {
+            try (Authority.Scope member = authority.route(player)) {
+                if (player.alive()) player.hero.destroy();
+                for (Buff buff : player.hero.buffs()) buff.detach();
+                if (floor != null) leave(player);
+            }
+            players.remove(seat);
+            transitions.remove(player);
+            rejectedTransitions.remove(seat);
+            if (floor != null) refreshVision(floor);
+            updateNotices();
+        }
+    }
+
+    private void updateNotices() {
+        for (Player player : floorMembers()) {
+            if (player.alive() || player.grave != null) continue;
+            player.grave = new Grave(player);
+            stopAutomaticAction(player);
+            player.queuedStep = null;
+            player.prompt = null;
+            forgetGiftOffers(player.seat.id);
+        }
+        if (activeFloor != null && activeFloor.goo != null && !activeFloor.goo.isAlive()) {
+            notices.add("Goo has been defeated!");
+            activeFloor.goo = null;
+        }
+        if (!partyLost && !partyWon && players.values().stream().noneMatch(Player::alive)) {
+            partyLost = true;
+            notices.add("The party has fallen.");
+        }
+    }
+
+    public String takeNotice() { return notices.poll(); }
+
+    private Player firstLiving() {
+        for (Player player : floorMembers()) if (player.alive()) return player;
+        return null;
+    }
+
+    private Player firstLivingOrSeat() {
+        Player player = firstLiving();
+        return player != null ? player : floorMembers().iterator().next();
+    }
+
+    private Player player(Hero hero) {
+        for (Player player : floorMembers()) if (player.hero == hero) return player;
+        return null;
+    }
+
+    private static Authority.ActorAccess access(Actor actor) { return (Authority.ActorAccess) actor; }
+
+    @Override public void close() {
+        if (closed) return;
+        authority.release();
+        closed = true;
+        players.clear();
+        floors.clear();
+        transitions.clear();
+        partyTravel.clear();
+        rejectedTransitions.clear();
+        notices.clear();
+    }
+}

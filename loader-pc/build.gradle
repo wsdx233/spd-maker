@@ -1,0 +1,67 @@
+plugins { id 'application' }
+apply from: rootProject.file('gradle/pc-java.gradle')
+
+// fabric-loader's POM does not declare its launcher runtime dependencies.
+// Versions match the published 0.18.4 installer JSON. MixinExtras is a nested
+// mod in the loader JAR; do not also add it to the application class path.
+dependencies {
+    implementation fabricLoader
+    implementation spongeMixin
+    implementation 'org.ow2.asm:asm-util:9.9'
+    implementation 'org.ow2.asm:asm-commons:9.9'
+}
+
+application {
+    mainClass = 'dev.spdmaker.launcher.PcBootstrap'
+    applicationName = 'spd-pc'
+}
+configurations { builtinMods { transitive = false } }
+dependencies {
+    builtinMods project(':loader-pc:instance-mod')
+    builtinMods project(':loader-pc:api-host')
+    builtinMods project(':spd-api')
+    builtinMods project(':spd-game-bridge')
+    builtinMods project(':mod-lua')
+    builtinMods project(':mod-multiplayer')
+}
+distributions.main.contents {
+    from(configurations.builtinMods) { into 'builtin' }
+}
+
+def serverScripts = tasks.register('serverScripts', CreateStartScripts) {
+    applicationName = 'spd-server'
+    mainClass = 'dev.spdmaker.launcher.ServerBootstrap'
+    classpath = tasks.named('startScripts').get().classpath
+    outputDir = layout.buildDirectory.dir('serverScripts').get().asFile
+}
+distributions.create('server') {
+    distributionBaseName = 'spd-server'
+    contents {
+        // Match the PC launcher libraries and builtin mods without copying its graphical launcher script.
+        from(tasks.named('jar')) { into 'lib' }
+        from(configurations.runtimeClasspath) { into 'lib' }
+        from(configurations.builtinMods) { into 'builtin' }
+        from(serverScripts) {
+            into 'bin'
+            filePermissions { unix('rwxr-xr-x') }
+        }
+        from(rootProject.file('shattered-pixel-dungeon/LICENSE.txt'))
+    }
+}
+
+tasks.named('run', JavaExec) {
+    dependsOn tasks.named('installDist')
+    systemProperty 'spd.gameJar', spdGameJar.absolutePath
+    systemProperty 'spd.gamedir', rootProject.file(providers.gradleProperty('spdGameDir').getOrElse('build/instances/default'))
+    systemProperty 'spd.builtinDir', layout.buildDirectory.dir('install/spd-pc/builtin').get().asFile
+    if ("true".equals(System.getProperty('spd.lua.dev'))) systemProperty 'spd.lua.dev', 'true'
+    if (System.getProperty('os.name').startsWith('Mac')) jvmArgs '-XstartOnFirstThread'
+}
+
+tasks.named('startScripts') {
+    // Only macOS needs GLFW on the first thread. Gradle's launcher already detects Darwin.
+    doLast {
+        unixScript.text = unixScript.text.replace('exec "$JAVACMD" "$@"',
+                'if "$darwin"; then set -- -XstartOnFirstThread "$@"; fi\nexec "$JAVACMD" "$@"')
+    }
+}

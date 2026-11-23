@@ -1,0 +1,7 @@
+{
+  "required": true,
+  "package": "dev.spdmaker.smoke",
+  "compatibilityLevel": "JAVA_11",
+  "client": ["TitleProbe"],
+  "injectors": {"defaultRequire": 1}
+}

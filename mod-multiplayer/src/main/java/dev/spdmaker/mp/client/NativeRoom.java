@@ -1,0 +1,603 @@
+package dev.spdmaker.mp.client;
+
+import com.badlogic.gdx.graphics.Pixmap;
+import com.shatteredpixel.shatteredpixeldungeon.Dungeon;
+import com.shatteredpixel.shatteredpixeldungeon.actors.Char;
+import com.shatteredpixel.shatteredpixeldungeon.ShatteredPixelDungeon;
+import com.shatteredpixel.shatteredpixeldungeon.items.Item;
+import com.shatteredpixel.shatteredpixeldungeon.levels.Level;
+import com.shatteredpixel.shatteredpixeldungeon.scenes.AlchemyScene;
+import com.shatteredpixel.shatteredpixeldungeon.scenes.CellSelector;
+import com.shatteredpixel.shatteredpixeldungeon.scenes.GameScene;
+import com.shatteredpixel.shatteredpixeldungeon.scenes.InterlevelScene;
+import com.shatteredpixel.shatteredpixeldungeon.scenes.PixelScene;
+import com.shatteredpixel.shatteredpixeldungeon.scenes.TitleScene;
+import com.shatteredpixel.shatteredpixeldungeon.sprites.HeroSprite;
+import com.shatteredpixel.shatteredpixeldungeon.ui.Icons;
+import com.shatteredpixel.shatteredpixeldungeon.Chrome;
+import com.shatteredpixel.shatteredpixeldungeon.ui.StyledButton;
+import dev.spdmaker.mp.protocol.RoomAddress;
+import static dev.spdmaker.mp.client.HudText.text;
+import com.shatteredpixel.shatteredpixeldungeon.utils.GLog;
+import com.shatteredpixel.shatteredpixeldungeon.windows.WndGame;
+import com.shatteredpixel.shatteredpixeldungeon.windows.WndOptions;
+import com.shatteredpixel.shatteredpixeldungeon.windows.WndTextInput;
+import com.shatteredpixel.shatteredpixeldungeon.windows.WndTitledMessage;
+import com.watabou.gltextures.SmartTexture;
+import com.watabou.gltextures.TextureCache;
+import com.watabou.noosa.Game;
+import com.watabou.noosa.Image;
+import com.watabou.utils.RectF;
+import dev.spdmaker.bridge.NativePlay;
+import dev.spdmaker.mp.RoomRules;
+import dev.spdmaker.mp.protocol.Wire;
+
+import java.io.IOException;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+
+/** The room controller never creates a replacement scene or gameplay HUD. */
+final class NativeRoom implements NativePlay.Controller {
+    private final NativeMirror objects = new NativeMirror();
+    private final NativeEffects effects = new NativeEffects();
+    private final RoomClient client;
+    private final Runnable tick;
+    private final NativePromptView prompts;
+    private final Map<String, SmartTexture> weaponTextures = new HashMap<>();
+    private MirrorState applied;
+    private int appliedRun;
+    private boolean appliedDefeat;
+    private WndOptions defeatWindow;
+    private boolean defeatLeader;
+    private String defeatOfflineStatus;
+    private NativeMirror.Frame presenting;
+    private Runnable bufferedInput;
+    private int submittedRevision;
+    private long submittedAt;
+    private MirrorState alchemyApplied;
+    private AlchemyScene alchemyScene;
+    private Wire.Message lastMessage;
+    private NativePartyOverlay.MapMarks mapMarks;
+    boolean rosterCollapsed;
+    private boolean selectingMark;
+    private boolean leaving;
+    private long floorChangeSeen;
+
+    NativeRoom(RoomClient client, Runnable tick) {
+        this.client = client;
+        this.tick = tick;
+        prompts = new NativePromptView(client, objects);
+    }
+
+    void enter(MirrorState initial) { switchFloor(initial, true); }
+
+    private void switchFloor(MirrorState state, boolean initial) { switchFloor(state, initial, false); }
+
+    private void switchFloor(MirrorState state, boolean initial, boolean fade) {
+        switchFloor(state, initial, fade, client.run(), client.defeated());
+    }
+
+    private void switchFloor(MirrorState state, boolean initial, boolean fade, int run, boolean defeated) {
+        Game.SceneChangeCallback install = new Game.SceneChangeCallback() {
+            @Override public void beforeCreate() {
+                try {
+                    if (initial) NativePlay.begin(NativeRoom.this);
+                    objects.install(state);
+                    applied = state;
+                    appliedRun = run;
+                    appliedDefeat = defeated;
+                    presenting = null;
+                    bufferedInput = null;
+                    submittedRevision = 0;
+                    effects.skipThrough(state.revision);
+                } catch (IOException | RuntimeException e) { roomError(e); }
+            }
+            @Override public void afterCreate() { }
+        };
+        floorChangeSeen = 0;
+        if (fade) Game.switchScene(GameScene.class, install);
+        else ShatteredPixelDungeon.switchNoFade(GameScene.class, install);
+    }
+
+    private void transition(MirrorState state) throws IOException {
+        InterlevelScene.Mode mode = objects.arrivalMode(state);
+        NativePlay.openInterlevel(mode, state.depth, () -> {
+            if (leaving || returnToLobby()) return;
+            MirrorState latest = client.mirror();
+            if (latest == null) switchFloor(state, false, true, appliedRun, appliedDefeat);
+            else switchFloor(latest, false, true);
+        });
+    }
+
+    @Override public void updateInterlevel() { tick.run(); }
+
+    private boolean returnToLobby() {
+        if (!client.inLobby()) return false;
+        leaving = true;
+        if (!RoomScene.returnToLobby(client)) leave();
+        return true;
+    }
+
+    /** A new run can have exactly the same floor geometry as the defeated run. */
+    private boolean followLifecycle() {
+        if (returnToLobby()) return true;
+        boolean newRun = client.run() > 0 && client.run() != appliedRun;
+        if (!newRun && (!client.defeated() || appliedDefeat)) return false;
+        prompts.clear();
+        if (selectingMark && Game.scene() instanceof GameScene) GameScene.cancelCellSelector();
+        selectingMark = false;
+        Dungeon.hero.ready = false;
+        bufferedInput = null;
+        presenting = null;
+        effects.skipThrough(applied.revision);
+        MirrorState latest = client.mirror();
+        // Recreate vanilla's views to close inventory, pause, and other windows along with selectors.
+        if (latest != null) switchFloor(latest, false);
+        return true;
+    }
+
+    private void syncDefeatWindow() {
+        boolean leader = client.leader();
+        String offlineStatus = client.joined() ? null : client.status();
+        if (defeatWindow != null && defeatWindow.parent != null) {
+            if (leader == defeatLeader && Objects.equals(offlineStatus, defeatOfflineStatus)) return;
+            defeatWindow.hide();
+        }
+        defeatLeader = leader;
+        defeatOfflineStatus = offlineStatus;
+        String message = leader ? text("defeat_leader") : text("defeat_wait");
+        if (offlineStatus != null) message += "\n\n" + RoomScene.localizedStatus(offlineStatus);
+        int run = appliedRun;
+        defeatWindow = new WndOptions(text("defeat_title"), message, leader
+                ? new String[]{text("defeat_restart"), text("defeat_lobby"), text("leave")}
+                : new String[]{text("leave")}) {
+            @Override public void onBackPressed() { }
+
+            @Override protected void onSelect(int index) {
+                if (!leader || index == 2) leave();
+                else client.chooseAfterDefeat(run,
+                        index == 0 ? Wire.DefeatAction.RESTART : Wire.DefeatAction.RETURN_TO_LOBBY);
+            }
+        };
+        GameScene.show(defeatWindow);
+    }
+
+    @Override public void created(GameScene scene) {
+        if (leaving) return;
+        prompts.reset();
+        defeatWindow = null;
+        selectingMark = false;
+        alchemyScene = null;
+        alchemyApplied = null;
+        try {
+            objects.update(applied, (NativePlay.SceneAccess) scene);
+            effects.syncVaultLocks(objects.vaultLocks());
+        } catch (IOException | RuntimeException e) { roomError(e); return; }
+        // Vanilla ordinarily installs the default listener when its Actor thread makes the hero ready.
+        GameScene.ready();
+        NativePlay.refreshTargeting();
+        RectF insets = scene.getCommonInsets();
+        NativePlay.SceneAccess access = (NativePlay.SceneAccess) scene;
+        mapMarks = new NativePartyOverlay.MapMarks(client);
+        access.addPartyMapOverlay(mapMarks);
+        scene.add(new NativePartyMarkers(objects, client, insets));
+        scene.add(new NativeRoomHud(this, client, scene));
+    }
+
+    @Override public void update(GameScene scene, NativePlay.SceneAccess access) {
+        if (leaving) return;
+        tick.run();
+        if (followLifecycle()) return;
+        MirrorState latest = client.mirror();
+        MirrorState next = client.nextVisualMirror(applied);
+        try {
+            if (latest == null) {
+                presenting = null;
+                bufferedInput = null;
+                effects.skipThrough(applied.revision);
+            } else {
+                boolean sceneChange = next != null && next != applied && objects.requiresScene(next);
+                if (sceneChange) {
+                    prompts.clear();
+                    bufferedInput = null;
+                    Dungeon.hero.ready = false;
+                    if (next.depth != applied.depth || next.branch != applied.branch) {
+                        if (floorChangeSeen == 0) floorChangeSeen = System.nanoTime();
+                        if (presenting != null && effects.playing() && System.nanoTime() - floorChangeSeen < 300_000_000L) {
+                            effects.update(presenting::actor, true);
+                            effects.replay(presenting, access, 2f);
+                            return;
+                        }
+                        transition(next);
+                    } else switchFloor(next, false);
+                    return;
+                }
+                if (presenting == null && next != null && next != applied) {
+                    presenting = objects.frame(next);
+                    effects.prepare(presenting);
+                }
+                effects.update(presenting == null ? objects::actor : presenting::actor, presenting != null);
+                if (presenting != null) {
+                    float rate = client.visualBacklog(applied) >= 3 ? 2f
+                            : client.visualBacklog(applied) >= 2 || bufferedInput != null ? 1.35f : 1f;
+                    effects.replay(presenting, access, rate);
+                    if (!effects.playing()) {
+                        objects.commit(presenting, access, effects);
+                        effects.committed();
+                        effects.syncVaultLocks(objects.vaultLocks());
+                        applied = presenting.state;
+                        presenting = null;
+                        NativePlay.refreshTargeting();
+                    }
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            roomError(e);
+            return;
+        }
+        boolean mirrorCurrent = applied == latest && presenting == null;
+        // Vanilla widgets must receive input during cosmetic playback; dispatch is buffered below.
+        Dungeon.hero.ready = client.deciding() && Dungeon.hero.isAlive();
+        if (appliedDefeat) {
+            syncDefeatWindow();
+            return;
+        }
+        Wire.Prompt current = client.prompt();
+        if (selectingMark && (!Dungeon.hero.ready || current != null)) GameScene.cancelCellSelector();
+        if (mirrorCurrent && client.joined() && current != null && current.kind.alchemy() && !Game.switchingScene()) {
+            prompts.clear();
+            alchemyApplied = applied;
+            NativePlay.openAlchemy();
+            return;
+        }
+        prompts.sync(mirrorCurrent);
+        if (bufferedInput != null && current != null) bufferedInput = null;
+        if (bufferedInput != null && canSubmit()) {
+            Runnable pending = bufferedInput;
+            bufferedInput = null;
+            dispatch(pending);
+        }
+        List<Wire.Message> messages = client.messages();
+        int from = lastMessage == null ? 0 : messages.indexOf(lastMessage) + 1;
+        if (lastMessage != null && from == 0) from = Math.max(0, messages.size() - 1);
+        for (int i = from; i < messages.size(); i++) {
+            lastMessage = messages.get(i);
+            GLog.i("%s: %s", lastMessage.name, lastMessage.text);
+        }
+    }
+
+    @Override public void updateAlchemy(AlchemyScene scene) {
+        if (leaving || Game.switchingScene()) return;
+        tick.run();
+        if (followLifecycle()) return;
+        MirrorState next = client.mirror();
+        Wire.Prompt current = client.prompt();
+        try {
+            if (!client.joined() || current == null || !current.kind.alchemy()
+                    || next != null && objects.requiresScene(next)) {
+                prompts.clear();
+                // The old GameScene sprites have been destroyed. Rebuild from the latest mirror,
+                // but keep this controller, its transport and the mounted foreground bank.
+                switchFloor(next == null ? alchemyApplied : next, false);
+                return;
+            }
+            if (next != null && next != alchemyApplied) {
+                objects.updateAlchemyInventory(next, alchemyApplied);
+                alchemyApplied = next;
+            }
+        } catch (IOException | RuntimeException e) {
+            roomError(e);
+            return;
+        }
+        if (alchemyScene != scene) {
+            alchemyScene = scene;
+            prompts.recreateAlchemy();
+        }
+        prompts.syncAlchemy(scene);
+    }
+
+    @Override public void alchemyAction(int target) { prompts.alchemyAction(target); }
+    @Override public void alchemyPopulate(List<Item> ingredients) { prompts.alchemyPopulate(ingredients); }
+
+    @Override public void cell(int cell) {
+        if (!client.joined() || !client.playing() || client.prompt() != null) return;
+        Wire.Snapshot view = client.snapshot();
+        if (view == null || view.depth != Dungeon.depth || view.branch != Dungeon.branch
+                || cell < 0 || cell >= view.tiles.length) return;
+        if (Byte.toUnsignedInt(view.tiles[cell]) == 255 && view.visible[cell] == 0) {
+            if (mapMarks != null) mapMarks.reject(cell, view);
+            return;
+        }
+        int tomb = tombAt(view, cell, 0);
+        if (tomb != 0) {
+            buffer(() -> {
+                Wire.Snapshot latest = client.snapshot();
+                if (latest != null && latest.depth == view.depth && latest.branch == view.branch
+                        && tombAt(latest, cell, tomb) == tomb) client.action(Wire.Command.REVIVE, tomb);
+            });
+            return;
+        }
+        buffer(() -> {
+            Wire.Snapshot latest = client.snapshot();
+            if (latest.depth == view.depth && latest.branch == view.branch && cell < latest.tiles.length
+                    && (Byte.toUnsignedInt(latest.tiles[cell]) != 255 || latest.visible[cell] != 0)) {
+                NativePlay.rememberTarget(com.shatteredpixel.shatteredpixeldungeon.actors.Actor.findChar(cell));
+                client.nativeCell(cell);
+            }
+        });
+    }
+
+    private static int tombAt(Wire.Snapshot view, int cell, int expectedSeat) {
+        if (cell >= view.visible.length || view.visible[cell] == 0) return 0;
+        for (Wire.Entity entity : view.entities) {
+            if (entity.kind == Wire.Kind.TOMB && entity.cell == cell && (expectedSeat == 0 || entity.id == expectedSeat)) {
+                return entity.id;
+            }
+        }
+        return 0;
+    }
+
+    @Override public void attack(int actorId) {
+        Level floor = Dungeon.level;
+        buffer(() -> {
+            NativePlay.ActorProjection projection = NativePlay.actorProjection();
+            if (projection == null || Dungeon.level != floor) return;
+            Char target = projection.byId(actorId);
+            if (NativePlay.validTarget(target) && target.isAlive() && target.alignment == Char.Alignment.ENEMY
+                    && Dungeon.hero.canAttack(target)) {
+                NativePlay.rememberTarget(target);
+                client.action(Wire.Command.ATTACK, actorId);
+            }
+        });
+    }
+
+    @Override public void appendAllyExaminations(int cell, List<Object> entries) {
+        Wire.Snapshot view = examinationView(cell);
+        if (view == null) return;
+        for (NativeMirror.AllyData ally : objects.visibleAllies()) {
+            if (ally.pos == cell && ally.seat != client.playerId() && memberAt(view, ally) != null) {
+                entries.add(new AllyInfo(ally));
+            }
+        }
+    }
+
+    private Wire.Snapshot examinationView(int cell) {
+        if (leaving || Game.switchingScene() || !client.joined() || applied == null || client.mirror() != applied) return null;
+        Wire.Snapshot view = client.snapshot();
+        Level level = Dungeon.level;
+        // Decisions can advance the public snapshot without changing the native mirror.
+        if (view == null || view.revision < applied.revision || view.depth != Dungeon.depth || view.branch != Dungeon.branch
+                || level == null || cell < 0 || cell >= level.length() || cell >= view.visible.length
+                || view.visible[cell] == 0 || !level.heroFOV[cell]) return null;
+        return view;
+    }
+
+    private static Wire.Member memberAt(Wire.Snapshot view, NativeMirror.AllyData ally) {
+        for (Wire.Member member : view.members) {
+            if (member.id == ally.seat && member.cell == ally.pos
+                    && member.depth == view.depth && member.branch == view.branch) return member;
+        }
+        return null;
+    }
+
+    private final class AllyInfo implements NativePlay.AllyExamination {
+        private final Level floor = Dungeon.level;
+        private final NativeMirror.AllyData selected;
+
+        AllyInfo(NativeMirror.AllyData selected) { this.selected = selected; }
+
+        @Override public String name() { return RoomScene.display(selected.name, 26); }
+        @Override public Image portrait() { return HeroSprite.avatar(selected.heroClass, selected.tier); }
+
+        @Override public void open() {
+            if (NativePlay.controller() != NativeRoom.this || Dungeon.level != floor) return;
+            // Both native selectors can remain open across a mirror update; never inspect a stale entry.
+            Wire.Snapshot view = examinationView(selected.pos);
+            if (view == null) return;
+            for (NativeMirror.AllyData ally : objects.visibleAllies()) {
+                if (ally.seat != selected.seat || ally.id != selected.id || ally.pos != selected.pos) continue;
+                Wire.Member member = memberAt(view, ally);
+                if (member != null) openMember(member.id);
+                return;
+            }
+        }
+    }
+
+    void openMember(int id) {
+        Wire.Member member = member(id);
+        if (member != null) GameScene.show(new WndPartyMember(this, member));
+    }
+
+    private Wire.Member member(int id) {
+        Wire.Snapshot view = client.snapshot();
+        if (view != null) for (Wire.Member member : view.members) if (member.id == id) return member;
+        return null;
+    }
+
+    boolean canGift(int id) {
+        Wire.Member member = member(id);
+        if (member == null || id == client.playerId() || !client.deciding() || client.prompt() != null
+                || member.decision == Wire.Decision.DOWN || member.decision == Wire.Decision.OFFLINE
+                || member.hp <= 0 || Dungeon.hero == null || member.cell < 0 || examinationView(member.cell) == null
+                || !Dungeon.level.adjacent(Dungeon.hero.pos, member.cell)) return false;
+        for (NativeMirror.AllyData ally : objects.visibleAllies()) {
+            if (ally.seat == id && ally.pos == member.cell) return true;
+        }
+        return false;
+    }
+
+    void gift(int id) { if (canGift(id)) client.action(Wire.Command.OFFER_GIFT, id); }
+
+    private boolean canSubmit() {
+        Wire.Snapshot view = client.snapshot();
+        return !leaving && !Game.switchingScene() && view != null && applied != null && applied == client.mirror()
+                && presenting == null && client.deciding() && client.prompt() == null
+                && (submittedRevision != view.revision || System.nanoTime() - submittedAt >= 200_000_000L);
+    }
+
+    private void dispatch(Runnable command) {
+        submittedRevision = client.snapshot().revision;
+        submittedAt = System.nanoTime();
+        command.run();
+    }
+
+    private void buffer(Runnable command) {
+        if (!client.joined() || !client.playing() || leaving || client.prompt() != null) return;
+        if (canSubmit()) {
+            bufferedInput = null;
+            dispatch(command);
+        } else bufferedInput = command;
+    }
+
+    @Override public void rest(boolean full) { buffer(() -> client.rest(full)); }
+    @Override public void search() { buffer(client::search); }
+    @Override public void talent(String name) { buffer(() -> client.talent(name)); }
+    @Override public void activateSkill(int buffId) { buffer(() -> client.activateSkill(buffId)); }
+    @Override public void item(Item item, String action) {
+        int id = objects.itemId(item);
+        if (id > 0) buffer(() -> { if (objects.hasItem(id)) client.itemAction(id, action); });
+    }
+
+    @Override public void quickslot(int slot, Item item, String action) {
+        int id = objects.itemId(item);
+        if (id <= 0) return;
+        prompts.quickslot(slot, item, action, nonce -> buffer(() -> {
+            if (objects.hasItem(id) && objects.itemId(Dungeon.quickslot.getItem(slot)) == id
+                    && prompts.startQuickslot(nonce)) client.itemAction(id, action, nonce);
+        }));
+    }
+
+    @Override public void bindQuickslot(int slot, Item item) {
+        int id = objects.itemId(item);
+        if (id > 0 && client.prompt() == null) client.bindQuickslot(slot, id);
+    }
+
+    @Override public int addPauseControls(WndGame window, int width, int height) {
+        StyledButton button = new StyledButton(Chrome.Type.GREY_BUTTON_TR, text("room")) {
+            @Override protected void onClick() { window.hide(); openQuickMenu(); }
+        };
+        button.icon(Icons.INFO.get());
+        button.setRect(0, height + 4, width, 20);
+        window.add(button);
+        return height + 24;
+    }
+
+    void openQuickMenu() { GameScene.show(new WndRoomQuickMenu(this)); }
+
+    void openParty() {
+        Wire.Snapshot view = client.snapshot();
+        if (view != null) GameScene.show(new WndPartyMember.Party(this, view, client.playerId()));
+    }
+
+    boolean canWait() {
+        Wire.Snapshot view = client.snapshot();
+        return client.deciding() && client.prompt() == null && view != null && view.combat
+                && view.round != 0 && sameFloorTeammate(view, client.playerId());
+    }
+
+    static boolean sameFloorTeammate(Wire.Snapshot view, int self) {
+        for (Wire.Member member : view.members) {
+            if (member.id != self && member.depth == view.depth && member.branch == view.branch
+                    && member.decision != Wire.Decision.DOWN && member.decision != Wire.Decision.OFFLINE
+                    && member.hp > 0) return true;
+        }
+        return false;
+    }
+
+    void waitMe(boolean lock) { if (canWait()) client.waitMe(lock); }
+    void ping() { client.ping(); }
+    boolean canCopyInvite() { return client.joined() && !inviteCode().isEmpty(); }
+
+    private String inviteCode() {
+        String hosted = RoomScene.currentInviteCode();
+        if (!hosted.isEmpty()) return hosted;
+        java.net.URI endpoint = client.endpoint();
+        String host = endpoint.getHost();
+        if ("127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host) || "[::1]".equals(host)) return "";
+        try { return RoomAddress.invite(endpoint); }
+        catch (IllegalArgumentException notPrivateIpv4) { return endpoint.toASCIIString(); }
+    }
+
+    void copyInvite() {
+        if (!client.joined()) return;
+        String invite = inviteCode();
+        if (invite.isEmpty()) return;
+        com.badlogic.gdx.Gdx.app.getClipboard().setContents(invite);
+        GLog.i("%s", text("copied"));
+    }
+
+    boolean canMark() {
+        Wire.Snapshot view = client.snapshot();
+        return !leaving && !selectingMark && !Game.switchingScene() && client.deciding() && client.prompt() == null
+                && applied != null && applied == client.mirror() && presenting == null && view != null
+                && view.members.size() > 1 && view.depth == Dungeon.depth && view.branch == Dungeon.branch;
+    }
+
+    void selectMark() {
+        if (!canMark() || GameScene.interfaceBlockingHero()) return;
+        GameScene.selectCell(new CellSelector.Listener() {
+            @Override public String prompt() { return text("mark_prompt"); }
+            @Override public void onSelect(Integer cell) {
+                if (selectingMark && cell != null && examinationView(cell) != null) client.markCell(cell);
+                selectingMark = false;
+            }
+        });
+        selectingMark = true;
+    }
+
+    void chat() {
+        List<Wire.Message> messages = client.messages();
+        StringBuilder recent = new StringBuilder();
+        for (int i = Math.max(0, messages.size() - 3); i < messages.size(); i++) {
+            Wire.Message message = messages.get(i);
+            if (recent.length() > 0) recent.append('\n');
+            recent.append(RoomScene.display(message.name, 18)).append(": ")
+                    .append(RoomScene.display(message.text, 38));
+        }
+        GameScene.show(new WndTextInput(text("chat"), recent.length() == 0 ? null : recent.toString(),
+                "", 120, false, text("send"), text("cancel")) {
+            @Override public void onSelect(boolean positive, String text) {
+                if (positive && RoomRules.chat(text.trim())) client.chat(text);
+            }
+        });
+    }
+
+    @Override public SmartTexture weaponTexture(String id) {
+        byte[] png = client.weapon(id);
+        if (png == null || leaving) return null;
+        try {
+            SmartTexture texture = weaponTextures.get(id);
+            // Vanilla clears its texture cache at scene and region boundaries. It owns the
+            // Pixmap after get(), so a deleted texture must be decoded again, not reinserted.
+            if (texture == null || texture.bitmap == null) {
+                texture = TextureCache.get(new Pixmap(png, 0, png.length));
+                weaponTextures.put(id, texture);
+            }
+            return texture;
+        } catch (RuntimeException failure) {
+            roomError(failure);
+            return null;
+        }
+    }
+
+    @Override public void releaseAssets() {
+        for (SmartTexture texture : weaponTextures.values()) {
+            if (texture.bitmap != null) TextureCache.remove(texture.bitmap);
+        }
+        weaponTextures.clear();
+    }
+
+    @Override public boolean leaving() { return leaving; }
+
+    void leave() {
+        leaving = true;
+        ShatteredPixelDungeon.switchNoFade(TitleScene.class);
+    }
+
+    private void roomError(Exception e) {
+        Game.reportException(e);
+        leave();
+    }
+}

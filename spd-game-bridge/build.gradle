@@ -1,0 +1,7 @@
+apply from: rootProject.file('gradle/pc-mod.gradle')
+
+dependencies {
+    implementation project(':spd-api')
+    compileOnly project(':mod-lua')
+    testImplementation 'junit:junit:4.13.2'
+}

@@ -1,0 +1,30 @@
+plugins { id 'base' }
+
+def commit = providers.gradleProperty('spdUpstreamCommit').get()
+def upstream = rootProject.file('shattered-pixel-dungeon')
+def archive = layout.buildDirectory.file('snapshot.tar')
+def snapshot = layout.buildDirectory.dir('upstream')
+
+// Build from the pinned Git object, not from the working tree. In particular,
+// upstream's copyAndroidNatives writes android/libs outside its build directory.
+def exportSource = tasks.register('exportSource', Exec) {
+    inputs.property('commit', commit)
+    outputs.file(archive)
+    commandLine 'git', '-C', upstream, 'archive', '--format=tar',
+            "--output=${archive.get().asFile}", commit
+}
+
+def stageSource = tasks.register('stageSource', Sync) {
+    dependsOn exportSource
+    from tarTree(archive)
+    into snapshot
+}
+
+tasks.register('packageUpstream', GradleBuild) {
+    dependsOn stageSource
+    dir = snapshot.get().asFile
+    buildName = 'spdVanillaUpstream'
+    tasks = ['exportVanillaArtifacts']
+    startParameter.initScripts += [project.file('export.gradle')]
+    startParameter.projectProperties += [spdExportDir: rootProject.layout.buildDirectory.dir('vanilla').get().asFile.absolutePath]
+}

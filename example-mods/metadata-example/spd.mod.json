@@ -1,0 +1,10 @@
+{
+  "$schema": "../../schemas/spd.mod.schema.json",
+  "id": "metadata-example",
+  "version": "1.0.0",
+  "environment": "both",
+  "platform": "universal",
+  "depends": {},
+  "entrypoints": {},
+  "mixins": []
+}

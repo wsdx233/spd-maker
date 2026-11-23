@@ -1,0 +1,13 @@
+// SPD is unobfuscated: use the desktop JAR only for type checking. It must
+// never be on the application class path (Knot owns the runtime game classes).
+apply plugin: 'java'
+
+ext.spdGameJar = rootProject.file(providers.gradleProperty('spdGameJar').getOrElse('build/vanilla/spd-4.0.2.jar'))
+ext.fabricLoader = 'net.fabricmc:fabric-loader:0.18.4@jar'
+ext.spongeMixin = 'net.fabricmc:sponge-mixin:0.17.0+mixin.0.8.7@jar'
+
+tasks.withType(JavaCompile).configureEach {
+    options.release = 11
+    options.encoding = 'UTF-8'
+    options.compilerArgs += '-proc:none' // No obfuscation mappings/refmap to generate.
+}

@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "spd_demo",
+  "version": "1.0.0",
+  "name": "SPD PC Demo",
+  "description": "Marks the title's version label and adds one point of effective hero strength.",
+  "environment": "client",
+  "mixins": ["spd_demo.mixins.json"],
+  "accessWidener": "spd_demo.accesswidener",
+  "depends": { "fabricloader": ">=0.18.4", "mixinextras": ">=0.5.0" }
+}

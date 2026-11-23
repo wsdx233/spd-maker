@@ -1,0 +1,7 @@
+plugins { id 'base' }
+
+tasks.register('vanillaArtifacts') {
+    group = 'build'
+    description = 'Build the pinned, unmodified SPD Desktop JAR and Android Debug APK.'
+    dependsOn ':vanilla:packageUpstream'
+}

@@ -1,0 +1,18 @@
+// Init script applied only to the staged upstream build. Read the evaluated
+// upstream model rather than duplicating version strings or editing its scripts.
+gradle.rootProject { root ->
+    root.tasks.register('exportVanillaArtifacts', Sync) {
+        def desktop = root.project(':desktop').tasks.named('release', Jar)
+        def android = root.project(':android')
+        def apk = android.layout.buildDirectory.file('outputs/apk/debug/android-debug.apk')
+        def version = root.ext.appVersionName
+
+        dependsOn desktop, android.tasks.named('assembleDebug')
+        from(desktop.flatMap { it.archiveFile }) { rename { "spd-${version}.jar" } }
+        from(apk) { rename { "spd-${version}-debug.apk" } }
+        into root.providers.gradleProperty('spdExportDir')
+        doFirst {
+            if (!apk.get().asFile.isFile()) throw new GradleException("Missing upstream APK: ${apk.get().asFile}")
+        }
+    }
+}

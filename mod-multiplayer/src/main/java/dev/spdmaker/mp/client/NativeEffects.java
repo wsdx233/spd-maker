@@ -1,0 +1,618 @@
+package dev.spdmaker.mp.client;
+
+import com.shatteredpixel.shatteredpixeldungeon.Dungeon;
+import com.shatteredpixel.shatteredpixeldungeon.actors.Char;
+import com.shatteredpixel.shatteredpixeldungeon.effects.Beam;
+import com.shatteredpixel.shatteredpixeldungeon.effects.CellEmitter;
+import com.shatteredpixel.shatteredpixeldungeon.effects.FloatingText;
+import com.shatteredpixel.shatteredpixeldungeon.effects.Identification;
+import com.shatteredpixel.shatteredpixeldungeon.effects.Lightning;
+import com.shatteredpixel.shatteredpixeldungeon.effects.MagicMissile;
+import com.shatteredpixel.shatteredpixeldungeon.effects.Speck;
+import com.shatteredpixel.shatteredpixeldungeon.effects.particles.FlameParticle;
+import com.shatteredpixel.shatteredpixeldungeon.effects.particles.SparkParticle;
+import com.shatteredpixel.shatteredpixeldungeon.items.Item;
+import com.shatteredpixel.shatteredpixeldungeon.items.weapon.missiles.darts.Dart;
+import com.shatteredpixel.shatteredpixeldungeon.items.weapon.missiles.darts.PoisonDart;
+import com.shatteredpixel.shatteredpixeldungeon.levels.Level;
+import com.shatteredpixel.shatteredpixeldungeon.scenes.GameScene;
+import com.shatteredpixel.shatteredpixeldungeon.sprites.CharSprite;
+import com.shatteredpixel.shatteredpixeldungeon.sprites.MissileSprite;
+import com.shatteredpixel.shatteredpixeldungeon.sprites.SentrySprite;
+import com.shatteredpixel.shatteredpixeldungeon.tiles.DungeonTilemap;
+import com.shatteredpixel.shatteredpixeldungeon.utils.GLog;
+import com.watabou.noosa.Game;
+import com.watabou.noosa.Gizmo;
+import com.watabou.noosa.Group;
+import com.watabou.noosa.particles.Emitter;
+import com.watabou.noosa.particles.PixelParticle;
+import com.watabou.utils.PointF;
+import com.watabou.utils.Random;
+import com.shatteredpixel.shatteredpixeldungeon.effects.Surprise;
+import com.shatteredpixel.shatteredpixeldungeon.effects.Wound;
+import com.shatteredpixel.shatteredpixeldungeon.effects.SpellSprite;
+import com.shatteredpixel.shatteredpixeldungeon.effects.Flare;
+import com.shatteredpixel.shatteredpixeldungeon.scenes.PixelScene;
+import dev.spdmaker.bridge.RoomVisuals;
+import dev.spdmaker.bridge.RoomAudio;
+import dev.spdmaker.bridge.RoomProjectile;
+import dev.spdmaker.bridge.RoomItemArt;
+import dev.spdmaker.bridge.NativePlay;
+import dev.spdmaker.bridge.RoomEffects;
+import dev.spdmaker.bridge.RoomEffects.Event;
+import dev.spdmaker.bridge.RoomEffects.Kind;
+import dev.spdmaker.bridge.RoomEffects.SpritePresentation;
+
+import java.io.IOException;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.IntFunction;
+
+/** Render-thread timeline. The final snapshot is committed only after its causal cues play. */
+final class NativeEffects {
+    private static final int MAX_REPLAY = 128, MAX_ACTIVE = 128;
+    private final ArrayDeque<Event> events = new ArrayDeque<>();
+    private final Set<CharSprite> deadSprites = new HashSet<>();
+    private final Map<CharSprite, Float> idleAfter = new HashMap<>();
+    private final List<DelayedSound> sounds = new ArrayList<>();
+    private Barrier barrier;
+    private final List<Active> active = new ArrayList<>();
+    private final Map<Integer, Emitter> vaultLocks = new HashMap<>();
+    private int vaultLockStyle = -1;
+    private int consumedRevision;
+    private boolean[] playbackFov;
+
+    void skipThrough(int revision) {
+        // Scene changes own destruction of their old render objects.
+        consumedRevision = revision;
+        events.clear();
+        deadSprites.clear();
+        idleAfter.clear();
+        barrier = null;
+        playbackFov = null;
+        sounds.clear();
+        active.clear();
+        vaultLocks.clear();
+    }
+
+    void prepare(NativeMirror.Frame frame) throws IOException {
+        MirrorState state = frame.state;
+        Level level = Dungeon.level;
+        playbackFov = null;
+        boolean[] next = frame.nextFov();
+        // Retain this union even if stepping updates the live fog mid-frame.
+        if (level != null && next != null && !Arrays.equals(level.heroFOV, next)) {
+            playbackFov = next.clone();
+            for (int i = 0; i < next.length; i++) playbackFov[i] |= level.heroFOV[i];
+        }
+        events.clear();
+        if (state.revision <= consumedRevision) return;
+        int previous = consumedRevision;
+        consumedRevision = state.revision;
+        if (!NativePlay.active() || level == null || state.depth != Dungeon.depth || state.branch != Dungeon.branch) return;
+        for (byte[] section : state.effectsAfter(previous)) {
+            for (Event event : RoomEffects.decode(section, level.length())) {
+                if (events.size() == MAX_REPLAY) events.removeFirst();
+                events.addLast(event);
+            }
+        }
+    }
+
+    void committed() { playbackFov = null; }
+
+    /** A death cue starts the native death animation before we remove the actor from the mirror. */
+    boolean retire(Char old) { return deadSprites.remove(old.sprite); }
+
+    boolean playing() { return barrier != null || !events.isEmpty(); }
+
+    void replay(NativeMirror.Frame frame, NativePlay.SceneAccess scene, float rate) throws IOException {
+        Level level = Dungeon.level;
+        IntFunction<Char> actors = frame::actor;
+        if (barrier != null) {
+            if (!barrier.done && (barrier.motion != null
+                    ? ((SpritePresentation) barrier.motion).spdBridge$roomCheckMotion(fov(level))
+                    : Game.timeTotal < barrier.deadline)) return;
+            barrier = null;
+        }
+        while (!events.isEmpty() && barrier == null) {
+            Event event = events.removeFirst();
+            if (event.kind == Kind.LOG) {
+                GLog.i(event.text);
+                continue;
+            }
+            if (event.kind == Kind.LINE) {
+                GLog.newLine();
+                continue;
+            }
+            if (event.kind == Kind.SOUND) {
+                if (event.delay == 0) playSound(event);
+                else if (sounds.size() < MAX_ACTIVE) sounds.add(new DelayedSound(event, Game.timeTotal + event.delay));
+                continue;
+            }
+            boolean motion = RoomEffects.motion(event.kind);
+            Char actor = event.actor == 0 ? null : actors.apply(event.actor);
+            if (!(motion && actor == Dungeon.hero && actor != null) && !areaVisible(event, level)) continue;
+            if (motion) {
+                if (actor != null && concealed(actor)) continue;
+                actor = frame.beginMotion(event, scene);
+                if (!linkedSprite(actor) || concealed(actor)) continue;
+                CharSprite sprite = actor.sprite;
+                int oldPos = actor.pos;
+                actor.pos = event.to;
+                NativePlay.updateProjectedCell(actor, oldPos);
+                sprite.visible = true;
+                idleAfter.remove(sprite);
+                Barrier step = new Barrier(0, sprite);
+                barrier = step;
+                ((SpritePresentation) sprite).spdBridge$roomMotion(event, rate, () -> {
+                    step.done = true;
+                    idleAfter.put(sprite, Game.timeTotal + .065f);
+                });
+                if (step.done) barrier = null;
+                continue;
+            }
+            if (actor != null && hidden(actor, level)) continue;
+            CharSprite sprite = spriteAt(actor, event.from, level);
+            if (event.kind == Kind.DEATH) {
+                if (sprite != null) {
+                    actor.HP = 0;
+                    NativePlay.updateProjectedCell(actor, event.from);
+                    float lifetime = ((SpritePresentation) sprite).spdBridge$roomDeath(event.from);
+                    if (lifetime > 0) {
+                        deadSprites.add(sprite);
+                        active.add(new Active(event, sprite, null, lifetime));
+                    }
+                }
+                continue;
+            }
+            if (sprite == null && !RoomEffects.cellPlayback(event.kind) && event.kind != Kind.CHECK) continue;
+            switch (event.kind) {
+                case ATTACK: case OPERATE: case ZAP: {
+                    float length = ((SpritePresentation) sprite).spdBridge$roomGesture(event.kind, event.to, rate);
+                    if (length > 0 && event.kind != Kind.OPERATE && event.kind != Kind.ZAP) {
+                        barrier = new Barrier(Game.timeTotal + length, null);
+                    }
+                    break;
+                }
+                case READ:
+                    if (sprite instanceof RoomEffects.HeroPresentation) ((RoomEffects.HeroPresentation) sprite).spdBridge$roomRead();
+                    break;
+                case HEALTH:
+                    if (actor != null) actor.HP = Math.min(actor.HT, event.value);
+                    break;
+                case IDENTIFY:
+                    if (active.size() < MAX_ACTIVE) {
+                        Identification art = new Identification(sprite.center().offset(0, -16));
+                        sprite.parent.add(art);
+                        active.add(new Active(event, art, null, 2f));
+                    }
+                    break;
+                case STATUS:
+                    if (sprite != null) sprite.showStatusWithIcon(event.value, event.text, event.icon);
+                    else {
+                        PointF cell = DungeonTilemap.raisedTileCenterToWorld(event.from);
+                        FloatingText.show(cell.x, cell.y, event.from, event.text, event.value, event.icon, true);
+                    }
+                    break;
+                case FLASH:
+                    sprite.flash();
+                    break;
+                case CHECK:
+                    if (actor == Dungeon.hero) GameScene.checkedCell(event.to, event.from);
+                    break;
+                case PROJECTILE:
+                    if (active.size() < MAX_ACTIVE) replayProjectile(event, sprite, rate);
+                    break;
+                case WAND_MISSILE: case WAND_BEAM:
+                    if (active.size() < MAX_ACTIVE) replayWandCast(event, sprite, level, rate);
+                    break;
+                case LIGHTNING:
+                    if (active.size() < MAX_ACTIVE) replayLightning(event, sprite, actors, level);
+                    break;
+                case SURPRISE: case WOUND: case SPELL_ICON: case EMO_ICON: case RIPPLE: case FLARE:
+                case CAMERA_SHAKE: case SCENE_FLASH:
+                    replayNative(event, sprite, actor);
+                    break;
+                case PARTICLES: case SPLASH:
+                    if (active.size() < MAX_ACTIVE) replayParticles(event, sprite);
+                    break;
+                case PICKUP:
+                    if (actor != null && actor == Dungeon.hero) {
+                        Item art = new RoomItemArt(event);
+                        if (event.icon == 0) GameScene.pickUp(art, event.from);
+                        else GameScene.pickUpJournal(art, event.from);
+                    }
+                    break;
+                case TRAP:
+                    if (active.size() < MAX_ACTIVE) replayTrap(event);
+                    break;
+                case TRAP_SHOT:
+                    if (active.size() < MAX_ACTIVE) replayTrapShot(event, actors, level, rate);
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+
+    private static void playSound(Event event) {
+        RoomAudio.play(event.text, event.first, event.second, Float.intBitsToFloat(event.value));
+    }
+
+    private void replayNative(Event event, CharSprite sprite, Char actor) {
+        if (event.actor != 0 && sprite == null && !(actor != null && deadSprites.contains(actor.sprite)
+                && (event.kind == Kind.SURPRISE || event.kind == Kind.WOUND))) return;
+        switch (event.kind) {
+            case SURPRISE:
+                if (sprite == null) Surprise.hit(event.from, event.first); else Surprise.hit(actor, event.first);
+                break;
+            case WOUND:
+                if (sprite == null) Wound.hit(event.from, event.first); else Wound.hit(actor, event.first);
+                break;
+            case SPELL_ICON:
+                SpellSprite.show(actor, event.icon, ((event.value >>> 16) & 255) / 255f,
+                        ((event.value >>> 8) & 255) / 255f, (event.value & 255) / 255f);
+                break;
+            case EMO_ICON: RoomVisuals.Emotion.fromCode(event.value).replay(sprite); break;
+            case RIPPLE: GameScene.ripple(event.from); break;
+            case FLARE: {
+                Flare flare = RoomVisuals.flare(event);
+                if (sprite != null) flare.show(sprite, event.second);
+                else {
+                    Group parent = particleGroup(false);
+                    if (parent != null) flare.show(parent, DungeonTilemap.tileCenterToWorld(event.from), event.second);
+                }
+                break;
+            }
+            case CAMERA_SHAKE: if (actor == Dungeon.hero) PixelScene.shake(event.first, event.second); break;
+            case SCENE_FLASH: if (actor == Dungeon.hero) GameScene.flash(event.value, event.icon != 0); break;
+            default: break;
+        }
+    }
+
+    void update(IntFunction<Char> actors, boolean queuedFrame) {
+        Level level = Dungeon.level;
+        sounds.removeIf(sound -> {
+            if (Game.timeTotal < sound.at) return false;
+            playSound(sound.event);
+            return true;
+        });
+        idleAfter.entrySet().removeIf(entry -> {
+            CharSprite sprite = entry.getKey();
+            if (sprite.parent == null || !sprite.alive) return true;
+            if (queuedFrame || Game.timeTotal < entry.getValue()) return false;
+            ((SpritePresentation) sprite).spdBridge$roomIdle();
+            return true;
+        });
+        for (Iterator<Active> it = active.iterator(); it.hasNext();) {
+            Active visual = it.next();
+            if (visual.art.parent == null) {
+                if (visual.art instanceof CharSprite) deadSprites.remove((CharSprite) visual.art);
+                if (visual.event.kind == Kind.LIGHTNING) visual.art.destroy();
+                it.remove();
+                continue;
+            }
+            Char source = visual.event.actor == 0 ? null : actors.apply(visual.event.actor);
+            if (!visual.art.alive || Game.timeTotal >= visual.deadline || !areaVisible(visual.event, level)
+                    || source != null && hidden(source, level) || hiddenTarget(visual.event, actors, level)) {
+                visual.remove();
+                if (visual.art instanceof CharSprite) deadSprites.remove((CharSprite) visual.art);
+                it.remove();
+            }
+        }
+    }
+
+    private void replayProjectile(Event event, CharSprite source, float rate) {
+        PointF start = source == null ? DungeonTilemap.raisedTileCenterToWorld(event.from) : source.center();
+        Char target = com.shatteredpixel.shatteredpixeldungeon.actors.Actor.findChar(event.to);
+        PointF end = target != null && target.sprite != null ? target.sprite.center() : DungeonTilemap.raisedTileCenterToWorld(event.to);
+        replayProjectile(event, start, end, rate);
+    }
+
+    private void replayProjectile(Event event, PointF start, PointF end, float rate) {
+        if (PointF.distance(start, end) <= .01f) return;
+        MissileSprite projectile = new MissileSprite();
+        GameScene.effect(projectile);
+        if (projectile.parent == null) {
+            projectile.destroy();
+            return;
+        }
+
+        // MissileSprite adds its tweener to its parent. Own both so FOV or expiry can cancel the whole flight.
+        FlightGroup flight = new FlightGroup();
+        projectile.parent.add(flight);
+        flight.add(projectile);
+        Item art;
+        if (event.kind == Kind.TRAP_SHOT) {
+            art = event.trapShot() == RoomEffects.TrapShot.DART ? new Dart() : new PoisonDart();
+        } else art = RoomProjectile.art(event);
+        Barrier flightEnd = new Barrier(Game.timeTotal + 1.25f, null);
+        barrier = flightEnd;
+        projectile.reset(start, end, art, () -> flightEnd.done = true);
+        if (event.kind == Kind.PROJECTILE && event.itemId().isEmpty() && event.second > 0) {
+            projectile.view(event.value, new com.shatteredpixel.shatteredpixeldungeon.sprites.ItemSprite.Glowing((int) event.first, event.second));
+        }
+        for (Gizmo member : flight.children()) {
+            if (member instanceof com.watabou.noosa.tweeners.PosTweener) {
+                com.watabou.noosa.tweeners.PosTweener tween = (com.watabou.noosa.tweeners.PosTweener) member;
+                tween.interval *= RoomProjectile.durationScale(event, art, Dungeon.hero) / rate;
+                flightEnd.deadline = Game.timeTotal + tween.interval + .1f;
+            }
+        }
+        active.add(new Active(event, projectile, flight, flightEnd.deadline - Game.timeTotal + .25f));
+    }
+
+    private void replayWandCast(Event event, CharSprite sprite, Level level, float rate) {
+        PointF start = sprite == null ? DungeonTilemap.raisedTileCenterToWorld(event.from) : sprite.destinationCenter();
+        PointF end = DungeonTilemap.raisedTileCenterToWorld(event.to);
+        if (event.kind == Kind.WAND_MISSILE) {
+            // A caster can disappear after the impact. The captured cells are enough to render its bolt.
+            Group parent = particleGroup(false);
+            if (parent == null) return;
+            MagicMissile missile = new MagicMissile();
+            parent.add(missile);
+            Barrier flight = new Barrier(Game.timeTotal + 1.5f, null);
+            barrier = flight;
+            missile.reset(event.value, start, end, () -> flight.done = true);
+            int distance = level.distance(event.from, event.to);
+            if (event.value == MagicMissile.WARD && distance > 10) missile.setSpeed(distance * 20f * rate);
+            else if (rate > 1) missile.setSpeed(200f * rate); // MagicMissile's native default
+            active.add(new Active(event, missile, null, 16f));
+        } else {
+            // Do not call SentrySprite.zap(): that would run onZapComplete on the projection.
+            if (event.beamStyle() == RoomEffects.BeamStyle.DEATH && sprite instanceof SentrySprite.Red) {
+                sprite.flash();
+                sprite.emitter().burst(MagicMissile.WardParticle.UP, 2);
+                start = sprite.center();
+                CharSprite target = spriteAt(com.shatteredpixel.shatteredpixeldungeon.actors.Actor.findChar(event.to),
+                        event.to, level);
+                if (target != null) end = target.center();
+            }
+            Beam beam;
+            switch (event.beamStyle()) {
+                case DEATH: beam = new Beam.DeathRay(start, end); break;
+                case LIGHT: beam = new Beam.LightRay(start, end); break;
+                case HEALTH: beam = new Beam.HealthRay(start, end); break;
+                default: throw new AssertionError(event.beamStyle());
+            }
+            GameScene.effect(beam);
+            if (beam.parent != null) active.add(new Active(event, beam, null, 2f));
+        }
+    }
+
+    private void replayLightning(Event event, CharSprite sprite, IntFunction<Char> actors, Level level) {
+        Group parent = sprite == null ? particleGroup(false) : sprite.parent;
+        if (parent == null) return;
+        PointF start;
+        PointF end = DungeonTilemap.tileCenterToWorld(event.to);
+        switch (event.lightningStyle()) {
+            case CROSS:
+                start = DungeonTilemap.tileCenterToWorld(event.from);
+                break;
+            case STRIKE:
+                Char target = actors.apply(event.value);
+                if (target != null && hidden(target, level)) return;
+                CharSprite targetSprite = spriteAt(target, event.to, level);
+                end = targetSprite == null ? DungeonTilemap.raisedTileCenterToWorld(event.to)
+                        : targetSprite.destinationCenter();
+                // fall through to the same sprite-origin bolt as the boss's aimed attack
+            case BOLT:
+                start = sprite == null ? DungeonTilemap.raisedTileCenterToWorld(event.from) : sprite.destinationCenter();
+                break;
+            default: throw new AssertionError(event.lightningStyle());
+        }
+        Lightning arc = new Lightning(start, end, null);
+        parent.addToFront(arc);
+        active.add(new Active(event, arc, null, 0.4f));
+    }
+
+    private boolean hiddenTarget(Event event, IntFunction<Char> actors, Level level) {
+        if (event.kind != Kind.TRAP_SHOT
+                && (event.kind != Kind.LIGHTNING || event.lightningStyle() != RoomEffects.LightningStyle.STRIKE)) return false;
+        Char target = actors.apply(event.value);
+        return target != null && hidden(target, level);
+    }
+
+    void syncVaultLocks(int[] locks) {
+        int style = locks.length == 0 ? -1 : locks[0];
+        for (Iterator<Map.Entry<Integer, Emitter>> it = vaultLocks.entrySet().iterator(); it.hasNext();) {
+            Map.Entry<Integer, Emitter> entry = it.next();
+            Emitter emitter = entry.getValue();
+            if (emitter.parent != null && style == vaultLockStyle
+                    && (locks.length >= 2 && entry.getKey() == locks[1] || locks.length == 3 && entry.getKey() == locks[2])) {
+                continue;
+            }
+            if (emitter.parent != null) {
+                emitter.killAndErase();
+                emitter.destroy();
+            }
+            it.remove();
+        }
+        vaultLockStyle = style;
+        if (style < 0) return;
+        Emitter.Factory factory = style == 2 ? SparkParticle.STATIC : style == 1
+                ? MagicMissile.MagicParticle.FACTORY : FlameParticle.FACTORY;
+        for (int i = 1; i < locks.length; i++) {
+            int cell = locks[i];
+            if (vaultLocks.containsKey(cell)) continue;
+            Group parent = particleGroup(false);
+            if (parent == null) return;
+            Emitter emitter = new RoomEmitter();
+            parent.add(emitter);
+            PointF p = DungeonTilemap.tileToWorld(cell);
+            float size = DungeonTilemap.SIZE;
+            emitter.pos(p.x, p.y, size, size);
+            emitter.pour(factory, 0.1f);
+            vaultLocks.put(cell, emitter);
+        }
+    }
+
+    private void replayTrap(Event event) {
+        Group parent = particleGroup(false);
+        if (parent == null) return;
+        Emitter emitter = new RoomEmitter();
+        parent.add(emitter);
+        PointF tile = DungeonTilemap.tileToWorld(event.from);
+        emitter.pos(tile.x, tile.y, DungeonTilemap.SIZE, DungeonTilemap.SIZE);
+        emitter.burst(Speck.factory(Speck.DISCOVER), 5);
+        active.add(new Active(event, emitter, null, 0.6f));
+    }
+
+    private void replayTrapShot(Event event, IntFunction<Char> actors, Level level, float rate) {
+        Char target = actors.apply(event.value);
+        if (target != null && hidden(target, level)) return;
+        CharSprite sprite = spriteAt(target, event.to, level);
+        PointF start = DungeonTilemap.tileCenterToWorld(event.from);
+        PointF end = sprite == null ? DungeonTilemap.raisedTileCenterToWorld(event.to) : sprite.destinationCenter();
+        switch (event.trapShot()) {
+            case DART: case POISON_DART:
+                replayProjectile(event, start, end, rate);
+                break;
+            case GRIM:
+                if (PointF.distance(start, end) == 0) return;
+                Group parent = particleGroup(false);
+                if (parent == null) return;
+                MagicMissile missile = new MagicMissile();
+                parent.add(missile);
+                Barrier flight = new Barrier(Game.timeTotal + 1.5f, null);
+                barrier = flight;
+                missile.reset(MagicMissile.SHADOW, start, end, () -> flight.done = true);
+                if (rate > 1) missile.setSpeed(200f * rate);
+                active.add(new Active(event, missile, null, 2f));
+                break;
+            case DISINTEGRATION:
+                Beam beam = new Beam.DeathRay(start, end);
+                GameScene.effect(beam);
+                if (beam.parent != null) active.add(new Active(event, beam, null, 2f));
+                break;
+        }
+    }
+
+    private void replayParticles(Event event, CharSprite sprite) {
+        Group parent = particleGroup(event.kind == Kind.PARTICLES && event.particleOrigin() == RoomEffects.ParticleOrigin.FLOOR);
+        if (parent == null) return;
+        Emitter emitter = new RoomEmitter();
+        parent.add(emitter);
+        PointF origin = DungeonTilemap.tileToWorld(event.from);
+        float tile = DungeonTilemap.SIZE;
+        PointF center = sprite == null ? DungeonTilemap.raisedTileCenterToWorld(event.from) : sprite.destinationCenter();
+        if (event.kind == Kind.SPLASH) {
+            emitter.pos(center);
+            // The vanilla splash particle, without putting wire-supplied colors in Splash's global factory cache.
+            emitter.burst(new Emitter.Factory() {
+                @Override public void emit(Emitter owner, int index, float x, float y) {
+                    PixelParticle p = (PixelParticle) owner.recycle(PixelParticle.Shrinking.class);
+                    p.reset(x, y, event.value, 4, Random.Float(0.5f, 1f));
+                    p.speed.polar(Random.Float(-PointF.PI, 0), Random.Float(40, 80));
+                    p.acc.set(0, 100);
+                }
+            }, event.icon);
+        } else {
+            switch (event.particleOrigin()) {
+                case FLOOR:
+                case CELL: emitter.pos(origin.x, origin.y, tile, tile); break;
+                case CELL_CENTER: emitter.pos(origin.x + tile / 2, origin.y + tile / 2); break;
+                case CELL_BOTTOM: emitter.pos(origin.x, origin.y + tile, tile, 0); break;
+                case SPRITE: {
+                    float width = sprite == null ? tile : sprite.width();
+                    float height = sprite == null ? tile : sprite.height();
+                    emitter.pos(center.x - width / 2, center.y - height / 2, width, height);
+                    break;
+                }
+                case SPRITE_CENTER: emitter.pos(center); break;
+                case SPRITE_BOTTOM: {
+                    float width = sprite == null ? tile : sprite.width();
+                    float height = sprite == null ? tile : sprite.height();
+                    emitter.pos(center.x - width / 2, center.y + height / 2, width, 0);
+                    break;
+                }
+            }
+            emitter.startDelayed(event.particleFactory(), event.first, event.particleCount(), event.second);
+        }
+        active.add(new Active(event, emitter, null, 12f));
+    }
+
+    private static Group particleGroup(boolean floor) {
+        Emitter pool = floor ? GameScene.floorEmitter() : GameScene.emitter();
+        if (pool == null) return null;
+        pool.kill();
+        return pool.parent;
+    }
+
+    private CharSprite spriteAt(Char actor, int cell, Level level) {
+        return linkedSprite(actor) && actor.pos == cell && !hidden(actor, level) && actor.sprite.isVisible()
+                ? actor.sprite : null;
+    }
+
+    private static boolean linkedSprite(Char actor) {
+        return actor != null && actor.sprite != null && actor.sprite.ch == actor && actor.sprite.parent != null;
+    }
+
+    private static boolean concealed(Char actor) {
+        return actor != Dungeon.hero && (actor.invisible > 0 || RoomVisuals.hiddenMimic(actor));
+    }
+
+    private boolean[] fov(Level level) {
+        return playbackFov != null ? playbackFov : level == null ? null : level.heroFOV;
+    }
+
+    private boolean hidden(Char actor, Level level) {
+        if (actor == Dungeon.hero) return false;
+        boolean[] fov = fov(level);
+        return fov == null || actor.pos < 0 || actor.pos >= fov.length || !fov[actor.pos] || concealed(actor);
+    }
+
+    private boolean areaVisible(Event event, Level level) {
+        return level != null && RoomEffects.areaVisible(event.kind, fov(level), level, event.from, event.to);
+    }
+
+    // Separate from the vanilla pool; a dead room-owned emitter must not be recycled before we remove it.
+    private static final class RoomEmitter extends Emitter { }
+
+    private static final class FlightGroup extends Group {
+        List<Gizmo> children() { return members; }
+    }
+
+    private static final class Barrier {
+        float deadline;
+        boolean done;
+        final CharSprite motion;
+        Barrier(float deadline, CharSprite motion) { this.deadline = deadline; this.motion = motion; }
+    }
+
+    private static final class DelayedSound {
+        final Event event;
+        final float at;
+        DelayedSound(Event event, float at) { this.event = event; this.at = at; }
+    }
+
+    private static final class Active {
+        final Event event;
+        final Gizmo art;
+        final Group flight;
+        final float deadline;
+
+        Active(Event event, Gizmo art, Group flight, float lifetime) {
+            this.event = event;
+            this.art = art;
+            this.flight = flight;
+            this.deadline = Game.timeTotal + lifetime;
+        }
+
+        void remove() {
+            art.killAndErase();
+            art.destroy();
+            if (flight != null) {
+                flight.killAndErase();
+                flight.destroy();
+            }
+        }
+    }
+}

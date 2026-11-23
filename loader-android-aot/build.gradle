@@ -1,0 +1,189 @@
+import org.objectweb.asm.*
+import java.util.zip.ZipFile
+
+buildscript {
+    repositories { mavenCentral() }
+    dependencies { classpath 'org.ow2.asm:asm:9.9' }
+}
+
+plugins { id 'base' }
+
+def commit = providers.gradleProperty('spdUpstreamCommit').get()
+def game = rootProject.file(providers.gradleProperty('spdGameJar').getOrElse('build/vanilla/spd-4.0.2.jar'))
+def dist = rootProject.project(':loader-pc').layout.buildDirectory.dir('install/spd-pc').get().asFile
+def archive = layout.buildDirectory.file('snapshot.tar')
+def snapshot = layout.buildDirectory.dir('upstream')
+def woven = layout.buildDirectory.dir('woven')
+def weavePlan = file('weave_targets.json')
+def launcher = rootProject.file('launcher-android/src/main')
+
+// The nested Android build writes compiled classes, natives and intermediates.
+// Give it its own checkout of the same Git object, never Phase 0's build tree.
+def exportSource = tasks.register('exportSource', Exec) {
+    inputs.property('commit', commit)
+    outputs.file(archive)
+    commandLine 'git', '-C', rootProject.file('shattered-pixel-dungeon'), 'archive',
+            '--format=tar', "--output=${archive.get().asFile}", commit
+}
+def stageSource = tasks.register('stageSource', Sync) {
+    dependsOn exportSource
+    from tarTree(archive)
+    from(new File(launcher, 'AndroidManifest.xml')) { into 'android/src/debug' }
+    into snapshot
+}
+
+def tier3Snapshot = layout.buildDirectory.dir('upstream-tier3')
+def stageTier3Source = tasks.register('stageTier3Source', Sync) {
+    dependsOn exportSource
+    from tarTree(archive)
+    from(new File(launcher, 'AndroidManifest.xml')) {
+        into 'android/src/debug'
+        filter { line -> line.replace('<application ', '<application android:name="dev.spdmaker.android.Tier3Application" ' +
+                'android:appComponentFactory="dev.spdmaker.android.GameComponentFactory" android:largeHeap="true" ')
+                .replace('tools:replace="android:allowBackup"', 'tools:replace="android:allowBackup,android:appComponentFactory"') }
+    }
+    into tier3Snapshot
+}
+
+def exportMixins = tasks.register('exportMixins', Exec) {
+    dependsOn ':loader-pc:installDist'
+    inputs.files(game, file('export_mixins.py'), weavePlan)
+    inputs.dir(dist)
+    outputs.dir(woven)
+    commandLine 'python3', file('export_mixins.py'), new File(System.getProperty('java.home'), 'bin/java'),
+            dist, game, woven.get().asFile, weavePlan
+}
+
+// D8 does not backport Arrays' byte-range overloads (Android API 33).
+def luaJar = new File(dist, 'builtin/mod-lua.jar')
+def stringEntry = 'org/squiddev/cobalt/LuaString.class'
+def portableLua = layout.buildDirectory.dir('portable-lua')
+def adaptCobalt = tasks.register('adaptCobalt') {
+    dependsOn ':loader-pc:installDist'
+    inputs.file(luaJar)
+    def output = portableLua.map { it.file(stringEntry) }
+    outputs.file(output)
+    doLast {
+        byte[] original = new ZipFile(luaJar).withCloseable { jar ->
+            jar.getInputStream(jar.getEntry(stringEntry)).withCloseable { it.bytes }
+        }
+        def writer = new ClassWriter(0)
+        def calls = [equals: 0, mismatch: 0]
+        new ClassReader(original).accept(new ClassVisitor(Opcodes.ASM9, writer) {
+            @Override MethodVisitor visitMethod(int access, String name, String desc, String signature, String[] exceptions) {
+                new MethodVisitor(Opcodes.ASM9, super.visitMethod(access, name, desc, signature, exceptions)) {
+                    @Override void visitMethodInsn(int op, String owner, String method, String type, boolean iface) {
+                        if (op == Opcodes.INVOKESTATIC && owner == 'java/util/Arrays' &&
+                                ((method == 'equals' && type == '([BII[BII)Z') || (method == 'mismatch' && type == '([BII[BII)I'))) {
+                            calls[method]++
+                            owner = 'dev/spdmaker/android/CobaltArrays'
+                        }
+                        super.visitMethodInsn(op, owner, method, type, iface)
+                    }
+                }
+            }
+        }, 0)
+        if (calls != [equals: 1, mismatch: 1]) throw new GradleException("Cobalt byte-range calls changed: $calls")
+        File target = output.get().asFile
+        target.parentFile.mkdirs()
+        target.bytes = writer.toByteArray()
+    }
+}
+
+// Share portable builtins with the PC distribution, without Fabric metadata or injectors.
+def runtimeJar = tasks.register('kernelRuntimeJar', Jar) {
+    dependsOn adaptCobalt
+    archiveFileName = 'kernel-runtime.jar'
+    from(zipTree(new File(dist, 'builtin/spd-api.jar'))) { include 'dev/spdmaker/api/**/*.class' }
+    from(zipTree(new File(dist, 'builtin/spd-game-bridge.jar'))) {
+        include 'dev/spdmaker/bridge/**/*.class', '**/*.properties'
+        exclude 'dev/spdmaker/bridge/mixin/**'
+    }
+    from(zipTree(luaJar)) {
+        include 'dev/spdmaker/lua/**/*.class', 'org/squiddev/cobalt/**/*.class',
+                'cc/tweaked/cobalt/**/*.class', 'META-INF/LICENSE-Cobalt.txt'
+        exclude stringEntry
+    }
+    from(zipTree(new File(dist, 'builtin/mod-multiplayer.jar'))) {
+        include 'dev/spdmaker/mp/**/*.class', 'dev/spdmaker/mp/**/*.properties', 'io/netty/**/*.class', 'META-INF/LICENSE*', 'META-INF/NOTICE*'
+        exclude 'dev/spdmaker/mp/server/HeadlessRoom*.class'
+    }
+    from(portableLua)
+}
+
+def buildApk = tasks.register('buildKernelDebug', GradleBuild) {
+    dependsOn stageSource, exportMixins, runtimeJar
+    dir = snapshot.get().asFile
+    buildName = 'spdKernelUpstream'
+    tasks = [':android:assembleDebug']
+    startParameter.initScripts += [project.file('kernel.gradle')]
+    startParameter.projectProperties += [
+        kernelGame: game.absolutePath,
+        kernelWoven: woven.get().asFile.absolutePath,
+        kernelWeavePlan: weavePlan.absolutePath,
+        kernelRuntime: runtimeJar.get().archiveFile.get().asFile.absolutePath,
+        kernelPcLibraries: new File(dist, 'lib').absolutePath,
+        kernelHost: project.file('src/main/java').absolutePath,
+        kernelLauncher: launcher.absolutePath,
+        'android.useAndroidX': 'true',
+    ]
+    startParameter.projectProperties.kernelTier3 = 'false'
+}
+
+tasks.register('assembleKernel', Copy) {
+    group = 'build'
+    description = 'Audit and weave the shared bridge, then package the isolated Android debug kernel.'
+    dependsOn buildApk
+    from(snapshot.map { it.file('android/build/outputs/apk/debug/android-debug.apk') })
+    into rootProject.layout.buildDirectory.dir('phase2')
+    rename { 'spd-kernel-debug.apk' }
+}
+
+def buildTier3 = tasks.register('buildTier3KernelDebug', GradleBuild) {
+    dependsOn stageTier3Source, exportMixins, runtimeJar
+    dir = tier3Snapshot.get().asFile
+    buildName = 'spdTier3Upstream'
+    tasks = [':android:assembleDebug']
+    startParameter.initScripts += [project.file('kernel.gradle')]
+    startParameter.projectProperties += [
+        kernelGame: game.absolutePath,
+        kernelWoven: woven.get().asFile.absolutePath,
+        kernelWeavePlan: weavePlan.absolutePath,
+        kernelRuntime: runtimeJar.get().archiveFile.get().asFile.absolutePath,
+        kernelPcLibraries: new File(dist, 'lib').absolutePath,
+        kernelHost: project.file('src/main/java').absolutePath,
+        kernelLauncher: launcher.absolutePath,
+        kernelTier3: 'true',
+        kernelCompiler: project.file('src/compiler/java').absolutePath,
+        kernelTier3Host: project.file('src/tier3/java').absolutePath,
+        'android.useAndroidX': 'true',
+    ]
+}
+
+tasks.register('assembleTier3Kernel', Copy) {
+    group = 'build'
+    description = 'Package the API 28+ kernel, pinned game class files and offline Tier 3 compiler.'
+    dependsOn buildTier3
+    from(tier3Snapshot.map { it.file('android/build/outputs/apk/debug/android-debug.apk') })
+    into rootProject.layout.buildDirectory.dir('phase2')
+    rename { 'spd-tier3-debug.apk' }
+}
+
+def fixture = tasks.register('compileTier3Fixture', JavaCompile) {
+    dependsOn ':loader-pc:installDist'
+    source = fileTree('src/fixture/java') { include '**/*.java' }
+    classpath = files(game, fileTree(new File(dist, 'lib')) { include 'sponge-mixin-*.jar' })
+    sourceCompatibility = targetCompatibility = '11'
+    options.release = 11
+    options.compilerArgs += ['-proc:none']
+    destinationDirectory = layout.buildDirectory.dir('tier3-fixture/classes')
+}
+
+tasks.register('tier3Fixture', Jar) {
+    group = 'verification'
+    description = 'Build the Java 11 Android-compatible Mixin fixture (not precompiled DEX).'
+    from(fixture.flatMap { it.destinationDirectory }) { include '**/*.class' }
+    from 'src/fixture/resources'
+    archiveFileName = 'tier3_fixture.mixin.jar'
+    destinationDirectory = rootProject.layout.buildDirectory.dir('phase2')
+}

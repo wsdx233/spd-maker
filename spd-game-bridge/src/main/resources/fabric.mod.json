@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "spd_bridge",
+  "version": "1.0.0",
+  "name": "SPD Game Bridge",
+  "environment": "*",
+  "mixins": ["spd_bridge.mixins.json"],
+  "depends": {
+    "fabricloader": ">=0.18.4",
+    "spd": "=4.0.2",
+    "spd_lua": "=1.0.0",
+    "java": ">=11"
+  }
+}

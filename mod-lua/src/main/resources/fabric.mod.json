@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "id": "spd_lua",
+  "version": "1.0.0",
+  "name": "SPD Lua Runtime",
+  "environment": "*",
+  "depends": {"spd_api": "=1.0.0", "java": ">=17"}
+}

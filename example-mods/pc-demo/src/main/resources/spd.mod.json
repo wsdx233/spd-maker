@@ -1,0 +1,7 @@
+{
+  "id": "spd_demo",
+  "version": "1.0.0",
+  "environment": "client",
+  "platform": "pc",
+  "mixins": ["spd_demo.mixins.json"]
+}

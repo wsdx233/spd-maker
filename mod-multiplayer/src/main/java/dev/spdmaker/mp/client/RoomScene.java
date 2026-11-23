@@ -1,0 +1,842 @@
+package dev.spdmaker.mp.client;
+
+import com.badlogic.gdx.Application;
+import com.badlogic.gdx.Gdx;
+import com.badlogic.gdx.Input;
+import com.badlogic.gdx.LifecycleListener;
+import com.shatteredpixel.shatteredpixeldungeon.Chrome;
+import com.shatteredpixel.shatteredpixeldungeon.ShatteredPixelDungeon;
+import com.shatteredpixel.shatteredpixeldungeon.actors.hero.HeroClass;
+import com.shatteredpixel.shatteredpixeldungeon.scenes.PixelScene;
+import com.shatteredpixel.shatteredpixeldungeon.scenes.TitleScene;
+import com.shatteredpixel.shatteredpixeldungeon.sprites.HeroSprite;
+import com.shatteredpixel.shatteredpixeldungeon.ui.Archs;
+import com.shatteredpixel.shatteredpixeldungeon.ui.ExitButton;
+import com.shatteredpixel.shatteredpixeldungeon.ui.Icons;
+import com.shatteredpixel.shatteredpixeldungeon.ui.RenderedTextBlock;
+import com.shatteredpixel.shatteredpixeldungeon.ui.ScrollPane;
+import com.shatteredpixel.shatteredpixeldungeon.ui.Window;
+import com.watabou.input.KeyEvent;
+import com.watabou.noosa.Camera;
+import com.watabou.noosa.ColorBlock;
+import com.watabou.noosa.Game;
+import com.watabou.noosa.Group;
+import com.watabou.noosa.Image;
+import com.watabou.noosa.Scene;
+import com.watabou.noosa.ui.Component;
+import com.watabou.utils.RectF;
+import com.watabou.utils.Signal;
+import dev.spdmaker.api.Events;
+import dev.spdmaker.api.ModContext;
+import dev.spdmaker.api.TitleMenuItemSpec;
+import dev.spdmaker.bridge.Authority;
+import dev.spdmaker.bridge.HeroArchetypes;
+import dev.spdmaker.bridge.NativeHeroSelect;
+import dev.spdmaker.bridge.NativePlay;
+import dev.spdmaker.bridge.ui.PlatformHostBridge;
+import dev.spdmaker.mp.RoomRules;
+import dev.spdmaker.mp.protocol.RoomAddress;
+import dev.spdmaker.mp.protocol.Wire;
+import dev.spdmaker.mp.server.RoomServer;
+
+import java.io.IOException;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.NetworkInterface;
+import java.net.SocketException;
+import java.net.URI;
+import java.util.Enumeration;
+import java.util.List;
+import java.util.Objects;
+import java.util.Random;
+import java.util.function.Consumer;
+
+import static dev.spdmaker.mp.client.RoomUi.*;
+
+/** Multiplayer setup and lobby. Live play is always the upstream GameScene. */
+public final class RoomScene extends PixelScene {
+    private static final int PORT = 8766;
+    private static final int GAP = 3;
+    private static final int LOBBY_HEADER = 33;
+    private static final int SLOT_HEIGHT = 26;
+
+    // Resizing recreates PixelScene. Only views are scene-owned; the session is render-thread-owned.
+    private static Session session;
+    private static String initialEndpoint;
+
+    private Session state;
+    private Group view;
+    private boolean showingLobby, showingCreateTab, sideBySide;
+    private Action name, endpoint, paste, hero, scope, transport, mode, host, join, joinTab, createTab;
+    private Action start, invite, chat;
+    private Slot[] slots;
+    private RenderedTextBlock setupStatus, status, stats, modeLabel, latest, previous;
+    private Wire.Snapshot shown;
+    private Wire.Message lastMessage, secondMessage;
+    private int shownId, shownPacks = -1;
+    private long shownPing = Long.MIN_VALUE;
+    private String lastStatus;
+    private Object[] shownFeedback;
+    private boolean setupRefreshed;
+    private int shownHero, shownHostOptions;
+    private float refreshPreview;
+    private int left, top, width, height;
+    private Signal.Listener<KeyEvent> escape;
+
+
+    public static void register(ModContext context) {
+        context.messages("en", BUNDLE + ".properties");
+        // Upstream's simplified Chinese language uses the tag "zh".
+        context.messages("zh", BUNDLE + "_zh_CN.properties");
+        context.titleMenu().add(TitleMenuItemSpec.builder("multiplayer", () -> openSetup(null))
+                .label(() -> t("title"))
+                .icon(TitleMenuItemSpec.Icon.vanilla("SHPX"))
+                .section(TitleMenuItemSpec.Section.PRIMARY)
+                .after("vanilla:play")
+                .build());
+        context.on(Events.SceneCreated.class, 0, event -> {
+            Scene scene = Game.scene();
+            boolean pickingHero = NativeHeroSelect.sceneCreated(scene);
+            if (!(scene instanceof RoomScene) && !pickingHero && !NativePlay.active()) closeSession();
+        });
+    }
+
+    /** Opens the room setup on the render thread; an address never implies consent to connect. */
+    public static void openSetup(String endpoint) {
+        if (PlatformHostBridge.Host.current().multiplayerBlocked()) {
+            initialEndpoint = null;
+            if (Game.scene() instanceof PixelScene) {
+                Game.scene().addToFront(new Options(t("title"), t("tier3_blocked"), i -> { }, t("close")));
+            }
+            return;
+        }
+        initialEndpoint = endpoint == null ? null : parseEndpoint(endpoint).toString();
+        ShatteredPixelDungeon.switchNoFade(RoomScene.class);
+    }
+
+    @Override public void create() {
+        super.create();
+        if (session == null) session = new Session(Gdx.app);
+        state = session;
+        if (initialEndpoint != null) {
+            state.endpoint = initialEndpoint;
+            initialEndpoint = null;
+        }
+        // Keep navigation fixed and constrain the view to the native safe area.
+        RectF insets = getCommonInsets();
+        int safeLeft = (int) Math.ceil(insets.left) + 3;
+        int safeRight = Camera.main.width - (int) Math.ceil(insets.right) - 3;
+        int safeTop = (int) Math.ceil(insets.top) + 2;
+        width = Math.min(296, safeRight - safeLeft);
+        left = (safeLeft + safeRight - width) / 2;
+        top = safeTop + 22;
+        height = Math.max(1, Camera.main.height - (int) Math.ceil(insets.bottom) - top - 3);
+        sideBySide = Game.width > Game.height && width >= 220;
+
+        Archs arches = new Archs();
+        arches.setSize(Camera.main.width, Camera.main.height);
+        add(arches);
+        ExitButton exit = new ExitButton() {
+            @Override protected void onClick() { leaveRoom(); }
+            @Override protected String hoverText() { return t(state.client == null ? "back" : "leave"); }
+        };
+        exit.setPos(safeRight - exit.width(), safeTop);
+        RenderedTextBlock title = line(this, t("title"), 12, GOLD, 0, safeTop + 4,
+                safeRight - safeLeft - exit.width() * 2 - GAP);
+        title.setPos((safeLeft + safeRight - title.width()) / 2, title.top());
+        align(title);
+        add(exit);
+        escape = event -> {
+            if (event.pressed && event.code == Input.Keys.ESCAPE) {
+                // Window key listeners normally consume ESC first. Keep the same order for the raw shortcut.
+                leaveRoom();
+                return true;
+            }
+            return false;
+        };
+        KeyEvent.addKeyListener(escape);
+        refresh();
+    }
+
+    private void rebuildView(boolean lobby) {
+        if (view != null) {
+            remove(view);
+            view.destroy();
+        }
+        showingLobby = lobby;
+        showingCreateTab = state.createTab;
+        shown = null;
+        shownPacks = -1;
+        lastStatus = null;
+        setupRefreshed = false;
+        shownPing = Long.MIN_VALUE;
+        lastMessage = secondMessage = null;
+        refreshPreview = 0;
+
+        int cols = width >= 272 ? 4 : 2;
+        int slotRows = (Wire.MAX_PLAYERS + cols - 1) / cols;
+        int rosterExtent = LOBBY_HEADER + (SLOT_HEIGHT + GAP) * slotRows;
+        boolean compact = lobby && rosterExtent + 58 > height;
+        int extent = lobby ? rosterExtent + (compact ? 41 : 58) : (sideBySide ? 130 : 150);
+        Component content = new Component();
+        boolean scroll = extent > height;
+        int x = scroll ? 0 : left;
+        int y = scroll ? 0 : top + Math.min(16, (height - extent) / 4);
+        int w = scroll ? width - 3 : width; // leave space for the native scroll thumb
+        if (lobby) createRoom(content, x, y, w, cols, compact);
+        else createSetup(content, x, y, w);
+        if (scroll) {
+            content.setSize(width, extent);
+            ScrollPane pane = new ScrollPane(content);
+            view = pane;
+            addToFront(view);
+            pane.setRect(left, top, width, height);
+        } else {
+            view = content;
+            addToFront(view);
+        }
+    }
+
+    private void createSetup(Group group, int x, int y, int w) {
+        card(group, Chrome.Type.TOAST_TR_HEAVY, x, y, w, 36);
+        Image identityAvatar = avatar(state.hero, 0);
+        identityAvatar.scale.set(2);
+        identityAvatar.x = x + 4 + (28 - identityAvatar.width()) / 2;
+        identityAvatar.y = y + (36 - identityAvatar.height()) / 2;
+        align(identityAvatar);
+        group.add(identityAvatar);
+        line(group, t("identity"), 7, GOLD, x + 33, y + 5, w - 38);
+        int half = (w - 42) / 2;
+        name = button(group, "", Icons.PREFS, t("edit_name"), this::editName,
+                x + 32, y + 15, half, BUTTON);
+        hero = button(group, "", Icons.CHEVRON, t("choose_class"), this::chooseHero,
+                x + 32 + half + GAP, y + 15, w - half - 40, BUTTON);
+        y += 36 + GAP;
+        joinTab = createTab = null;
+        endpoint = paste = join = scope = transport = mode = host = null;
+        if (sideBySide) {
+            int panel = (w - GAP) / 2;
+            createJoinCard(group, x, y, panel, true);
+            createHostCard(group, x + panel + GAP, y, w - panel - GAP, true);
+        } else {
+            int tab = (w - GAP) / 2;
+            joinTab = button(group, t("join_room"), null, null, () -> state.createTab = false, x, y, tab, BUTTON);
+            createTab = button(group, t("create_room"), null, null, () -> state.createTab = true,
+                    x + tab + GAP, y, w - tab - GAP, BUTTON);
+            joinTab.accent(!state.createTab);
+            createTab.accent(state.createTab);
+            y += BUTTON + GAP;
+            if (state.createTab) createHostCard(group, x, y, w, false);
+            else createJoinCard(group, x, y, w, false);
+        }
+        y += 73 + GAP;
+        card(group, Chrome.Type.TOAST_TR, x, y, w, 15);
+        setupStatus = label(group, 6, WARM, x + 5, y + 4);
+    }
+
+    private void createJoinCard(Group group, int x, int y, int w, boolean heading) {
+        card(group, Chrome.Type.TOAST_TR, x, y, w, 73);
+        if (heading) line(group, t("join_room"), 8, GOLD, x + 5, y + 5, w - 10);
+        else line(group, t("address"), 7, GOLD, x + 5, y + 6, w - 10);
+        line(group, t(heading ? "address" : "join_hint"), 6, MUTED, x + 5, y + 17, w - 10);
+        endpoint = button(group, "", null, t("edit_address"), this::editEndpoint,
+                x + 4, y + 27, w - 28, BUTTON);
+        paste = button(group, "", Icons.PASTE, t("paste_address"), this::pasteEndpoint,
+                x + w - 21, y + 27, BUTTON, BUTTON);
+        join = button(group, t("join_room"), Icons.RIGHTARROW, t("join_tip"), this::confirmJoin,
+                x + 4, y + 50, w - 8, 19);
+        join.accent(true);
+    }
+
+    private void createHostCard(Group group, int x, int y, int w, boolean heading) {
+        card(group, Chrome.Type.TOAST_TR, x, y, w, 73);
+        line(group, t(heading ? "create_room" : "host_options"), 8, GOLD, x + 5, y + 5, w - 10);
+        line(group, t("host_hint"), 6, MUTED, x + 5, y + 17, w - 10);
+        int half = (w - 11) / 2;
+        scope = button(group, "", null, t("visibility"), this::selectScope,
+                x + 4, y + 26, half, 14);
+        transport = button(group, "", null, t("transport_tip"), () -> state.websocket = !state.websocket,
+                x + 7 + half, y + 26, w - half - 11, 14);
+        mode = button(group, "", Icons.STAIRS, t("floor_rules"), this::selectMode,
+                x + 4, y + 41, w - 8, 14);
+        host = button(group, t("host_room"), Icons.PLUS, t("host_tip"), this::host,
+                x + 4, y + 56, w - 8, 15);
+        host.accent(true);
+    }
+
+    private void createRoom(Group group, int x, int y, int w, int cols, boolean compact) {
+        card(group, Chrome.Type.TOAST_TR_HEAVY, x, y, w, LOBBY_HEADER - GAP);
+        int badgeW = 34;
+        status = label(group, 7, GOLD, x + 5, y + 4);
+        card(group, Chrome.Type.TOAST_TR, x + w - badgeW - 3, y + 3, badgeW, 11);
+        modeLabel = label(group, 6, COOL, x + w - badgeW, y + 5);
+        String endpoint = state.server == null ? state.client.endpoint().toASCIIString() : state.hostAddress;
+        line(group, endpoint, 6, MUTED, x + 5, y + 14, w - 10);
+        stats = label(group, 6, INK, x + 5, y + 23);
+        y += LOBBY_HEADER;
+
+        slots = new Slot[Wire.MAX_PLAYERS];
+        for (int i = 0; i < slots.length; i++) {
+            int col = i % cols;
+            int from = (w + GAP) * col / cols, to = (w + GAP) * (col + 1) / cols;
+            slots[i] = new Slot(group, x + from, y + (SLOT_HEIGHT + GAP) * (i / cols), to - from - GAP);
+        }
+        y += (SLOT_HEIGHT + GAP) * ((slots.length + cols - 1) / cols);
+        int previewHeight = compact ? 21 : 36;
+        card(group, Chrome.Type.TOAST_TR, x, y, w, previewHeight);
+        line(group, t("chat_title"), 7, GOLD, x + 5, y + (compact ? 3 : 4), w - 10);
+        previous = compact ? null : label(group, 6, MUTED, x + 5, y + 15);
+        latest = line(group, t(state.lan && state.server != null ? "share_lan_hint" : "no_messages"),
+                6, INK, x + 5, y + (compact ? 12 : 24), w - 10);
+
+        y += previewHeight + GAP;
+        int buttonHeight = compact ? BUTTON : 19;
+        int startW = (w - 3 * GAP) * 35 / 100;
+        int shareW = (w - 3 * GAP) * 25 / 100;
+        int chatW = (w - 3 * GAP) * 19 / 100;
+        start = button(group, t(w < 152 ? "start_short" : "start"), null, t("start_tip"), this::startRoom, x, y, startW, buttonHeight);
+        start.accent(true);
+        invite = button(group, t("share"), w >= 176 ? Icons.COPY : null, t("share_tip"), this::shareInvite,
+                x + startW + GAP, y, shareW, buttonHeight);
+        chat = button(group, t("chat"), w >= 176 ? Icons.SCROLL_GREY : null, t("chat_tip"), this::openChat,
+                x + startW + shareW + 2 * GAP, y, chatW, buttonHeight);
+        int remaining = startW + shareW + chatW + 3 * GAP;
+        button(group, t("leave_short"), w >= 176 ? Icons.EXIT : null, t("leave"), this::leaveRoom,
+                x + remaining, y, w - remaining, buttonHeight);
+    }
+
+    private static final class Slot {
+        private final Group group;
+        private final float x, y, width;
+        private final RenderedTextBlock name, hero, role;
+        private final ColorBlock ribbon;
+        private Image portrait;
+        private int lastClass = -1, lastTier = -1;
+        private Wire.Member lastMember;
+        private boolean lastLeader, lastSelf, initialized;
+
+        Slot(Group group, float x, float y, float width) {
+            this.group = group;
+            this.x = x;
+            this.y = y;
+            this.width = width;
+            card(group, Chrome.Type.TOAST_TR, x, y, width, SLOT_HEIGHT);
+            ribbon = new ColorBlock(2, SLOT_HEIGHT - 8, 0xffa9a9a9);
+            ribbon.x = x + 4;
+            ribbon.y = y + 4;
+            group.add(ribbon);
+            name = label(group, 7, INK, x + 23, y + 3);
+            hero = label(group, 6, MUTED, x + 23, y + 12);
+            role = label(group, 6, GOLD, x + 23, y + 20);
+            update(null, false, false);
+        }
+
+        void update(Wire.Member member, boolean leader, boolean self) {
+            if (initialized && leader == lastLeader && self == lastSelf && sameSeat(member, lastMember)) return;
+            initialized = true;
+            lastLeader = leader;
+            lastSelf = self;
+            lastMember = member;
+            boolean empty = member == null;
+            boolean offline = !empty && member.decision == Wire.Decision.OFFLINE;
+            int classId = empty ? -1 : member.heroClass;
+            int tier = empty ? -1 : member.armorTier;
+            if (classId != lastClass || tier != lastTier) {
+                if (portrait != null) {
+                    group.remove(portrait);
+                    portrait.destroy();
+                    portrait = null;
+                }
+                if (!empty) {
+                    portrait = avatar(classId, tier);
+                    portrait.x = x + 8;
+                    portrait.y = y + 6;
+                    group.add(portrait);
+                }
+                lastClass = classId;
+                lastTier = tier;
+            }
+            ribbon.hardlight(empty ? 0x737b82 : NativePartyOverlay.color(member));
+            ribbon.alpha(empty || offline ? 0.55f : 1f);
+            if (portrait != null) portrait.alpha(offline ? 0.5f : 1f);
+            name.setPos(x + (empty ? 10 : 23), name.top());
+            hero.setPos(x + (empty ? 10 : 23), hero.top());
+            name.hardlight(empty || offline ? MUTED : INK);
+            role.hardlight(offline ? MUTED : GOLD);
+            float textW = width - (empty ? 14 : 27);
+            fit(name, empty ? t("empty_slot") : member.name, textW);
+            fit(hero, empty ? t("awaiting_player") : classTitle(classId), textW);
+            fit(role, empty ? "" : t(leader ? (self ? "host_you" : "leader")
+                    : (offline ? "offline" : self ? "you" : "ready")), textW);
+        }
+
+        private static boolean sameSeat(Wire.Member a, Wire.Member b) {
+            return a == b || a != null && b != null && a.id == b.id && a.heroClass == b.heroClass
+                    && a.armorTier == b.armorTier && a.color == b.color && a.decision == b.decision && a.name.equals(b.name);
+        }
+    }
+
+    private static Image avatar(int id, int tier) {
+        HeroClass type = HeroArchetypes.roomClass(id);
+        // An optional archetype requires matching installation to play it; guests may still see its seat.
+        return type == null ? Icons.TALENT.get() : HeroSprite.avatar(type, tier);
+    }
+
+    private static String classTitle(int id) {
+        return HeroArchetypes.roomClass(id) == null ? t("custom_class") : NativeHeroSelect.classTitle(id);
+    }
+
+    private void editName() {
+        input(t("edit_name"), null, state.name, 24, t("save"), value -> {
+            if (!RoomRules.name(value)) state.feedback("invalid_name");
+            else { state.name = value; state.feedback(null); }
+        });
+    }
+
+    private void chooseHero() {
+        Session editing = state;
+        if (!editing.closed && !editing.binding && editing.client == null) {
+            NativeHeroSelect.open(editing.hero, RoomScene.class, classId -> editing.hero = classId);
+        }
+    }
+
+    private void editEndpoint() {
+        input(t("address"), t("address_hint"), state.endpoint, 180, t("save"), value -> {
+            state.endpoint = value;
+            state.feedback(null);
+        });
+    }
+
+    private void pasteEndpoint() {
+        String clipboard = Gdx.app.getClipboard().getContents();
+        if (clipboard == null || clipboard.trim().isEmpty()) {
+            state.feedback("clipboard_empty");
+            return;
+        }
+        String value = clipboard.trim();
+        try {
+            parseEndpoint(value);
+            state.endpoint = value;
+            state.feedback("address_pasted");
+        } catch (IllegalArgumentException e) {
+            state.feedback(addressError(value));
+        }
+    }
+
+    private void selectMode() {
+        show(new Options(t("floor_rules"), t("floor_hint"),
+                index -> state.mode = index == 1 ? Wire.Mode.SPLIT : Wire.Mode.GROUP,
+                t("group_floors"), t("split_floors")));
+    }
+
+    private void selectScope() {
+        show(new Options(t("visibility"), t("visibility_hint"), index -> state.lan = index == 1,
+                t("local_only"), t("allow_lan")));
+    }
+
+    private void confirmJoin() {
+        final URI address;
+        try {
+            address = parseEndpoint(state.endpoint);
+        } catch (IllegalArgumentException e) {
+            state.feedback(addressError(state.endpoint));
+            show(new Options(t("address"), t(state.info), index -> { }, t("close")));
+            return;
+        }
+        show(new Options(t("confirm_join"), t("connect_to", address.toASCIIString()) + "\n\n" + t("join_warning"),
+                index -> { if (index == 0) state.connect(address); }, t("allow_join"), t("cancel")));
+    }
+
+    static URI parseEndpoint(String address) {
+        return RoomAddress.parse(address);
+    }
+
+    private static String addressError(String address) {
+        return address.indexOf(':') < 0 && address.regionMatches(true, 0, "SPD1-", 0, 5)
+                ? "invalid_invite" : "invalid_address";
+    }
+
+    private void host() {
+        if (state.lan) {
+            show(new Options(t("confirm_host"), t("host_warning"),
+                    index -> { if (index == 0) state.host(); }, t("host_lan"), t("cancel")));
+        } else state.host();
+    }
+
+    private void startRoom() {
+        RoomClient client = state.client;
+        if (client != null) client.start();
+    }
+
+    private static boolean playing(Wire.Snapshot snapshot) {
+        return snapshot != null && snapshot.depth > 0;
+    }
+
+    private static boolean canStart(Wire.Snapshot snapshot, int self) {
+        return snapshot != null && !playing(snapshot) && !snapshot.entities.isEmpty()
+                && snapshot.entities.get(0).id == self;
+    }
+
+    static String roster(Wire.Snapshot snapshot, int self) {
+        boolean playing = playing(snapshot);
+        StringBuilder text = new StringBuilder();
+        if (playing) {
+            for (Wire.Member member : snapshot.members) {
+                if (text.length() > 0) text.append("\n\n");
+                text.append(display(member.name, 24));
+                if (member.id == self) text.append(" (you)");
+                text.append(" — Lv ").append(member.level).append(" • ").append(member.hp).append('/').append(member.maxHp)
+                        .append(" HP • Floor ").append(member.depth).append("\n").append(NativePartyOverlay.decision(member));
+                for (Wire.Effect effect : member.effects) text.append("\n  ").append(display(effect.name, 40));
+            }
+            return text.toString();
+        }
+        for (Wire.Entity entity : snapshot.entities) {
+            if (entity.kind != Wire.Kind.PLAYER) continue;
+            boolean leader = text.length() == 0;
+            if (text.length() != 0) text.append('\n');
+            text.append(display(entity.name, 16));
+            if (entity.id == self) text.append(" (you)");
+            if (leader) text.append(" — leader");
+        }
+        return text.length() == 0 ? "No players." : text.toString();
+    }
+
+
+    static String currentInviteCode() {
+        return session != null && session.server != null ? session.inviteCode : "";
+    }
+
+    static boolean returnToLobby(RoomClient client) {
+        if (session == null || session.closed || session.client != client) return false;
+        ShatteredPixelDungeon.switchNoFade(RoomScene.class);
+        return true;
+    }
+
+    private void shareInvite() {
+        RoomClient client = state.client;
+        if (client == null || !client.joined()) return;
+        String code = currentInviteCode();
+        if (state.server != null && code.isEmpty()) {
+            show(new Options(t("share"), t(state.lan ? "share_no_address" : "share_local"), index -> { }, t("close")));
+            return;
+        }
+        boolean isCode = !code.isEmpty();
+        String value = isCode ? code : client.endpoint().toASCIIString();
+        show(new Options(t(isCode ? "invite_code" : "address"), value + "\n\n"
+                + t(isCode ? "share_code_hint" : "share_address_hint"), index -> {
+            if (index == 0) Gdx.app.getClipboard().setContents(value);
+        }, t(isCode ? "copy_code" : "copy_address"), t("close")));
+    }
+
+    private void openChat() {
+        RoomClient client = state.client;
+        if (client != null && client.joined()) show(new RoomLobbyChat(client, this::show));
+    }
+
+    @Override public void update() {
+        if (!state.closed) {
+            state.tick();
+            RoomClient client = state.client;
+            if (client != null && client.joined() && !client.inLobby() && client.mirror() != null
+                    && !Game.switchingScene()) {
+                new NativeRoom(client, state::tick).enter(client.mirror());
+                return;
+            }
+            refresh();
+        }
+        super.update();
+    }
+
+    private void refresh() {
+        RoomClient client = state.client;
+        boolean inRoom = client != null;
+        if (view == null || showingLobby != inRoom || (!inRoom && showingCreateTab != state.createTab)) {
+            rebuildView(inRoom);
+        }
+        if (inRoom) refreshLobby(client);
+        else refreshSetup();
+    }
+
+    private void refreshSetup() {
+        boolean enabled = !state.binding;
+        name.text(state.name);
+        if (!setupRefreshed || shownHero != state.hero) {
+            hero.text(classTitle(state.hero));
+            shownHero = state.hero;
+        }
+        name.enabled(enabled);
+        hero.enabled(enabled);
+        if (joinTab != null) {
+            joinTab.enabled(enabled);
+            createTab.enabled(enabled);
+        }
+        if (endpoint != null) {
+            endpoint.text(state.endpoint.isEmpty() ? t("address") : state.endpoint);
+            endpoint.enabled(enabled);
+            paste.enabled(enabled);
+            join.enabled(enabled);
+        }
+        if (host != null) {
+            int options = (state.lan ? 1 : 0) | (state.websocket ? 2 : 0) | (state.mode == Wire.Mode.SPLIT ? 4 : 0);
+            if (!setupRefreshed || options != shownHostOptions) {
+                scope.text(t(state.lan ? "lan" : "local_only"));
+                transport.text(state.websocket ? "WebSocket" : "TCP");
+                mode.text(t(state.mode == Wire.Mode.SPLIT ? "split_floors" : "group_floors"));
+                shownHostOptions = options;
+            }
+            scope.enabled(enabled);
+            transport.enabled(enabled);
+            mode.enabled(enabled);
+            host.enabled(enabled);
+        }
+        if (!setupRefreshed || shownFeedback != state.infoArgs) {
+            shownFeedback = state.infoArgs;
+            String message = state.info == null ? t("setup_ready") : t(state.info, state.infoArgs);
+            setupStatus.hardlight(state.info == null || "address_pasted".equals(state.info) ? COOL : WARM);
+            fit(setupStatus, message, width - 13);
+        }
+        setupRefreshed = true;
+    }
+
+    private void refreshLobby(RoomClient client) {
+        Wire.Snapshot snapshot = client.snapshot();
+        int self = client.playerId();
+        boolean ready = client.joined();
+        boolean rosterChanged = snapshot != shown || self != shownId;
+        if (rosterChanged) {
+            List<Wire.Member> members = snapshot == null ? java.util.Collections.emptyList() : snapshot.members;
+            for (int i = 0; i < slots.length; i++) {
+                Wire.Member member = i < members.size() ? members.get(i) : null;
+                slots[i].update(member, member != null && canStart(snapshot, member.id), member != null && member.id == self);
+            }
+            shown = snapshot;
+            shownId = self;
+        }
+        start.enabled(client.inLobby() && client.leader());
+        invite.enabled(ready);
+        chat.enabled(ready);
+
+        String failure = state.server == null ? null : state.server.failure();
+        String currentStatus = failure != null ? failure : client.status();
+        if (!Objects.equals(lastStatus, currentStatus)) {
+            lastStatus = currentStatus;
+            status.hardlight(ready && failure == null ? GOLD : WARM);
+            fit(status, localizedStatus(currentStatus), width - 50);
+            if (snapshot == null) fit(modeLabel, state.server != null ? modeText(state.mode) : "—", 29);
+        }
+        int packs = client.sharedLuaCount();
+        long ms = client.pingMillis();
+        if (rosterChanged || ms != shownPing || packs != shownPacks) {
+            int players = snapshot == null ? 0 : snapshot.entities.size();
+            if (snapshot != null) fit(modeLabel, modeText(snapshot.mode), 29);
+            fit(stats, t("lobby_stats", players, Wire.MAX_PLAYERS, packs, ms < 0 ? "—" : t("latency", ms)), width - 13);
+            shownPacks = packs;
+            shownPing = ms;
+        }
+
+        refreshPreview -= Game.elapsed;
+        if (refreshPreview > 0f) return;
+        refreshPreview = 0.25f;
+        List<Wire.Message> messages = client.messages();
+        int count = messages.size();
+        Wire.Message message = count == 0 ? null : messages.get(count - 1);
+        Wire.Message second = count < 2 ? null : messages.get(count - 2);
+        if (message != lastMessage) {
+            lastMessage = message;
+            fit(latest, message == null ? t("no_messages") : RoomLobbyChat.messageLine(message), width - 13);
+        }
+        if (previous != null && second != secondMessage) {
+            secondMessage = second;
+            fit(previous, second == null ? "" : RoomLobbyChat.messageLine(second), width - 13);
+        }
+    }
+
+    private static String modeText(Wire.Mode mode) {
+        return t(mode == Wire.Mode.SPLIT ? "split" : "group");
+    }
+
+    /** Keep arbitrary server diagnostics intact; translate the status vocabulary used on the wire. */
+    static String localizedStatus(String status) {
+        String reconnect = "; reconnecting";
+        if (status.endsWith(reconnect)) {
+            return t("reconnecting", localizedStatus(status.substring(0, status.length() - reconnect.length())));
+        }
+        switch (status) {
+            case "Connecting": return t("connecting");
+            case "Lobby": return t("lobby");
+            case "Playing": return t("preparing");
+            case "Defeated": return HudText.text("defeat_title");
+            case "Disconnected": return t("disconnected");
+            case "Cannot reach the room": return t("unreachable");
+            case "Room connection timed out": return t("timeout");
+            case "The reconnect window has expired": return t("reconnect_expired");
+            case "Validating room Lua and resources": return t("validating");
+            case "Invalid room protocol or unsupported Lua pack": return t("incompatible_pack");
+            case "Expected tcp://host:port or ws://host:port/spd": return t("invalid_address");
+            case "Invalid local room command": return t("invalid_command");
+            case "Invalid room message": return t("invalid_room_message");
+            case "Incompatible multiplayer protocol or SPD version": return t("incompatible_version");
+            case "Choose a valid player name and class": return t("invalid_player");
+            case "Invalid player name or class (custom heroes require the same archetype on the server)":
+                return t("incompatible_hero");
+            case "The room is full": return t("room_full");
+            case "This expedition has already started": return t("already_started");
+            case "The room stopped due to a game error": return t("server_error");
+            case "Room closed": return t("room_closed");
+            default: return status;
+        }
+    }
+
+    @Override protected void onBackPressed() { leaveRoom(); }
+
+    private void leaveRoom() {
+        if (state.closed) return;
+        closeSession();
+        ShatteredPixelDungeon.switchNoFade(TitleScene.class);
+    }
+
+    @Override public void destroy() {
+        KeyEvent.removeKeyListener(escape);
+        super.destroy();
+    }
+
+    private void input(String title, String body, String initial, int maximum, String accept, Consumer<String> action) {
+        show(new RoomUi.Input(title, body, initial, maximum, accept, value -> {
+            if (!state.closed) action.accept(value);
+        }));
+    }
+
+    private void show(Window window) { addToFront(window); }
+
+
+    static String display(String value, int limit) {
+        if (value == null) return "";
+        int count = value.codePointCount(0, value.length());
+        if (count > limit) value = value.substring(0, value.offsetByCodePoints(0, limit - 1)) + "…";
+        return value.replace('\n', ' ').replace('\r', ' ').replace('\t', ' ');
+    }
+
+    private static void closeSession() {
+        if (session == null) return;
+        Session old = session;
+        session = null;
+        old.close();
+    }
+
+    private static final class Session implements LifecycleListener {
+        private final Application app;
+        private RoomServer server;
+        private RoomClient client;
+        private boolean closed, binding;
+        private String name, endpoint = "127.0.0.1:" + PORT, info, hostAddress = "";
+        private Object[] infoArgs;
+        private String inviteCode = "";
+        private boolean lan, websocket, createTab;
+        private Wire.Mode mode = Wire.Mode.GROUP;
+        private int hero;
+
+        Session(Application app) {
+            this.app = app;
+            name = t("default_player");
+            app.addLifecycleListener(this);
+        }
+
+        private void feedback(String key, Object... args) {
+            info = key;
+            infoArgs = args;
+        }
+
+        void connect(URI address) {
+            if (closed || binding || client != null) return;
+            try {
+                Authority.prepareLobby();
+                client = new RoomClient(address, Game.version, name, hero);
+            } catch (RuntimeException e) {
+                feedback("connect_failed", localizedStatus(Objects.toString(e.getMessage(), e.getClass().getSimpleName())));
+                if (server != null) { server.close(); server = null; }
+            }
+        }
+
+        void tick() {
+            if (server != null) server.tick();
+            if (client != null) client.tick();
+        }
+
+        void host() {
+            if (closed || binding || client != null) return;
+            binding = true;
+            feedback("opening_port", PORT);
+            final boolean useWs = websocket, useLan = lan;
+            final Wire.Mode floorMode = mode;
+            final String version = Game.version;
+            final long seed = new Random().nextLong();
+            Thread worker = new Thread(() -> {
+                String lanAddress = useLan ? firstLanAddress() : null;
+                try {
+                    RoomServer bound = RoomServer.listen(new InetSocketAddress(useLan ? "0.0.0.0" : "127.0.0.1", PORT),
+                            useWs, version, seed, floorMode);
+                    app.postRunnable(() -> finishHost(bound, useWs, useLan, lanAddress));
+                } catch (IOException | RuntimeException e) {
+                    app.postRunnable(() -> {
+                        if (closed) return;
+                        binding = false;
+                        feedback("host_failed", Objects.toString(e.getMessage(), e.getClass().getSimpleName()));
+                    });
+                }
+            }, "SPD multiplayer bind");
+            worker.setDaemon(true);
+            worker.start();
+        }
+
+        private void finishHost(RoomServer bound, boolean useWs, boolean useLan, String lanAddress) {
+            if (closed) { bound.close(); return; }
+            binding = false;
+            server = bound;
+            String protocol = useWs ? "ws://" : "tcp://";
+            String suffix = useWs ? "/spd" : "";
+            int port = bound.address().getPort();
+            hostAddress = protocol + (useLan ? (lanAddress == null ? "<LAN-IP>" : lanAddress) : "127.0.0.1")
+                    + ":" + port + suffix;
+            inviteCode = lanAddress == null ? "" : RoomAddress.invite(URI.create(hostAddress));
+            connect(URI.create(protocol + "127.0.0.1:" + port + suffix));
+        }
+
+        private static String firstLanAddress() {
+            try {
+                Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
+                if (interfaces == null) return null;
+                while (interfaces.hasMoreElements()) {
+                    NetworkInterface iface = interfaces.nextElement();
+                    if (!iface.isUp() || iface.isLoopback()) continue;
+                    Enumeration<InetAddress> addresses = iface.getInetAddresses();
+                    while (addresses.hasMoreElements()) {
+                        InetAddress addr = addresses.nextElement();
+                        if (addr instanceof Inet4Address && addr.isSiteLocalAddress()) return addr.getHostAddress();
+                    }
+                }
+            } catch (SocketException | SecurityException ignored) {
+                // The wildcard bind still works when the platform cannot enumerate interfaces.
+            }
+            return null;
+        }
+
+        private void close() {
+            if (closed) return;
+            closed = true;
+            app.removeLifecycleListener(this);
+            try {
+                if (client != null) client.close();
+            } finally {
+                client = null;
+                if (server != null) server.close();
+                server = null;
+            }
+        }
+
+        @Override public void pause() { }
+        @Override public void resume() { }
+        @Override public void dispose() { if (session == this) closeSession(); }
+    }
+}
