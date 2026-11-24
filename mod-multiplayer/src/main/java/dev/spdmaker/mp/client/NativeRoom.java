@@ -38,6 +38,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.IntFunction;
 
 /** The room controller never creates a replacement scene or gameplay HUD. */
 final class NativeRoom implements NativePlay.Controller {
@@ -55,12 +56,13 @@ final class NativeRoom implements NativePlay.Controller {
     private boolean defeatLeader;
     private String defeatOfflineStatus;
     private NativeMirror.Frame presenting;
+    private final IntFunction<Char> visibleActor = id -> presenting == null ? objects.actor(id) : presenting.actor(id);
     private Runnable bufferedInput;
     private int submittedRevision;
     private long submittedAt;
     private MirrorState alchemyApplied;
     private AlchemyScene alchemyScene;
-    private Wire.Message lastMessage;
+    private long loggedSequence;
     private NativePartyOverlay.MapMarks mapMarks;
     boolean rosterCollapsed;
     private boolean selectingMark;
@@ -86,14 +88,7 @@ final class NativeRoom implements NativePlay.Controller {
             @Override public void beforeCreate() {
                 try {
                     if (initial) NativePlay.begin(NativeRoom.this);
-                    objects.install(state);
-                    applied = state;
-                    appliedRun = run;
-                    appliedDefeat = defeated;
-                    presenting = null;
-                    bufferedInput = null;
-                    submittedRevision = 0;
-                    effects.skipThrough(state.revision);
+                    installFloor(state, run, defeated);
                 } catch (IOException | RuntimeException e) { roomError(e); }
             }
             @Override public void afterCreate() { }
@@ -101,6 +96,17 @@ final class NativeRoom implements NativePlay.Controller {
         floorChangeSeen = 0;
         if (fade) Game.switchScene(GameScene.class, install);
         else ShatteredPixelDungeon.switchNoFade(GameScene.class, install);
+    }
+
+    void installFloor(MirrorState state, int run, boolean defeated) throws IOException {
+        objects.install(state);
+        applied = state;
+        appliedRun = run;
+        appliedDefeat = defeated;
+        presenting = null;
+        bufferedInput = null;
+        submittedRevision = 0;
+        effects.skipThrough(state.revision);
     }
 
     private void transition(MirrorState state) throws IOException {
@@ -116,7 +122,7 @@ final class NativeRoom implements NativePlay.Controller {
     @Override public void updateInterlevel() { tick.run(); }
 
     private boolean returnToLobby() {
-        if (!client.inLobby()) return false;
+        if (!client.inLobby() && !client.stopped()) return false;
         leaving = true;
         if (!RoomScene.returnToLobby(client)) leave();
         return true;
@@ -199,55 +205,82 @@ final class NativeRoom implements NativePlay.Controller {
     @Override public void update(GameScene scene, NativePlay.SceneAccess access) {
         if (leaving) return;
         tick.run();
-        if (followLifecycle()) return;
+        if (followLifecycle() || !present(access, true)) return;
+
+        // UI callbacks only submit to the inbox. Fresh clicks were handled by the tick above.
+        // A click blocked by the preceding animation becomes admissible only after its commit.
+        if (bufferedInput != null && client.prompt() != null) bufferedInput = null;
+        if (bufferedInput != null && canSubmit()) {
+            Runnable pending = bufferedInput;
+            bufferedInput = null;
+            dispatch(pending);
+            if (client.local()) {
+                tick.run();
+                if (followLifecycle() || !present(access, false)) return;
+            }
+        }
+        syncHud();
+    }
+
+    /** Drain already-ready visuals until a scene switch or the next native animation barrier. */
+    private boolean present(NativePlay.SceneAccess access, boolean housekeeping) {
         MirrorState latest = client.mirror();
-        MirrorState next = client.nextVisualMirror(applied);
         try {
             if (latest == null) {
                 presenting = null;
                 bufferedInput = null;
                 effects.skipThrough(applied.revision);
             } else {
-                boolean sceneChange = next != null && next != applied && objects.requiresScene(next);
-                if (sceneChange) {
-                    prompts.clear();
-                    bufferedInput = null;
-                    Dungeon.hero.ready = false;
-                    if (next.depth != applied.depth || next.branch != applied.branch) {
-                        if (floorChangeSeen == 0) floorChangeSeen = System.nanoTime();
-                        if (presenting != null && effects.playing() && System.nanoTime() - floorChangeSeen < 300_000_000L) {
-                            effects.update(presenting::actor, true);
-                            effects.replay(presenting, access, 2f);
-                            return;
-                        }
-                        transition(next);
-                    } else switchFloor(next, false);
-                    return;
-                }
-                if (presenting == null && next != null && next != applied) {
-                    presenting = objects.frame(next);
-                    effects.prepare(presenting);
-                }
-                effects.update(presenting == null ? objects::actor : presenting::actor, presenting != null);
-                if (presenting != null) {
-                    float rate = client.visualBacklog(applied) >= 3 ? 2f
-                            : client.visualBacklog(applied) >= 2 || bufferedInput != null ? 1.35f : 1f;
-                    effects.replay(presenting, access, rate);
-                    if (!effects.playing()) {
-                        objects.commit(presenting, access, effects);
-                        effects.committed();
-                        effects.syncVaultLocks(objects.vaultLocks());
-                        applied = presenting.state;
-                        presenting = null;
-                        NativePlay.refreshTargeting();
+                MirrorState next = client.nextVisualMirror(applied);
+                for (int i = 0; i < RoomClient.VISUAL_QUEUE_LENGTH; i++) {
+                    if (next != null && next != applied && objects.requiresScene(next)) {
+                        prompts.clear();
+                        bufferedInput = null;
+                        Dungeon.hero.ready = false;
+                        if (next.depth != applied.depth || next.branch != applied.branch) {
+                            if (floorChangeSeen == 0) floorChangeSeen = System.nanoTime();
+                            if (presenting != null && effects.playing() && System.nanoTime() - floorChangeSeen < 300_000_000L) {
+                                if (housekeeping) effects.update(visibleActor, true);
+                                effects.replay(presenting, access, 2f);
+                                return false;
+                            }
+                            transition(next);
+                        } else switchFloor(next, false);
+                        return false;
                     }
+                    if (presenting == null && next != null && next != applied) {
+                        presenting = objects.frame(next);
+                        effects.prepare(presenting);
+                    }
+                    // Housekeeping runs once per render tick, never between adjacent motion cues.
+                    if (housekeeping && i == 0) {
+                        effects.update(visibleActor, presenting != null);
+                    }
+                    if (presenting == null) break;
+                    int backlog = client.visualBacklog();
+                    float rate = 1f + Math.min(1f, .12f * Math.max(0, backlog - 1));
+                    if (bufferedInput != null) rate = Math.max(1.12f, rate);
+                    effects.replay(presenting, access, rate);
+                    if (effects.playing()) break; // super.update() advances this barrier in the current frame.
+                    objects.commit(presenting, access, effects);
+                    effects.committed();
+                    effects.syncVaultLocks(objects.vaultLocks());
+                    applied = presenting.state;
+                    presenting = null;
+                    NativePlay.refreshTargeting();
+                    if (applied == latest) break;
+                    next = client.nextVisualMirror(applied);
                 }
             }
         } catch (IOException | RuntimeException e) {
             roomError(e);
-            return;
+            return false;
         }
-        boolean mirrorCurrent = applied == latest && presenting == null;
+        return true;
+    }
+
+    private void syncHud() {
+        boolean mirrorCurrent = applied == client.mirror() && presenting == null;
         // Vanilla widgets must receive input during cosmetic playback; dispatch is buffered below.
         Dungeon.hero.ready = client.deciding() && Dungeon.hero.isAlive();
         if (appliedDefeat) {
@@ -263,18 +296,15 @@ final class NativeRoom implements NativePlay.Controller {
             return;
         }
         prompts.sync(mirrorCurrent);
-        if (bufferedInput != null && current != null) bufferedInput = null;
-        if (bufferedInput != null && canSubmit()) {
-            Runnable pending = bufferedInput;
-            bufferedInput = null;
-            dispatch(pending);
-        }
-        List<Wire.Message> messages = client.messages();
-        int from = lastMessage == null ? 0 : messages.indexOf(lastMessage) + 1;
-        if (lastMessage != null && from == 0) from = Math.max(0, messages.size() - 1);
-        for (int i = from; i < messages.size(); i++) {
-            lastMessage = messages.get(i);
-            GLog.i("%s: %s", lastMessage.name, lastMessage.text);
+        long sequence = client.messageSequence();
+        if (sequence != loggedSequence) {
+            List<Wire.Message> messages = client.messages();
+            int unread = (int) Math.min(messages.size(), sequence - loggedSequence);
+            for (int i = messages.size() - unread; i < messages.size(); i++) {
+                Wire.Message message = messages.get(i);
+                GLog.i("%s: %s", message.name, message.text);
+            }
+            loggedSequence = sequence;
         }
     }
 
@@ -294,7 +324,7 @@ final class NativeRoom implements NativePlay.Controller {
                 return;
             }
             if (next != null && next != alchemyApplied) {
-                objects.updateAlchemyInventory(next, alchemyApplied);
+                objects.updateAlchemyInventory(next);
                 alchemyApplied = next;
             }
         } catch (IOException | RuntimeException e) {
@@ -443,6 +473,7 @@ final class NativeRoom implements NativePlay.Controller {
     private boolean canSubmit() {
         Wire.Snapshot view = client.snapshot();
         return !leaving && !Game.switchingScene() && view != null && applied != null && applied == client.mirror()
+                && appliedRun == client.run() && view.depth == applied.depth && view.branch == applied.branch
                 && presenting == null && client.deciding() && client.prompt() == null
                 && (submittedRevision != view.revision || System.nanoTime() - submittedAt >= 200_000_000L);
     }

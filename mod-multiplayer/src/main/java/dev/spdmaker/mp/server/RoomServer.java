@@ -1,5 +1,6 @@
 package dev.spdmaker.mp.server;
 
+import dev.spdmaker.bridge.Authority;
 import dev.spdmaker.bridge.HeroArchetypes;
 import dev.spdmaker.lua.LuaMods;
 import dev.spdmaker.lua.LuaRoomPacks;
@@ -41,15 +42,19 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
     private final Map<Integer, Player> players = new LinkedHashMap<>();
     private final Map<LevelWorldContext, Window> windows = new LinkedHashMap<>();
     private NettyTransport.Endpoint endpoint;
+    private LocalConnection local;
     private DungeonWorld world;
     private Thread owner;
     private int nextId = 1;
     private int revision;
+    // Presentation revisions include votes and countdowns; native state does not.
+    private long worldVersion;
     private int nextRound;
     private int run;
     private boolean defeated;
     private Wire.RoomState roomState;
     private long nextSnapshot;
+    private boolean tickingSnapshot;
     private boolean dirty;
     private volatile boolean closed;
     private String failure;
@@ -79,6 +84,21 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
 
     public InetSocketAddress address() { return endpoint.address(); }
     public String failure() { return failure; }
+    public boolean closed() { return closed; }
+
+    /** Open on the room owner lane. The public listener remains available to remote players. */
+    public NettyTransport.Endpoint connectLocal(NettyTransport.Listener client) throws IOException {
+        checkOwner();
+        if (closed || local != null && !local.closed()) throw new IOException("Local connection unavailable");
+        local = new LocalConnection(address(), client, this);
+        try {
+            local.open();
+            return local;
+        } catch (IOException | RuntimeException e) {
+            local.close();
+            throw e;
+        }
+    }
 
     @Override public void opened(NettyTransport.Peer peer) { enqueue(peer, 0, null); }
     @Override public void closed(NettyTransport.Peer peer) { enqueue(peer, 1, null); }
@@ -95,7 +115,10 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         if (closed) return;
         if (owner == null) owner = Thread.currentThread();
         checkOwner();
-        try {
+        // A defeat choice can close/replace the dungeon during dispatch. Never lend
+        // that root across the choice. Ordinary ticks borrow lazily from validation
+        // through publication; callbacks suspend the loan before leaving this owner.
+        try (Authority.Scope batch = world == null || defeated ? null : world.batch()) {
             for (int i = 0; i < 64; i++) {
                 Inbound event = inbox.poll();
                 if (event == null) break;
@@ -107,6 +130,15 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
                 if (!world.defeated()) advanceWindows(now);
                 if (!defeated && world.defeated()) settleDefeat();
                 for (String notice; (notice = world.takeNotice()) != null;) broadcast(new Wire.Message(0, "Room", notice));
+                for (Player player : players.values()) {
+                    if (!online(player)) continue;
+                    // A gift or other conditional prompt can become invalid without a response.
+                    if (player.connection.promptId != 0 && player.connection.promptId != world.promptId(player.id)) {
+                        worldChanged();
+                    } else if (!dirty && world.hasPendingEffects(player.id)) {
+                        dirty = true;
+                    }
+                }
             }
             if (dirty) publish(System.nanoTime());
         } catch (RuntimeException | LinkageError e) {
@@ -126,7 +158,8 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         Connection connection = peers.get(event.peer);
         if (connection == null) return;
         if (event.kind == 1) {
-            drop(connection, now);
+            peers.remove(event.peer);
+            disconnect(connection, now);
             return;
         }
         if (connection.rejected) return;
@@ -151,7 +184,8 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
                 connection.ready = true;
                 connection.player.joined = true;
                 connection.deadline = now + RoomRules.IDLE_NANOS;
-                dirty = true;
+                if (world != null) worldChanged();
+                else dirty = true;
             } else {
                 throw new IOException("Invalid handshake sequence");
             }
@@ -186,7 +220,7 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
             Wire.BindQuickslot binding = (Wire.BindQuickslot) incoming;
             if (acceptingWindow(player, binding.round, binding.depth, binding.branch, now) != null) {
                 String error = world.bindQuickslot(player.id, binding);
-                if (error == null) dirty = true;
+                if (error == null) worldChanged();
                 else send(player.connection, new Wire.Error(error));
             }
         } else if (incoming instanceof Wire.WaitMe) {
@@ -216,14 +250,14 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
             if (window.actions.containsKey(player.id)) return;
             String error = world.upgradeTalent(player.id, action);
             if (error != null) send(player.connection, new Wire.Error(error));
-            else dirty = true;
+            else worldChanged();
             return;
         }
         String error = world.validate(player.id, action);
         if (error != null) {
             send(player.connection, new Wire.Error(error));
         } else {
-            world.stopAutomaticAction(player.id);
+            stopAutomaticAction(player);
             window.startClock(now);
             window.actions.put(player.id, action);
             dirty = true;
@@ -244,7 +278,19 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         String notice = request.lock ? " locked Wait Me for five decisions." : " asked the party to wait.";
         broadcast(new Wire.Message(0, "Room", player.name + notice));
         dirty = true;
-        world.stopAutomaticAction(player.id);
+        stopAutomaticAction(player);
+    }
+
+    private void worldChanged() {
+        worldVersion++;
+        dirty = true;
+    }
+
+    private void stopAutomaticAction(Player player) {
+        if (world.hasAutomaticAction(player.id)) {
+            world.stopAutomaticAction(player.id);
+            worldChanged(); // Cancelling a rest also clears native Hero.resting.
+        }
     }
 
     private Window acceptingWindow(Player player, int round, int depth, int branch, long now) {
@@ -310,6 +356,7 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         if (previous != null) {
             previous.player = null;
             previous.rejected = true;
+            if (world != null) world.suspendBatch();
             previous.peer.close();
         }
         connection.player = player;
@@ -360,7 +407,7 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
     private void settleDefeat() {
         defeated = true;
         resetWindows();
-        dirty = true;
+        worldChanged();
     }
 
     private void chooseAfterDefeat(Player player, Wire.DefeatChoice choice, long now) {
@@ -380,7 +427,7 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
             connection.promptId = 0;
         }
         if (choice.action == Wire.DefeatAction.RESTART) start(now);
-        else dirty = true;
+        else worldChanged();
     }
 
     private void resetWindows() {
@@ -412,7 +459,7 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         ++run;
         // Revisions and decision tokens never rewind: late packets from old runs cannot match.
         syncWindows(System.nanoTime());
-        dirty = true;
+        worldChanged();
     }
 
     private void syncWindows(long now) {
@@ -432,11 +479,13 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
             } else if (floor != null && floor.rosterChanged) {
                 window.combat = world.combat(floor);
                 if (window.combat) window.startClock(now);
-                dirty = true;
+                worldChanged();
             }
             // A hero arriving on an already active split floor still gets a full decision window.
-            window.admitted.putIfAbsent(player.id, now);
-            window.tokens.computeIfAbsent(player.id, unused -> ++nextRound);
+            if (!window.tokens.containsKey(player.id)) {
+                window.admitted.put(player.id, now);
+                window.tokens.put(player.id, ++nextRound);
+            }
             if (floor != null) floor.rosterChanged = false;
         }
     }
@@ -452,18 +501,25 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
             for (Player player : players.values()) {
                 if (!onlineHero(player) || world.currentFloor(player.id) != floor) continue;
                 if (world.incapacitated(player.id)) {
-                    window.actions.remove(player.id);
+                    if (window.actions.remove(player.id) != null) dirty = true;
                     window.autoWaited.remove(player.id);
                     if (world.promptId(player.id) != 0) {
                         world.clearPrompt(player.id);
-                        dirty = true;
+                        worldChanged();
                     }
-                    world.stopAutomaticAction(player.id);
+                    stopAutomaticAction(player);
                 } else {
                     capable = true;
                 }
             }
-            window.collectiveTravel = !window.combat && requiresCollectiveTravel(window);
+            if (window.combat || window.actions.isEmpty()) {
+                window.collectiveTravel = false;
+            } else if (dirty || resolved || window.travelVersion != worldVersion) {
+                // Classifying a native stair click mounts its floor. Don't repeat that each
+                // frame while waiting for the same vote on an unchanged dungeon.
+                window.collectiveTravel = requiresCollectiveTravel(window);
+                window.travelVersion = worldVersion;
+            }
             boolean shared = window.combat || window.collectiveTravel;
             // Combat continuations submit one decision at a time, but never vote for group travel.
             if (window.collectiveTravel) {
@@ -480,11 +536,12 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
                 // A lock follows the player and is spent only when that player's decision settles.
                 if (player.waitRounds > 0) player.waitRounds--;
             }
-            world.resolve(floor, window.actions, window.combat);
+            boolean reset = forced || shared || !window.waiting.isEmpty();
+            boolean enteredCombat = world.resolve(floor, window.actions, window.combat, !reset);
             resolved = true;
             if (world.defeated()) break;
             if (forced) floor.forcedTurnSettled(System.nanoTime());
-            if (forced || shared || !window.waiting.isEmpty() || window.combat != world.combat(floor)) {
+            if (reset || enteredCombat) {
                 it.remove();
             } else {
                 // Ordinary peaceful actions do not invalidate a teammate's in-flight click.
@@ -493,7 +550,7 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
                 window.clockStarted = false;
             }
         }
-        if (!windows.isEmpty() && now - nextSnapshot >= 0) dirty = true;
+        if (tickingSnapshot && now - nextSnapshot >= 0) dirty = true;
         if (resolved) {
             if (!world.defeated()) world.finishTransitions();
             long settled = System.nanoTime();
@@ -511,7 +568,7 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
                 if (actionError != null && online(player)) send(player.connection, new Wire.Error(actionError));
                 if (error != null && online(player)) send(player.connection, new Wire.Error(error));
             }
-            dirty = true;
+            worldChanged(); // Includes migrations, arrivals and prompts settled after all floors.
         }
     }
 
@@ -525,12 +582,15 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
     private void queueAutomaticSteps(LevelWorldContext floor, Window window, long now) {
         for (Player player : players.values()) {
             if (!onlineHero(player) || world.currentFloor(player.id) != floor || world.incapacitated(player.id)
-                    || window.actions.containsKey(player.id) || isWaiting(window, player)) continue;
+                    || window.actions.containsKey(player.id) || isWaiting(window, player)
+                    || !world.hasAutomaticAction(player.id)) continue;
             Wire.Action step = world.nextAutomaticStep(player.id, window.token(player.id), window.depth, window.branch, now);
             if (step != null) {
                 window.startClock(now);
                 window.actions.put(player.id, step);
                 dirty = true;
+            } else if (!world.hasAutomaticAction(player.id)) {
+                worldChanged(); // nextAutomaticStep cancelled an interrupted action.
             }
         }
     }
@@ -562,7 +622,7 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
             boolean hadPrompt = world.promptId(player.id) != 0;
             if (hadPrompt) {
                 world.clearPrompt(player.id);
-                dirty = true;
+                worldChanged();
             }
             if (window.combat && capable && !hadPrompt) {
                 window.actions.put(player.id, new Wire.Action(window.token(player.id), window.depth, window.branch, Wire.Command.WAIT, 0));
@@ -580,6 +640,7 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         world.clearPrompt(player.id);
         world.forgetGiftOffers(player.id);
         world.stopAutomaticAction(player.id);
+        worldChanged(); // Replacements and drops invalidate gifts even without an active window.
         LevelWorldContext floor = world.currentFloor(player.id);
         Window window = windows.get(floor);
         if (window == null) return;
@@ -593,15 +654,17 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
             window.admitted.remove(player.id);
             window.tokens.remove(player.id);
         }
-        dirty = true;
     }
 
     private void expire(long now) {
         // Also forget overflow-dropped closes: a peer cannot occupy a room slot indefinitely.
-        for (Connection connection : new ArrayList<>(peers.values())) {
+        for (Iterator<Connection> it = peers.values().iterator(); it.hasNext();) {
+            Connection connection = it.next();
             if (now >= connection.deadline) {
+                if (world != null) world.suspendBatch();
                 connection.peer.close();
-                drop(connection, now);
+                it.remove();
+                disconnect(connection, now);
             }
         }
         for (Iterator<Player> it = players.values().iterator(); it.hasNext();) {
@@ -609,21 +672,14 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
             if (player.connection == null && now >= player.expires) {
                 it.remove();
                 if (world != null) {
-                    LevelWorldContext floor = world.currentFloor(player.id);
                     world.remove(player.id);
-                    // Split contexts mark their changed roster; the group floor has no context object.
-                    if (mode == Wire.Mode.GROUP) {
-                        Window window = windows.get(floor);
-                        if (window != null) window.combat = world.combat(floor);
-                    }
-                }
-                dirty = true;
+                    worldChanged();
+                } else dirty = true;
             }
         }
     }
 
-    private void drop(Connection connection, long now) {
-        peers.remove(connection.peer);
+    private void disconnect(Connection connection, long now) {
         Player player = connection.player;
         if (player != null && player.connection == connection) {
             player.connection = null;
@@ -636,6 +692,7 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
     private void publish(long now) {
         int sequence = ++revision;
         dirty = false;
+        tickingSnapshot = false;
         nextSnapshot = now + TimeUnit.SECONDS.toNanos(1);
         Player leader = leader();
         if (leader == null) return;
@@ -686,22 +743,33 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
                 if (deadline != Long.MAX_VALUE) {
                     long nanos = Math.max(0L, deadline - now);
                     left = (int) TimeUnit.NANOSECONDS.toMillis(nanos + 999_999L);
+                    if (left > 0) tickingSnapshot = true;
                 }
             }
-            send(player.connection, world.snapshot(player.id, sequence, window == null ? 0 : window.token(player.id), combat, left,
-                    decisions, waitRounds, window == null ? Collections.emptyMap() : window.actions));
-            publishMirror(player, sequence);
-            int promptId = world.promptId(player.id);
-            if (player.connection.promptId != promptId) {
-                send(player.connection, world.prompt(player.id));
-                player.connection.promptId = promptId;
+            Connection connection = player.connection;
+            boolean capture = connection.mirror == null || connection.mirrorWorldVersion != worldVersion;
+            // Snapshot assigns item IDs before mirror capture in the same authority mount.
+            // The world also captures if this seat has effects to drain (even at the same version).
+            connection.publication = world.publication(player.id, sequence, window == null ? 0 : window.token(player.id),
+                    combat, left, decisions, waitRounds, window == null ? Collections.emptyMap() : window.actions,
+                    capture, connection.promptId);
+        }
+        // Finish all seat/floor projections before handing any of them to a transport.
+        for (Player player : players.values()) {
+            if (!online(player)) continue;
+            Connection connection = player.connection;
+            DungeonWorld.Publication view = connection.publication;
+            connection.publication = null;
+            send(connection, view.snapshot);
+            if (view.mirror != null) publishMirror(connection, view.mirror, sequence);
+            if (view.prompt != null) {
+                send(connection, view.prompt);
+                connection.promptId = view.prompt.id;
             }
         }
     }
 
-    private void publishMirror(Player player, int sequence) {
-        Connection connection = player.connection;
-        WorldMirror next = world.mirror(player.id);
+    private void publishMirror(Connection connection, WorldMirror next, int sequence) {
         try {
             Wire.Mirror packet = next.packet(connection.mirror, sequence, connection.mirrorRevision);
             if (packet != null) {
@@ -709,6 +777,8 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
                 connection.mirror = next;
                 connection.mirrorRevision = sequence;
             }
+            // An empty diff is still a successful capture, but not a new wire baseline.
+            connection.mirrorWorldVersion = worldVersion;
         } catch (IOException e) {
             throw new IllegalStateException("Could not encode native room state", e);
         }
@@ -730,7 +800,8 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         for (Connection connection : peers.values()) if (connection.ready && !connection.rejected) send(connection, packet);
     }
 
-    private static void send(Connection connection, Wire.Packet packet) {
+    private void send(Connection connection, Wire.Packet packet) {
+        if (world != null) world.suspendBatch();
         try {
             connection.peer.send(Wire.encode(packet));
         } catch (IOException e) {
@@ -738,7 +809,7 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         }
     }
 
-    private static void reject(Connection connection, String reason, long now) {
+    private void reject(Connection connection, String reason, long now) {
         send(connection, new Wire.Error(reason));
         connection.rejected = true;
         connection.deadline = now + ERROR_LINGER;
@@ -754,6 +825,7 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         closed = true;
         try {
             endpoint.close();
+            if (local != null) local.close();
             if (world != null) world.close();
         } finally {
             share.close();
@@ -777,6 +849,7 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         boolean clockStarted;
         boolean combat;
         boolean collectiveTravel;
+        long travelVersion = -1;
 
         Window(int depth, int branch, long opened, boolean combat) {
             this.depth = depth;
@@ -826,8 +899,10 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         int ack;
         int sent;
         int mirrorRevision;
+        long mirrorWorldVersion;
         int promptId;
         WorldMirror mirror;
+        DungeonWorld.Publication publication;
         Wire.RoomState state;
         boolean ready;
         boolean packsDone;

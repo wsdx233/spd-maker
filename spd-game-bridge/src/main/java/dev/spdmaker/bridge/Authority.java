@@ -40,6 +40,9 @@ public final class Authority {
 
     private final Thread thread = Thread.currentThread();
     private final AuthorityStatics statics = new AuthorityStatics();
+    private boolean batching, entered;
+    private final Scope leaveRoot = this::exit;
+    private final Scope leaveBatch = this::endBatch;
     private final RoomEffects effects = new RoomEffects();
     private final ModDataComponent dungeonModData = new ModDataComponent();
     private final Iterable<? extends Member> members;
@@ -182,7 +185,7 @@ public final class Authority {
     public synchronized void release() {
         checkThread();
         synchronized (Authority.class) {
-            if (lease != this || active()) throw new IllegalStateException("Authority is still scoped");
+            if (lease != this || active() || batching) throw new IllegalStateException("Authority is still scoped");
             boss = null;
             indicators.clear();
             lease = null;
@@ -193,18 +196,48 @@ public final class Authority {
         if (Thread.currentThread() != thread) throw new IllegalStateException("Wrong dungeon thread");
     }
 
+    /** Borrow the root across consecutive, synchronous owner operations. An idle tick never mounts it.
+     * Floor, scheduler and member scopes still close at every operation boundary. */
+    public Scope batch() {
+        checkThread();
+        if (batching || active()) throw new IllegalStateException("Nested authority batch");
+        batching = true;
+        return leaveBatch;
+    }
+
+    /** A synchronous transport callback must see foreground statics, not even the room root. */
+    public void suspendBatch() {
+        checkThread();
+        if (entered) throw new IllegalStateException("Cannot suspend an entered authority scope");
+        if (batching && CURRENT.get() == this) unmountRoot();
+    }
+
+    private void endBatch() {
+        suspendBatch();
+        batching = false;
+    }
+
     public Scope enter() {
         checkThread();
-        if (CURRENT.get() != null) throw new IllegalStateException("Nested authority root");
-        AuthorityStatics.checkLane(renderThread);
-        statics.mount();
-        CURRENT.set(this);
-        return this::exit;
+        Authority current = CURRENT.get();
+        if (entered || current != null && (current != this || !batching)) throw new IllegalStateException("Nested authority root");
+        if (current == null) {
+            AuthorityStatics.checkLane(renderThread);
+            statics.mount();
+            CURRENT.set(this);
+        }
+        entered = true;
+        return leaveRoot;
     }
 
     private void exit() {
         checkThread();
-        if (CURRENT.get() != this) throw new IllegalStateException("Authority is not mounted");
+        if (!entered || CURRENT.get() != this) throw new IllegalStateException("Authority is not entered");
+        entered = false;
+        if (!batching) unmountRoot();
+    }
+
+    private void unmountRoot() {
         try { statics.unmount(); }
         finally { CURRENT.remove(); }
     }
@@ -261,6 +294,12 @@ public final class Authority {
     public static RoomEffects effects() {
         Authority authority = CURRENT.get();
         return authority == null || authority.floor == null ? null : authority.effects;
+    }
+
+    /** Owner-thread queue check; looking for new effects must not mount the dungeon. */
+    public boolean hasPendingEffects(Member viewer) {
+        checkThread();
+        return effects.hasPending(viewer);
     }
 
     public static Member currentMember() {

@@ -3,19 +3,39 @@ package dev.spdmaker.bridge.mixin;
 import com.shatteredpixel.shatteredpixeldungeon.Dungeon;
 import com.shatteredpixel.shatteredpixeldungeon.actors.Actor;
 import com.shatteredpixel.shatteredpixeldungeon.actors.Char;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Berserk;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Hero;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.HeroAction;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Talent;
+import com.shatteredpixel.shatteredpixeldungeon.ui.BuffIndicator;
+import dev.spdmaker.bridge.MirrorBundles;
 import dev.spdmaker.bridge.NativePlay;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 @Mixin(value = Hero.class, remap = false)
-abstract class NativeHeroMixin {
+abstract class NativeHeroMixin implements NativePlay.HeroBuffCache {
+    @Shadow private Berserk berserk;
+    @Unique private int spdBridge$buffRevision;
+    @Override public int roomBuffRevision() { return spdBridge$buffRevision; }
+    @Override public void roomClearBerserk() { berserk = null; }
+
+    // Vanilla announces every add/remove, even for icon-less equipment passives. A
+    // snapshot restore compares the finished HUD state, not the intermediate empty list.
+    @Redirect(method = {"add(Lcom/shatteredpixel/shatteredpixeldungeon/actors/buffs/Buff;)Z",
+            "remove(Lcom/shatteredpixel/shatteredpixeldungeon/actors/buffs/Buff;)Z"}, at = @At(value = "INVOKE",
+            target = "Lcom/shatteredpixel/shatteredpixeldungeon/ui/BuffIndicator;refreshHero()V"))
+    private void spdBridge$buffMembershipChanged() {
+        spdBridge$buffRevision++;
+        if ((Object) this != Dungeon.hero || MirrorBundles.active() == null) BuffIndicator.refreshHero();
+    }
+
     @Shadow private void ready() { }
 
     @Inject(method = "actAttack", at = @At("HEAD"), cancellable = true)

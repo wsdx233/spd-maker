@@ -1,6 +1,7 @@
 package dev.spdmaker.mp.server;
 
 import com.shatteredpixel.shatteredpixeldungeon.Dungeon;
+import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Belongings;
 import com.shatteredpixel.shatteredpixeldungeon.actors.blobs.Blob;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Mob;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.npcs.Ghost;
@@ -25,7 +26,6 @@ import com.shatteredpixel.shatteredpixeldungeon.tiles.CustomTilemap;
 import com.watabou.noosa.Game;
 import com.watabou.utils.Bundlable;
 import com.watabou.utils.Bundle;
-import dev.spdmaker.bridge.BundlePayload;
 import dev.spdmaker.bridge.Authority;
 import dev.spdmaker.bridge.MirrorTerrain;
 import dev.spdmaker.bridge.HeroArchetypes;
@@ -38,6 +38,8 @@ import dev.spdmaker.bridge.RoomActionIndicator;
 import dev.spdmaker.bridge.RoomEffects;
 import dev.spdmaker.bridge.RoomMusic;
 import dev.spdmaker.bridge.RoomVisuals;
+import dev.spdmaker.mp.protocol.MirrorGrid;
+import dev.spdmaker.mp.protocol.MirrorSections;
 import dev.spdmaker.mp.protocol.Wire;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -53,20 +55,24 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.zip.Deflater;
 import java.util.zip.GZIPOutputStream;
 
 /** Creates per-viewer native save sections while the source floor and seat are mounted. */
 final class WorldMirror {
-    static final int MAP = 1, ENTITIES = 2, HERO = 3;
+    private static final int[] JSON_SEGMENTS = {MirrorSections.MAP, MirrorSections.ENTITIES, MirrorSections.HERO,
+            MirrorSections.INVENTORY, MirrorSections.JOURNAL, MirrorSections.HEAPS, MirrorSections.FEATURES};
 
     private final String[] sections;
+    private final byte[] grid;
     private byte[] effects;
     final int depth, branch;
 
-    private WorldMirror(String[] sections, byte[] effects) {
+    private WorldMirror(String[] sections, byte[] grid, byte[] effects) {
         depth = Dungeon.depth;
         branch = Dungeon.branch;
         this.sections = sections;
+        this.grid = grid;
         this.effects = effects;
     }
 
@@ -75,35 +81,130 @@ final class WorldMirror {
         private final Map<Integer, JSONObject> heaps = new TreeMap<>();
         private final Map<Integer, JSONObject> plants = new TreeMap<>();
         private final Map<Integer, JSONObject> traps = new TreeMap<>();
-        private boolean[] publishedSight;
+        private final MirrorRecords.Match match = new MirrorRecords.Match();
+        private final MirrorRecords.Section heapSection = new MirrorRecords.Section();
+        private final MirrorRecords.Section featureSection = new MirrorRecords.Section();
+        private boolean heapsDirty = true, featuresDirty = true;
+        private boolean[] publishedSight, revealScratch;
         private final Map<Integer, Integer> positions = new HashMap<>();
         private Reveal reveal;
 
+        // Called before replacing the shared FOV, not at publication: a later actor can
+        // change/remove a heap in the dark before the next packet is even requested.
+        void leaving(Level level, boolean[] oldSight, boolean[] nextSight) {
+            for (int i = 0; i < oldSight.length; i++) {
+                if (oldSight[i] && (nextSight == null || !nextSight[i])) {
+                    MirrorBundles.capture(() -> {
+                        remember(level, oldSight, nextSight);
+                        return null;
+                    });
+                    break;
+                }
+            }
+            if (nextSight == null) {
+                positions.clear();
+                publishedSight = null;
+                reveal = null;
+            }
+        }
+
+        // Update only the selected visible cells, including deletions; keep detached
+        // records from all other cells intact. All three stores are sparse on real floors.
+        private void remember(Level level, boolean[] sight, boolean[] exclude) {
+            java.util.function.IntPredicate selected = cell -> shown(cell, sight) && (exclude == null || !exclude[cell]);
+            heapsDirty |= heaps.keySet().removeIf(cell -> {
+                if (!selected.test(cell)) return false;
+                Heap heap = level.heaps.get(cell);
+                return heap == null || heap.pos != cell;
+            });
+            featuresDirty |= plants.keySet().removeIf(cell -> {
+                if (!selected.test(cell)) return false;
+                Plant plant = level.plants.get(cell);
+                return plant == null || plant.pos != cell;
+            });
+            featuresDirty |= traps.keySet().removeIf(cell -> {
+                if (!selected.test(cell)) return false;
+                Trap trap = level.traps.get(cell);
+                return trap == null || trap.pos != cell;
+            });
+            for (Heap heap : level.heaps.values()) {
+                if (!selected.test(heap.pos)) continue;
+                if (heap.hidden || heap.isEmpty()) {
+                    heapsDirty |= heaps.remove(heap.pos) != null;
+                } else {
+                    JSONObject old = heaps.get(heap.pos);
+                    JSONObject next;
+                    if (heap.type == Heap.Type.HEAP || heap.type == Heap.Type.FOR_SALE) {
+                        next = MirrorRecords.update(match, old, heap, true);
+                    } else {
+                        // Compare the projection before constructing a facade; private contents never enter it.
+                        if (sameContainer(old, heap)) continue;
+                        next = MirrorRecords.update(match, old, visibleHeap(heap), true);
+                    }
+                    if (next != old) {
+                        heaps.put(heap.pos, next);
+                        heapsDirty = true;
+                    }
+                }
+            }
+            for (Plant plant : level.plants.values()) {
+                if (selected.test(plant.pos)) featuresDirty |= rememberFeature(plants, plant.pos, plant);
+            }
+            for (Trap trap : level.traps.values()) {
+                if (!selected.test(trap.pos)) continue;
+                if (!trap.visible) featuresDirty |= traps.remove(trap.pos) != null;
+                else featuresDirty |= rememberFeature(traps, trap.pos, trap);
+            }
+        }
+
+        private boolean rememberFeature(Map<Integer, JSONObject> entries, int pos, Bundlable feature) {
+            JSONObject old = entries.get(pos);
+            JSONObject next = MirrorRecords.update(match, old, feature, false);
+            if (next == old) return false;
+            entries.put(pos, next);
+            return true;
+        }
+
+        private static boolean sameContainer(JSONObject old, Heap heap) {
+            if (old == null || heap.type == null || !heap.type.name().equals(old.opt("type"))) return false;
+            JSONArray items = old.optJSONArray("items");
+            JSONObject facade = items != null && items.length() == 1 ? items.optJSONObject(0) : null;
+            return facade != null && facadeCategory(heap).getName().equals(facade.opt("__className"));
+        }
+
+        String heaps() {
+            if (heapsDirty) {
+                heapSection.update(record("heaps", records(heaps, null)));
+                heapsDirty = false;
+            }
+            return heapSection.text();
+        }
+
+        String features() {
+            if (featuresDirty) {
+                JSONObject data = record("plants", records(plants, null));
+                put(data, "traps", records(traps, null));
+                featureSection.update(data);
+                featuresDirty = false;
+            }
+            return featureSection.text();
+        }
+
+        private static JSONObject record(String key, JSONArray records) {
+            JSONObject data = new JSONObject();
+            put(data, key, records);
+            return data;
+        }
+
         void observe(DungeonWorld.Player player, Level level) {
             MirrorBundles.capture(() -> {
-                observeCaptured(player, level);
+                observe(player, level, false);
                 return null;
             });
         }
 
-        private void observeCaptured(DungeonWorld.Player player, Level level) {
+        private void observe(DungeonWorld.Player player, Level level, boolean rememberedVisible) {
             boolean[] visible = player.fov();
-            heaps.keySet().removeIf(cell -> visible[cell]);
-            plants.keySet().removeIf(cell -> visible[cell]);
-            traps.keySet().removeIf(cell -> visible[cell]);
-            for (Heap heap : level.heaps.valueList()) {
-                if (shown(heap.pos, visible) && !heap.hidden && !heap.isEmpty()) {
-                    JSONObject record = record(visibleHeap(heap));
-                    put(record, "seen", true); // This seat observed it, regardless of vanilla's global heap flag.
-                    heaps.put(heap.pos, record);
-                }
-            }
-            for (Plant plant : level.plants.valueList()) {
-                if (shown(plant.pos, visible)) plants.put(plant.pos, record(plant));
-            }
-            for (Trap trap : level.traps.valueList()) {
-                if (trap.visible && shown(trap.pos, visible)) traps.put(trap.pos, record(trap));
-            }
             int actor = 0, from = 0, to = 0;
             for (DungeonWorld.Player member : player.floor.members) {
                 if (!member.alive()) continue;
@@ -116,10 +217,12 @@ final class WorldMirror {
                 }
             }
             if (reveal == null && publishedSight != null && actor != 0) {
-                boolean[] newSight = new boolean[visible.length];
+                if (revealScratch == null) revealScratch = new boolean[visible.length];
+                boolean[] newSight = revealScratch;
                 boolean expanded = false;
                 for (int i = 0; i < visible.length; i++) expanded |= newSight[i] = visible[i] && !publishedSight[i];
                 if (expanded) {
+                    if (!rememberedVisible) remember(level, newSight, null);
                     Bundle step = new Bundle();
                     writeMobs(step, visibleMobs(level, newSight));
                     writeStatics(payload(step), newSight);
@@ -149,6 +252,7 @@ final class WorldMirror {
         private final int actor, from, to;
 
         Reveal(boolean[] sight, JSONObject records, int actor, int from, int to) {
+            // Statics will not reuse this scratch while a reveal is pending.
             this.sight = sight;
             this.records = records;
             this.actor = actor;
@@ -170,8 +274,7 @@ final class WorldMirror {
         void write(JSONObject entities, boolean[] finalSight) {
             JSONArray cells = new JSONArray();
             for (int i = 0; i < sight.length; i++) {
-                sight[i] &= finalSight[i];
-                if (sight[i]) cells.put(i);
+                if (sight[i] && finalSight[i]) cells.put(i);
             }
             if (cells.length() == 0) return;
             JSONObject step = new JSONObject();
@@ -184,7 +287,8 @@ final class WorldMirror {
                 JSONArray from = records.optJSONArray(key);
                 for (int i = 0; i < from.length(); i++) {
                     JSONObject entry = from.optJSONObject(i);
-                    if (sight[entry.optInt("pos")]) entries.put(entry);
+                    int pos = entry.optInt("pos");
+                    if (sight[pos] && finalSight[pos]) entries.put(entry);
                 }
                 put(step, key, entries);
             }
@@ -196,7 +300,7 @@ final class WorldMirror {
                 JSONArray old = blob.optJSONArray("cur");
                 int[] density = new int[sight.length];
                 for (int j = 0; j < old.length(); j++) {
-                    if (sight[start + j]) density[start + j] = old.optInt(j);
+                    if (sight[start + j] && finalSight[start + j]) density[start + j] = old.optInt(j);
                 }
                 Bundle cropped = blobRecord((String) blob.opt("__className"), blob.optInt("id"), density, sight);
                 if (cropped != null) {
@@ -221,36 +325,54 @@ final class WorldMirror {
         return result;
     }
 
-    private static JSONObject record(Bundlable object) {
-        Bundle wrapper = new Bundle();
-        wrapper.put("record", object);
-        return payload(wrapper).optJSONObject("record");
-    }
-
     private static void put(JSONObject target, String key, Object value) {
         try { target.put(key, value); }
         catch (JSONException e) { throw new IllegalStateException("Could not store mirror " + key, e); }
     }
 
-    static WorldMirror capture(DungeonWorld.Player player, Iterable<DungeonWorld.Player> members, byte[] remembered,
-                               Statics statics) {
-        return MirrorBundles.capture(() -> captureVisible(player, members, remembered, statics));
+    /** Per-seat, per-floor cache. Compare the redacted projection, not live object identities:
+     * a transition may resize, carpet overrides may mutate, and fog may clip either one. */
+    static final class Metadata {
+        private final MirrorRecords.Section section = new MirrorRecords.Section();
+
+        String capture(Level level, long seed, byte[] grid, boolean[] visible) {
+            return section.capture(map -> writeMap(map, level, seed, grid, visible));
+        }
     }
 
-    private static WorldMirror captureVisible(DungeonWorld.Player player, Iterable<DungeonWorld.Player> members,
-                                              byte[] remembered, Statics statics) {
-        Level level = Dungeon.level;
-        statics.observeCaptured(player, level);
-        boolean[] visible = player.fov();
-        boolean[] visited = player.visited();
-        boolean[] mapped = player.mapped();
-        int[] terrain = new int[level.length()];
-        for (int cell = 0; cell < terrain.length; cell++) {
-            terrain[cell] = visible[cell] ? revealedTerrain(level.map[cell])
-                    : visited[cell] || mapped[cell] ? Byte.toUnsignedInt(remembered[cell]) : MirrorTerrain.UNKNOWN;
+    /** Own-seat state survives changing floors; each reset still carries both sections. */
+    static final class PlayerSections {
+        private final MirrorRecords.Section inventory = new MirrorRecords.Section();
+        private final MirrorRecords.Section journal = new MirrorRecords.Section();
+
+        String inventory(Belongings belongings, int[] ids) {
+            return inventory.capture(bundle -> {
+                bundle.put("itemIds", ids);
+                bundle.put("inventory", belongings.backpack.items);
+                bundle.put("weapon", belongings.weapon);
+                bundle.put("armor", belongings.armor);
+                bundle.put("artifact", belongings.artifact);
+                bundle.put("misc", belongings.misc);
+                bundle.put("ring", belongings.ring);
+                bundle.put("second_wep", belongings.secondWep);
+                Dungeon.quickslot.storePlaceholders(bundle);
+            });
         }
 
-        Bundle map = new Bundle();
+        String journal() {
+            return journal.capture(PlayerSections::writeJournal);
+        }
+
+        private static void writeJournal(Bundle bundle) {
+            bundle.put("ghostQuestCompleted", Ghost.Quest.completed());
+            Notes.storeInBundle(bundle);
+            Potion.save(bundle);
+            Ring.save(bundle);
+            Scroll.save(bundle);
+        }
+    }
+
+    private static void writeMap(Bundle map, Level level, long seed, byte[] grid, boolean[] visible) {
         map.put("levelClass", level.getClass().getName());
         if (level instanceof RegisteredLevel) {
             RegisteredLevel registered = (RegisteredLevel) level;
@@ -261,23 +383,19 @@ final class WorldMirror {
         map.put("version", Game.versionCode);
         map.put("width", level.width());
         map.put("height", level.height());
-        map.put("map", terrain);
-        map.put("visited", visited);
-        map.put("mapped", mapped);
-        map.put("fov", visible);
         map.put("locked", level.locked);
         map.put("feeling", level.feeling);
         map.put("viewDistance", level.viewDistance);
-        map.put("varianceSeed", player.floor.cosmeticSeed);
+        map.put("varianceSeed", seed);
         map.put("music", RoomMusic.capture(level));
-
         List<LevelTransition> transitions = new ArrayList<>();
         for (LevelTransition transition : level.transitions) {
-            // A transition inside fog is map topology. Only advertise an explored stair.
             int cell = transition.cell();
-            if (!known(cell, terrain) || terrain[cell] == Terrain.WALL || terrain[cell] == Terrain.WALL_DECO) continue;
+            if (!known(cell, grid)) continue;
+            int tile = MirrorGrid.terrain(grid, cell);
+            if (tile == Terrain.WALL || tile == Terrain.WALL_DECO) continue;
             boolean boundsKnown = rectangleKnown(transition.left, transition.top, transition.right + 1,
-                    transition.bottom + 1, level, terrain);
+                    transition.bottom + 1, level, grid);
             if (transition.getClass() == LevelTransition.class && boundsKnown) {
                 transitions.add(transition);
             } else {
@@ -288,10 +406,34 @@ final class WorldMirror {
             }
         }
         map.put("transitions", transitions);
-        map.put("customTiles", revealedTiles(level.customTiles, level, terrain));
-        map.put("customTerrain", revealedTiles(level.customTerrain, level, terrain));
-        map.put("customWalls", revealedTiles(level.customWalls, level, terrain));
-        writeVaultLocks(map, level, terrain, visible);
+        map.put("customTiles", revealedTiles(level.customTiles, level, grid));
+        map.put("customTerrain", revealedTiles(level.customTerrain, level, grid));
+        map.put("customWalls", revealedTiles(level.customWalls, level, grid));
+        int[] locks = vaultLocks(level, grid, visible);
+        if (locks != null) map.put("vaultLocks", locks);
+    }
+
+    static WorldMirror capture(DungeonWorld.Player player, Iterable<DungeonWorld.Player> members, byte[] remembered,
+                               Statics statics, Metadata metadata, int[] itemIds) {
+        return MirrorBundles.capture(() -> captureVisible(player, members, remembered, statics, metadata, itemIds));
+    }
+
+    private static WorldMirror captureVisible(DungeonWorld.Player player, Iterable<DungeonWorld.Player> members,
+                                              byte[] remembered, Statics statics, Metadata metadata, int[] itemIds) {
+        Level level = Dungeon.level;
+        statics.remember(level, player.fov(), null);
+        statics.observe(player, level, true);
+        boolean[] visible = player.fov();
+        boolean[] visited = player.visited();
+        boolean[] mapped = player.mapped();
+        byte[] grid = MirrorGrid.create(level.width(), level.height());
+        for (int cell = 0; cell < level.length(); cell++) {
+            int terrain = visible[cell] ? revealedTerrain(level.map[cell])
+                    : visited[cell] || mapped[cell] ? Byte.toUnsignedInt(remembered[cell]) : MirrorTerrain.UNKNOWN;
+            MirrorGrid.put(grid, cell, terrain, visited[cell], mapped[cell], visible[cell]);
+        }
+
+        String map = metadata.capture(level, player.floor.cosmeticSeed, grid, visible);
 
         Bundle entities = new Bundle();
         List<Mob> mobs = visibleMobs(level, visible);
@@ -300,7 +442,6 @@ final class WorldMirror {
         int bossId = boss != null && mobs.contains(boss) ? boss.id() : 0;
         entities.put("bossId", bossId);
         entities.put("bossBleeding", bossId != 0 && Authority.bossBleeding());
-        statics.writeStatics(payload(entities), null);
         List<TargetedCell> targets = new ArrayList<>();
         for (TargetedCell target : TargetedCell.cells.valueList()) {
             if (shown(target.pos, visible)) targets.add(target);
@@ -333,56 +474,78 @@ final class WorldMirror {
         self.put("actionBuff", RoomActionIndicator.offeredBuffId());
         self.put("gold", Dungeon.gold);
         self.put("energy", Dungeon.energy);
-        self.put("ghostQuestCompleted", Ghost.Quest.completed());
-        Dungeon.quickslot.storePlaceholders(self);
-        Notes.storeInBundle(self);
-        Potion.save(self);
-        Ring.save(self);
-        Scroll.save(self);
-        ArrayList<Integer> ids = new ArrayList<>();
-        for (Item item : player.hero.belongings) ids.add(player.ids.computeIfAbsent(item, ignored -> player.nextItem++));
-        self.put("itemIds", ids.stream().mapToInt(Integer::intValue).toArray());
+        String inventory = player.sections.inventory(player.hero.belongings, itemIds);
+        String journal = player.sections.journal();
         RoomEffects room = Authority.effects();
         byte[] effects = room == null ? null : room.drain(player);
         statics.publish(player, entities, effects);
-        return new WorldMirror(new String[]{map.toString(), entities.toString(), self.toString()}, effects);
+        return new WorldMirror(new String[]{map, entities.toString(), self.toString(), inventory, journal,
+                statics.heaps(), statics.features()}, grid, effects);
     }
 
     Wire.Mirror packet(WorldMirror previous, int sequence, int baseRevision) throws IOException {
         boolean reset = previous == null || previous.depth != depth || previous.branch != branch;
+        byte[] batch = effects;
+        effects = null;
+        return packet(previous, sequence, baseRevision, reset, Deflater.BEST_SPEED, batch);
+    }
+
+    private Wire.Mirror packet(WorldMirror previous, int sequence, int baseRevision, boolean reset, int compression,
+                               byte[] batch) throws IOException {
         List<Wire.MirrorSegment> replacements = new ArrayList<>();
+        long compressed = 0, plain = 0;
         for (int i = 0; i < sections.length; i++) {
             if (!reset && sections[i].equals(previous.sections[i])) continue;
-            replacements.add(segment(i + 1, sections[i].getBytes(StandardCharsets.UTF_8)));
+            Wire.MirrorSegment section = segment(JSON_SEGMENTS[i], sections[i].getBytes(StandardCharsets.UTF_8), compression);
+            replacements.add(section);
+            compressed += section.data.length;
+            plain += section.uncompressedLength;
         }
-        if (!reset && effects != null) {
-            Wire.MirrorSegment event = segment(RoomEffects.SEGMENT, effects);
-            int compressed = event.data.length, plain = event.uncompressedLength;
-            for (Wire.MirrorSegment section : replacements) {
-                compressed += section.data.length;
-                plain += section.uncompressedLength;
-            }
-            if (compressed <= Wire.MAX_MIRROR_COMPRESSED_BYTES && plain <= Wire.MAX_MIRROR_UNCOMPRESSED_BYTES) replacements.add(event);
+        Wire.MirrorSegment cells = null;
+        if (reset || !Arrays.equals(grid, previous.grid)) {
+            cells = segment(MirrorGrid.SEGMENT, grid, compression);
+            compressed += cells.data.length;
+            plain += grid.length;
         }
-        effects = null;
+        if (plain > Wire.MAX_MIRROR_UNCOMPRESSED_BYTES) throw new IOException("Native mirror replacements too large");
+        Wire.MirrorSegment event = !reset && batch != null && plain + batch.length <= Wire.MAX_MIRROR_UNCOMPRESSED_BYTES
+                ? segment(RoomEffects.SEGMENT, batch, compression) : null;
+        if (compression == Deflater.BEST_SPEED && compressed + (event == null ? 0 : event.data.length) > Wire.MAX_MIRROR_COMPRESSED_BYTES) {
+            // Dense floors and effect batches that fit before the fast path must still fit.
+            return packet(previous, sequence, baseRevision, reset, Deflater.DEFAULT_COMPRESSION, batch);
+        }
+        if (compressed > Wire.MAX_MIRROR_COMPRESSED_BYTES) throw new IOException("Compressed native state too large");
+        if (event != null && compressed + event.data.length <= Wire.MAX_MIRROR_COMPRESSED_BYTES) {
+            replacements.add(event);
+        }
+        if (cells != null) replacements.add(cells);
+        replacements.sort(Comparator.comparingInt(section -> section.id));
         return replacements.isEmpty() ? null : new Wire.Mirror(sequence, reset ? 0 : baseRevision, depth, branch, replacements);
     }
 
-    private static Wire.MirrorSegment segment(int id, byte[] plain) throws IOException {
+    private static Wire.MirrorSegment segment(int id, byte[] plain, int compression) throws IOException {
+        if (plain.length > Wire.MAX_MIRROR_UNCOMPRESSED_BYTES) throw new IOException("Native mirror section too large");
         ByteArrayOutputStream data = new ByteArrayOutputStream();
-        try (GZIPOutputStream zipped = new GZIPOutputStream(data)) { zipped.write(plain); }
+        try (GZIPOutputStream zipped = new MirrorGzip(data, compression)) { zipped.write(plain); }
         return new Wire.MirrorSegment(id, plain.length, data.toByteArray());
+    }
+
+    private static final class MirrorGzip extends GZIPOutputStream {
+        MirrorGzip(ByteArrayOutputStream data, int compression) throws IOException {
+            super(data);
+            def.setLevel(compression);
+        }
     }
 
     private static boolean shown(int cell, boolean[] visible) {
         return cell >= 0 && cell < visible.length && visible[cell];
     }
 
-    private static boolean known(int cell, int[] terrain) {
-        return cell >= 0 && cell < terrain.length && terrain[cell] != MirrorTerrain.UNKNOWN;
+    private static boolean known(int cell, byte[] grid) {
+        return cell >= 0 && cell < (grid.length - 4) / 2 && MirrorGrid.terrain(grid, cell) != MirrorTerrain.UNKNOWN;
     }
 
-    private static int revealedTerrain(int terrain) {
+    static int revealedTerrain(int terrain) {
         if (terrain == Terrain.SECRET_DOOR) return Terrain.WALL;
         if (terrain == Terrain.SECRET_TRAP) return Terrain.EMPTY;
         return terrain;
@@ -420,8 +583,8 @@ final class WorldMirror {
         }
     }
 
-    private static void writeVaultLocks(Bundle map, Level level, int[] terrain, boolean[] visible) {
-        if (!(level instanceof VaultLevel) || !level.locked) return;
+    private static int[] vaultLocks(Level level, byte[] grid, boolean[] visible) {
+        if (!(level instanceof VaultLevel) || !level.locked) return null;
         for (Mob mob : level.mobs) {
             if (!(mob instanceof VaultBossElemental) || !mob.isAlive()) continue;
             VaultBossElemental.ElementalForm form = ((VaultBossElemental) mob).curForm();
@@ -432,7 +595,7 @@ final class WorldMirror {
             for (CustomTilemap tile : level.customTiles) {
                 if (!(tile instanceof VaultFinalRoom.FinalRoomDoor)) continue;
                 int cell = tile.tileX + tile.tileY * level.width();
-                if (shown(cell, visible) && terrain[cell] == Terrain.LOCKED_DOOR && level.map[cell] == Terrain.LOCKED_DOOR) {
+                if (shown(cell, visible) && MirrorGrid.terrain(grid, cell) == Terrain.LOCKED_DOOR && level.map[cell] == Terrain.LOCKED_DOOR) {
                     if (first < 0) first = cell;
                     else if (cell != first) {
                         second = cell;
@@ -441,9 +604,10 @@ final class WorldMirror {
                 }
             }
             // No boss record, room coordinates, or door outside this seat's FOV are added to the mirror.
-            if (first >= 0) map.put("vaultLocks", second >= 0 ? new int[]{style, first, second} : new int[]{style, first});
+            if (first >= 0) return second >= 0 ? new int[]{style, first, second} : new int[]{style, first};
             break;
         }
+        return null;
     }
 
     private static Heap visibleHeap(Heap heap) {
@@ -453,35 +617,40 @@ final class WorldMirror {
         facade.seen = heap.seen;
         facade.type = heap.type;
         // Vanilla draws the container, not its contents; crystal chests reveal only a category.
-        Item first = heap.type == Heap.Type.CRYSTAL_CHEST ? heap.peek() : null;
-        Item category = first instanceof Artifact ? new Artifact()
-                : first instanceof Wand ? new Wand.PlaceHolder() : new Item();
+        Class<? extends Item> type = facadeCategory(heap);
+        Item category = type == Artifact.class ? new Artifact() : type == Wand.PlaceHolder.class ? new Wand.PlaceHolder() : new Item();
         facade.items.add(category);
         return facade;
     }
 
-    private static List<CustomTilemap> revealedTiles(List<CustomTilemap> tiles, Level level, int[] terrain) {
+    private static Class<? extends Item> facadeCategory(Heap heap) {
+        Item first = heap.type == Heap.Type.CRYSTAL_CHEST ? heap.peek() : null;
+        return first instanceof Artifact ? Artifact.class : first instanceof Wand ? Wand.PlaceHolder.class : Item.class;
+    }
+
+    private static List<CustomTilemap> revealedTiles(List<CustomTilemap> tiles, Level level, byte[] grid) {
+        if (tiles.isEmpty()) return List.of();
         List<CustomTilemap> result = new ArrayList<>();
         for (CustomTilemap tile : tiles) {
             if (rectangleKnown(tile.tileX, tile.tileY, tile.tileX + tile.tileW, tile.tileY + tile.tileH,
-                    level, terrain)) result.add(tile);
+                    level, grid)) result.add(tile);
         }
         return result;
     }
 
-    private static boolean rectangleKnown(int left, int top, int right, int bottom, Level level, int[] terrain) {
+    private static boolean rectangleKnown(int left, int top, int right, int bottom, Level level, byte[] grid) {
         left = Math.max(0, left);
         top = Math.max(0, top);
         right = Math.min(level.width(), right);
         bottom = Math.min(level.height(), bottom);
         if (left >= right || top >= bottom) return false;
         for (int y = top; y < bottom; y++) {
-            for (int x = left; x < right; x++) if (!known(y * level.width() + x, terrain)) return false;
+            for (int x = left; x < right; x++) if (!known(y * level.width() + x, grid)) return false;
         }
         return true;
     }
 
-    private static JSONObject payload(Bundle bundle) { return ((BundlePayload) bundle).spdBridge$payload(); }
+    private static JSONObject payload(Bundle bundle) { return MirrorRecords.payload(bundle); }
 
     private static void writeBlobs(Bundle destination, Level level, boolean[] visible) {
         List<Blob> blobs = new ArrayList<>(level.blobs.values());

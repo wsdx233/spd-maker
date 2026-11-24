@@ -5,8 +5,10 @@ import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Hero;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Talent;
 import com.shatteredpixel.shatteredpixeldungeon.levels.features.Chasm;
 import dev.spdmaker.bridge.Authority;
+import dev.spdmaker.bridge.NativePlay;
 import dev.spdmaker.bridge.RoomEffects;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
@@ -14,7 +16,11 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 @Mixin(value = Char.class, remap = false)
-abstract class RoomCharEffectsMixin {
+abstract class RoomCharEffectsMixin implements NativePlay.MotionOrigin {
+    @Shadow protected int previousPos;
+
+    @Override public void roomPreviousPos(int cell) { previousPos = cell; }
+
     @Redirect(method = "interact", at = @At(value = "INVOKE",
             target = "Lcom/shatteredpixel/shatteredpixeldungeon/actors/hero/Hero;hasTalent(Lcom/shatteredpixel/shatteredpixeldungeon/actors/hero/Talent;)Z"),
             require = 1, allow = 1)

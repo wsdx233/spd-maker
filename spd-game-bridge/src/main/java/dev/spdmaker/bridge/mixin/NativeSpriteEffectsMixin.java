@@ -6,17 +6,20 @@ import com.shatteredpixel.shatteredpixeldungeon.scenes.GameScene;
 import com.shatteredpixel.shatteredpixeldungeon.sprites.CharSprite;
 import com.shatteredpixel.shatteredpixeldungeon.ui.CharHealthIndicator;
 import com.watabou.noosa.MovieClip;
+import com.watabou.noosa.Visual;
 import com.watabou.noosa.tweeners.PosTweener;
 import com.watabou.noosa.tweeners.Tweener;
 import com.watabou.utils.Callback;
+import com.watabou.utils.PointF;
 import dev.spdmaker.bridge.NativePlay;
 import dev.spdmaker.bridge.RoomEffects;
+import dev.spdmaker.bridge.RoomStepTweener;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.ModifyArg;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(value = CharSprite.class, remap = false)
@@ -128,11 +131,11 @@ abstract class NativeSpriteEffectsMixin extends MovieClip implements RoomEffects
         }
     }
 
-    @ModifyArg(method = "move(II)V", at = @At(value = "INVOKE", target =
-            "Lcom/watabou/noosa/tweeners/PosTweener;<init>(Lcom/watabou/noosa/Visual;Lcom/watabou/utils/PointF;F)V"),
-            index = 2, require = 1, allow = 1)
-    private float spdBridge$roomMoveInterval(float vanilla) {
-        return spdBridge$motionCue == null || !NativePlay.active() ? vanilla : vanilla / (spdBridge$motionCue.first * spdBridge$motionRate);
+    @Redirect(method = "move(II)V", at = @At(value = "NEW", target = "com/watabou/noosa/tweeners/PosTweener"),
+            require = 1, allow = 1)
+    private PosTweener spdBridge$walk(Visual sprite, PointF to, float vanilla) {
+        if (spdBridge$motionCue == null || !NativePlay.active()) return new PosTweener(sprite, to, vanilla);
+        return new RoomStepTweener(sprite, to, vanilla / (spdBridge$motionCue.first * spdBridge$motionRate));
     }
 
     @Override public boolean spdBridge$roomCheckMotion(boolean[] fov) {

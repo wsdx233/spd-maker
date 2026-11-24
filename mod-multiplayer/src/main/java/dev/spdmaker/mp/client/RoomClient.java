@@ -5,6 +5,7 @@ import dev.spdmaker.bridge.HeroArchetypes;
 import dev.spdmaker.lua.LuaRoomPacks;
 import dev.spdmaker.mp.RoomRules;
 import dev.spdmaker.mp.protocol.Wire;
+import dev.spdmaker.mp.server.RoomServer;
 import dev.spdmaker.mp.transport.NettyTransport;
 import java.io.IOException;
 import java.net.URI;
@@ -28,14 +29,17 @@ public final class RoomClient implements AutoCloseable {
     private static final long MARK_LIFETIME = TimeUnit.SECONDS.toNanos(3);
     private static final int LOG_LENGTH = 24;
     // Buffer a burst of resolved turns, but bound catch-up after a suspended client resumes.
-    private static final int VISUAL_QUEUE_LENGTH = 12;
+    static final int VISUAL_QUEUE_LENGTH = 12;
 
     private final URI uri;
+    private final RoomServer localServer;
     private final String version;
     private final String name;
     private final int heroClass;
     private final String archetypeId;
     private final ArrayDeque<Wire.Message> chat = new ArrayDeque<>();
+    private List<Wire.Message> messageView = Collections.emptyList();
+    private long messageSequence;
     private final Set<String> packIds = new HashSet<>();
     private final Map<String, byte[]> loadingTextures = new LinkedHashMap<>();
     private final Map<String, byte[]> loadingAssets = new LinkedHashMap<>();
@@ -71,6 +75,11 @@ public final class RoomClient implements AutoCloseable {
 
     /** Creating a client opts into this room's temporary script/asset download. */
     public RoomClient(URI endpoint, String gameVersion, String name, int heroClass) {
+        this(endpoint, gameVersion, name, heroClass, null);
+    }
+
+    RoomClient(URI endpoint, String gameVersion, String name, int heroClass, RoomServer localServer) {
+        this.localServer = localServer;
         uri = endpoint;
         version = RoomRules.gameVersion(gameVersion);
         this.name = name.trim();
@@ -96,14 +105,14 @@ public final class RoomClient implements AutoCloseable {
         return visualQueue.isEmpty() ? mirror : visualQueue.peekFirst();
     }
 
-    int visualBacklog(MirrorState applied) {
-        int count = 0;
-        for (MirrorState state : visualQueue) if (state.revision > applied.revision) count++;
-        return count;
-    }
+    // nextVisualMirror already pruned revisions through the same-floor playback cursor.
+    int visualBacklog() { return visualQueue.size(); }
     Wire.Prompt prompt() { return prompt; }
     public Wire.Member member() {
-        if (snapshot != null) for (Wire.Member member : snapshot.members) if (member.id == playerId) return member;
+        if (snapshot != null) for (int i = 0; i < snapshot.members.size(); i++) {
+            Wire.Member member = snapshot.members.get(i);
+            if (member.id == playerId) return member;
+        }
         return null;
     }
     public boolean deciding() {
@@ -124,7 +133,13 @@ public final class RoomClient implements AutoCloseable {
     public long pingMillis() { return pingMillis; }
     URI endpoint() { return uri; }
     int sharedLuaCount() { return packIds.size() - (packIds.contains(LuaRoomPacks.WEAPON_TEXTURES) ? 1 : 0); }
-    public List<Wire.Message> messages() { return Collections.unmodifiableList(new ArrayList<>(chat)); }
+    boolean local() { return localServer != null; }
+    boolean stopped() { return stopped; }
+    long messageSequence() { return messageSequence; }
+    public List<Wire.Message> messages() {
+        if (messageView == null) messageView = Collections.unmodifiableList(new ArrayList<>(chat));
+        return messageView;
+    }
     byte[] itemTexture(String contentId) { return textures.get(contentId); }
     byte[] assetTexture(String qualifiedPath) { return assets.get(qualifiedPath); }
 
@@ -138,6 +153,10 @@ public final class RoomClient implements AutoCloseable {
 
     public void tick() {
         if (stopped) return;
+        if (localServer != null && localServer.closed()) {
+            fail(localServer.failure() != null ? localServer.failure() : "Room closed");
+            return;
+        }
         long now = System.nanoTime();
         if (attempt == null) {
             if (now - disconnectedAt >= RoomRules.RECONNECT_NANOS) fail("The reconnect window has expired");
@@ -399,13 +418,16 @@ public final class RoomClient implements AutoCloseable {
     private void addMessage(Wire.Message message) {
         if (chat.size() == LOG_LENGTH) chat.removeFirst();
         chat.addLast(message);
+        messageView = null;
+        messageSequence++;
     }
 
     private void connect(long now) {
         Attempt opening = new Attempt();
         attempt = opening;
         deadline = now + RoomRules.PACK_DEADLINE_NANOS;
-        background("spd-room-connect", () -> opening.connect(uri));
+        if (local()) opening.connect(uri, localServer);
+        else background("spd-room-connect", () -> opening.connect(uri, null));
     }
 
     private void offline(long now, String cause) {
@@ -459,6 +481,7 @@ public final class RoomClient implements AutoCloseable {
         snapshot = null;
         roomState = null;
         chat.clear();
+        messageView = Collections.emptyList();
         status = "Room closed";
     }
 
@@ -486,9 +509,10 @@ public final class RoomClient implements AutoCloseable {
         private volatile boolean cancelled;
         private NettyTransport.Endpoint endpoint;
 
-        void connect(URI uri) {
+        void connect(URI uri, RoomServer localServer) {
             try {
-                NettyTransport.Endpoint opened = NettyTransport.connect(uri, Wire.MAX_FRAME, this);
+                NettyTransport.Endpoint opened = localServer == null ? NettyTransport.connect(uri, Wire.MAX_FRAME, this)
+                        : localServer.connectLocal(this);
                 synchronized (this) {
                     if (cancelled) opened.close();
                     else endpoint = opened;
@@ -509,7 +533,11 @@ public final class RoomClient implements AutoCloseable {
         @Override public void closed(NettyTransport.Peer peer) { enqueue(peer, Event.CLOSED, null); }
 
         private void enqueue(NettyTransport.Peer peer, int kind, byte[] payload) {
-            if (cancelled || !events.offer(new Event(kind, peer, payload))) peer.close();
+            if (cancelled) return;
+            if (!events.offer(new Event(kind, peer, payload))) {
+                failure = new IOException("Room inbox overflow"); // The close event may not fit either.
+                peer.close();
+            }
         }
     }
 

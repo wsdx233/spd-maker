@@ -10,7 +10,7 @@ import socket
 import struct
 from time import monotonic
 
-PROTOCOL = 27
+PROTOCOL = 29
 MOVE, ATTACK, WAIT, DESCEND, ASCEND, NATIVE_CELL = 0, 1, 2, 6, 8, 10
 WALKABLE = {1, 2, 3, 5, 6, 7, 8, 9, 11, 14, 15, 19, 20, 22, 29, 30, 32, 37}
 MARK_CELL, MAP_MARK, PING, PONG = 20, 21, 12, 13
@@ -110,6 +110,10 @@ class Snapshot:
         return (self.depth, self.branch, self.width, self.height, self.tiles, self.entities, self.inventory)
 
 
+GRID_FOV, GRID_VISITED, GRID_MAPPED = 1, 2, 4
+JSON_SECTIONS = {1, 2, 3, 6, 7, 8, 9}
+
+
 class Mirror:
     def __init__(self):
         self.revision = 0
@@ -135,26 +139,36 @@ class Mirror:
             if segment == 4:
                 assert base and 31 <= plain <= 8192, "Effects must not appear on a full baseline"
                 self.effects_seen = True
+            elif segment == 5:
+                width, height = struct.unpack_from(">HH", data)
+                assert 3 <= width <= 160 and 3 <= height <= 160 and width * height <= 16384
+                assert plain == 4 + 2 * width * height
+                terrain, flags = data[4::2], data[5::2]
+                assert all(bits < 8 for bits in flags)
+                self.sections[5] = (width, height, terrain, flags)
             else:
-                assert segment in (1, 2, 3)
+                assert segment in JSON_SECTIONS
                 self.sections[segment] = json.loads(data)
-        assert r.index == len(r.data) and set(self.sections) == {1, 2, 3}
+        assert r.index == len(r.data) and set(self.sections) == JSON_SECTIONS | {5}
 
     def check_view(self, view, seat):
         assert self.floor == (view.depth, view.branch)
         level, entities, self_data = (self.sections[i] for i in (1, 2, 3))
+        width, height, terrain, flags = self.sections[5]
+        assert not {'map', 'visited', 'mapped', 'fov'}.intersection(level)
+        assert (width, height) == (view.width, view.height)
         assert (level['width'], level['height']) == (view.width, view.height)
         assert self_data['hero']['pos'] == view.hero(seat)[3]
-        assert self_data['itemIds'] == [item[0] for item in view.inventory]
-        assert all((tile == 255) == (legacy == 255) for legacy, tile in zip(view.tiles, level['map'])), "Native map leaks fog"
+        assert self.sections[6]['itemIds'] == [item[0] for item in view.inventory]
+        assert all((tile == 255) == (legacy == 255) for legacy, tile in zip(view.tiles, terrain)), "Native map leaks fog"
         for key in ('mobs', 'targeted_cells'):
-            assert all(level['fov'][obj['pos']] for obj in entities[key]), f"{key} outside native FOV"
-        for key in ('heaps', 'plants', 'traps'):
-            assert all(level['map'][obj['pos']] != 255 and (level['fov'][obj['pos']] or level['visited'][obj['pos']])
-                       for obj in entities[key]), f"{key} outside observed terrain"
+            assert all(flags[obj['pos']] & GRID_FOV for obj in entities[key]), f"{key} outside native FOV"
+        for segment, key in ((8, 'heaps'), (9, 'plants'), (9, 'traps')):
+            assert all(terrain[obj['pos']] != 255 and flags[obj['pos']] & (GRID_FOV | GRID_VISITED)
+                       for obj in self.sections[segment][key]), f"{key} outside observed terrain"
         for key, ally in entities.items():
             if key.startswith('ally'):
-                assert level['fov'][ally['pos']] and 'inventory' not in ally
+                assert flags[ally['pos']] & GRID_FOV and 'inventory' not in ally
 
 
 class Seat:
@@ -213,16 +227,28 @@ class Seat:
         self.send(8, b"".join(map(uint, (view.round, view.depth, view.branch, command, target))))
 
     def stone(self):
-        return next(item for item in self.mirror.sections[3]['hero']['inventory']
+        return next(item for item in self.mirror.sections[6]['inventory']
                     if item['__className'].endswith('.ThrowingStone'))
 
     def bind_stone(self, slot):
         # Both test seats start as warriors with weapon, armor and a flat starting backpack.
-        state = self.mirror.sections[3]
-        item_id = state['itemIds'][2 + state['hero']['inventory'].index(self.stone())]
+        state = self.mirror.sections[6]
+        item_id = state['itemIds'][2 + state['inventory'].index(self.stone())]
         view = self.view
         self.send(19, b"".join(map(uint, (view.round, view.depth, view.branch, slot, item_id))))
-        self.snapshot(lambda s: self.stone().get('quickslotpos') == slot)
+        # The snapshot precedes the binding's inventory delta. An idle floor sends no
+        # subsequent snapshot: acknowledge the binding from the actual mirror.
+        while True:
+            kind, frame = self.packet()
+            if kind == 14:
+                raise RuntimeError(frame.string())
+            if kind == 9:
+                self.view = Snapshot.decode(frame)
+            elif kind == 17:
+                self.mirror.accept(frame)
+                if self.stone().get('quickslotpos') == slot:
+                    assert self.view.revision == self.mirror.revision
+                    break
         assert self.view.round == view.round and self.view.hero(self.id) == view.hero(self.id)
         assert self.view.inventory == view.inventory
 

@@ -100,6 +100,7 @@ public final class RoomEffects {
     private static final int SPECK_COUNT = Speck.BLUE_LIGHT - FIRST_EXTRA_SPECK + 1;
     // Append the vault-only spark style after the existing particle factory and Speck codes.
     private static final int SPARKS = PARTICLE_FACTORIES.length + SPECK_COUNT;
+    private static final int TRAMPLE_LEAVES = particleCode(LeafParticle.LEVEL_SPECIFIC);
 
     private static int speckType(int index) {
         return index <= Speck.DOWN ? index : index + FIRST_EXTRA_SPECK;
@@ -297,6 +298,13 @@ public final class RoomEffects {
                         "", false);
             }
         };
+    }
+
+    /** Unlike general cell emitters, trampled foliage belongs to the ground, not its occupant. */
+    public static void trampleLeaves(int cell) {
+        RoomEffects room = Authority.effects();
+        if (room != null) room.capture(Kind.PARTICLES, null, null, cell, cell,
+                TRAMPLE_LEAVES | 4 << 24, ParticleOrigin.CELL.ordinal(), 0, 0, "", false);
     }
 
     public static void jump(Char actor, int from, int to, float height, float duration) {
@@ -550,6 +558,8 @@ public final class RoomEffects {
         if (queue.size() == MAX_EVENTS) queue.removeFirst();
         queue.addLast(pending);
     }
+
+    boolean hasPending(Authority.Member viewer) { return queues.containsKey(viewer); }
 
     /** Consume while the viewer's floor is mounted and its final FOV is current. Null means no section. */
     public byte[] drain(Authority.Member viewer) {

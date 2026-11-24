@@ -19,8 +19,7 @@ public final class MirrorBundles implements AutoCloseable {
     public static final String ROOM_BUFF_ART = "spd_bridge.room_buff_art";
 
     static SpriteSpec readSprite(Bundle bundle) {
-        Object data = payload(bundle).opt(ROOM_SPRITE);
-        return data == null ? null : sprite(data);
+        return ((BundlePayload.Mirror) bundle).spdBridge$readSprite();
     }
     private static final int MAX_ICON_TEXT = 32;
 
@@ -154,26 +153,105 @@ public final class MirrorBundles implements AutoCloseable {
     }
 
     private static final ThreadLocal<Boolean> CAPTURING = new ThreadLocal<>();
-    private final IdentityHashMap<JSONObject, Class<?>> types;
-    private final IdentityHashMap<JSONObject, Map<String, Class<?>>> references;
+    public static final class Approval {
+        private final IdentityHashMap<JSONObject, Class<?>> types;
+        private final IdentityHashMap<JSONObject, Map<String, Class<?>>> references;
+
+        public Approval(IdentityHashMap<JSONObject, Class<?>> types,
+                        IdentityHashMap<JSONObject, Map<String, Class<?>>> references) {
+            this.types = types;
+            this.references = references;
+        }
+    }
+
+    private final Approval[] approvals;
     private final IdentityHashMap<JSONObject, Bundlable> objects = new IdentityHashMap<>();
+    private final Object token = new Object();
 
     public MirrorBundles(IdentityHashMap<JSONObject, Class<?>> types,
                          IdentityHashMap<JSONObject, Map<String, Class<?>>> references) {
+        this(new Approval(types, references));
+    }
+
+    /** Borrow independent, validated trees; never copy or merge a retained section's index. */
+    public MirrorBundles(Approval... approvals) {
         if (ACTIVE.get() != null) throw new IllegalStateException("Nested mirror restore");
-        this.types = types;
-        this.references = references;
+        this.approvals = approvals;
         ACTIVE.set(this);
     }
 
-    public static Bundle wrap(JSONObject data) throws JSONException {
-        Bundle result = new Bundle();
-        JSONObject payload = payload(result);
-        for (Iterator<String> keys = data.keys(); keys.hasNext();) {
-            String key = keys.next();
-            payload.put(key, data.get(key));
+    // Loaded only in the woven game. The factory uses Bundle's private JSONObject constructor;
+    // an ordinary new Bundle() for every wrapper would allocate an unused JSONObject and map.
+    private static final class Factory {
+        static final BundlePayload.Mirror INSTANCE = (BundlePayload.Mirror) new Bundle();
+    }
+
+    public static Bundle wrap(JSONObject record) {
+        if (active() == null) throw new IllegalStateException("Mirror wrap outside restore");
+        return Factory.INSTANCE.spdBridge$wrap(record);
+    }
+
+    public static Bundlable restore(JSONObject record) {
+        return ((BundlePayload.Mirror) wrap(record)).spdBridge$get();
+    }
+
+    /** One view per restore root, shared by all its Bundle children. Reads borrow the validated
+     * graph. Only a write (including asking for a mutable JSON payload) detaches it. Copying
+     * the complete root on that cold path preserves vanilla parent/child/sibling aliasing. */
+    public static final class View {
+        private final Object token;
+        private final JSONObject root;
+        private IdentityHashMap<JSONObject, JSONObject> copies, originals;
+
+        public View(JSONObject root) {
+            this.root = root;
+            this.token = active().token;
         }
-        return result;
+
+        public void checkScope() {
+            MirrorBundles scope = active();
+            if (scope == null || scope.token != token) throw new IllegalStateException("Expired mirror restore");
+        }
+
+        public JSONObject read(JSONObject node) {
+            return copies == null ? node : copies.getOrDefault(node, node);
+        }
+
+        public JSONObject identity(JSONObject node) {
+            return originals == null ? node : originals.getOrDefault(node, node);
+        }
+
+        public JSONObject writable(JSONObject node) {
+            if (node != null && copies == null) {
+                copies = new IdentityHashMap<>();
+                originals = new IdentityHashMap<>();
+                try { copy(root); }
+                catch (JSONException e) { throw new IllegalStateException("Invalid validated mirror tree", e); }
+            }
+            return read(node);
+        }
+
+        private Object copy(Object value) throws JSONException {
+            if (value instanceof JSONObject) {
+                JSONObject source = (JSONObject) value;
+                JSONObject prior = copies.get(source);
+                if (prior != null) return prior;
+                JSONObject target = new JSONObject();
+                copies.put(source, target);
+                originals.put(target, source);
+                for (Iterator<String> keys = source.keys(); keys.hasNext();) {
+                    String key = keys.next();
+                    target.put(key, copy(source.get(key)));
+                }
+                return target;
+            }
+            if (value instanceof JSONArray) {
+                JSONArray source = (JSONArray) value, target = new JSONArray();
+                for (int i = 0; i < source.length(); i++) target.put(copy(source.get(i)));
+                return target;
+            }
+            return value;
+        }
     }
 
     public static JSONObject payload(Bundle bundle) {
@@ -195,22 +273,36 @@ public final class MirrorBundles implements AutoCloseable {
 
     public static MirrorBundles active() { return ACTIVE.get(); }
 
-    public Class<?> objectType(Bundle bundle) {
-        JSONObject data = payload(bundle);
-        if (data == null || !data.has("__className")) return null;
-        Class<?> type = types.get(data);
+    private Class<?> approvedType(JSONObject data) {
+        for (Approval approval : approvals) {
+            Class<?> type = approval.types.get(data);
+            if (type != null) return type;
+        }
+        return null;
+    }
+
+    public Class<?> objectType(JSONObject data) {
+        Class<?> type = approvedType(data);
         if (type == null) throw new IllegalArgumentException("Unvalidated mirror object");
         return type;
     }
 
-    public Class<?> reference(Bundle bundle, String name) {
-        Map<String, Class<?>> allowed = references.get(payload(bundle));
-        Class<?> type = allowed == null ? null : allowed.get(name);
-        if (type == null) throw new IllegalArgumentException("Unvalidated mirror class reference");
-        return type;
+    public Class<?> reference(JSONObject data, String name) {
+        for (Approval approval : approvals) {
+            Map<String, Class<?>> allowed = approval.references.get(data);
+            if (allowed != null) {
+                Class<?> type = allowed.get(name);
+                if (type != null) return type;
+            }
+        }
+        throw new IllegalArgumentException("Unvalidated mirror class reference");
     }
 
-    public void remember(JSONObject data, Bundlable object) { objects.put(data, object); }
+    public void remember(JSONObject data, Bundlable object) {
+        Class<?> approved = approvedType(data);
+        if (approved == null || !approved.isInstance(object)) throw new IllegalArgumentException("Unvalidated mirror object");
+        objects.put(data, object);
+    }
     public Bundlable object(JSONObject data) { return objects.get(data); }
 
     @Override public void close() { ACTIVE.remove(); }

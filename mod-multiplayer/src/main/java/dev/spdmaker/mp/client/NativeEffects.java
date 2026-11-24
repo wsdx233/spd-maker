@@ -10,6 +10,7 @@ import com.shatteredpixel.shatteredpixeldungeon.effects.Lightning;
 import com.shatteredpixel.shatteredpixeldungeon.effects.MagicMissile;
 import com.shatteredpixel.shatteredpixeldungeon.effects.Speck;
 import com.shatteredpixel.shatteredpixeldungeon.effects.particles.FlameParticle;
+import com.shatteredpixel.shatteredpixeldungeon.effects.particles.LeafParticle;
 import com.shatteredpixel.shatteredpixeldungeon.effects.particles.SparkParticle;
 import com.shatteredpixel.shatteredpixeldungeon.items.Item;
 import com.shatteredpixel.shatteredpixeldungeon.items.weapon.missiles.darts.Dart;
@@ -26,6 +27,7 @@ import com.watabou.noosa.Gizmo;
 import com.watabou.noosa.Group;
 import com.watabou.noosa.particles.Emitter;
 import com.watabou.noosa.particles.PixelParticle;
+import com.watabou.utils.Callback;
 import com.watabou.utils.PointF;
 import com.watabou.utils.Random;
 import com.shatteredpixel.shatteredpixeldungeon.effects.Surprise;
@@ -62,6 +64,7 @@ final class NativeEffects {
     private final Set<CharSprite> deadSprites = new HashSet<>();
     private final Map<CharSprite, Float> idleAfter = new HashMap<>();
     private final List<DelayedSound> sounds = new ArrayList<>();
+    private final List<Motion> motions = new ArrayList<>();
     private Barrier barrier;
     private final List<Active> active = new ArrayList<>();
     private final Map<Integer, Emitter> vaultLocks = new HashMap<>();
@@ -75,6 +78,7 @@ final class NativeEffects {
         events.clear();
         deadSprites.clear();
         idleAfter.clear();
+        motions.clear();
         barrier = null;
         playbackFov = null;
         sounds.clear();
@@ -110,23 +114,66 @@ final class NativeEffects {
     /** A death cue starts the native death animation before we remove the actor from the mirror. */
     boolean retire(Char old) { return deadSprites.remove(old.sprite); }
 
-    boolean playing() { return barrier != null || !events.isEmpty(); }
+    boolean playing() { return !motions.isEmpty() || barrier != null || !events.isEmpty(); }
 
     Event motion(CharSprite sprite) {
-        return barrier != null && !barrier.done && barrier.motion == sprite ? barrier.cue : null;
+        for (int i = 0; i < motions.size(); i++) {
+            Motion step = motions.get(i);
+            if (step.sprite == sprite) return step.cue;
+        }
+        return null;
+    }
+
+    private boolean moving(int actor, CharSprite sprite) {
+        for (int i = 0; i < motions.size(); i++) {
+            Motion step = motions.get(i);
+            if (step.cue.actor == actor || step.sprite == sprite) return true;
+        }
+        return false;
+    }
+
+    private void checkMotions(NativeMirror.Frame frame, Level level) {
+        // Checking FOV can synchronously finish the step and remove its slot.
+        for (int i = motions.size() - 1; i >= 0; i--) {
+            Motion step = motions.get(i);
+            CharSprite sprite = step.sprite;
+            Char actor = frame.actor(step.cue.actor);
+            if (!linkedSprite(actor) || actor.sprite != sprite || !sprite.alive || !sprite.visible || concealed(actor)) {
+                motions.remove(i);
+                if (actor != null && actor.sprite == sprite && concealed(actor)) sprite.visible = false;
+                // Detaching or hiding art doesn't necessarily stop its sibling tweener.
+                if (level != null) sprite.place(sprite.ch == null ? step.cue.to : sprite.ch.pos);
+            } else if (!((SpritePresentation) sprite).spdBridge$roomCheckMotion(fov(level))) {
+                if (actor != Dungeon.hero && !areaVisible(step.cue, level)) sprite.visible = false;
+                // place/kill can cancel a tween without dispatching its completion callback.
+                motions.remove(step);
+            }
+        }
     }
 
     void replay(NativeMirror.Frame frame, NativePlay.SceneAccess scene, float rate) throws IOException {
         Level level = Dungeon.level;
         IntFunction<Char> actors = frame::actor;
+        checkMotions(frame, level);
         if (barrier != null) {
-            if (!barrier.done && (barrier.motion != null
-                    ? ((SpritePresentation) barrier.motion).spdBridge$roomCheckMotion(fov(level))
-                    : Game.timeTotal < barrier.deadline)) return;
+            if (!barrier.done && Game.timeTotal < barrier.deadline) return;
             barrier = null;
         }
         while (!events.isEmpty() && barrier == null) {
-            Event event = events.removeFirst();
+            Event event = events.getFirst();
+            boolean motion = RoomEffects.motion(event.kind);
+            Char actor = event.actor == 0 ? null : actors.apply(event.actor);
+            if (!motions.isEmpty()) {
+                if (motion || event.kind == Kind.EMO_ICON) {
+                    // Mob.act updates its own notice icon before stepping. An idle mob's
+                    // icon is independent of other actors' strides, not of its own stride.
+                    if (moving(event.actor, actor == null ? null : actor.sprite)) return;
+                } else if (event.kind != Kind.LOG && event.kind != Kind.LINE && event.kind != Kind.SOUND
+                        && !independentGroundCue(event)) {
+                    return; // Impacts, flights, gestures, deaths, etc. see every prior arrival.
+                }
+            }
+            events.removeFirst();
             if (event.kind == Kind.LOG) {
                 GLog.i(event.text);
                 continue;
@@ -140,27 +187,20 @@ final class NativeEffects {
                 else if (sounds.size() < MAX_ACTIVE) sounds.add(new DelayedSound(event, Game.timeTotal + event.delay));
                 continue;
             }
-            boolean motion = RoomEffects.motion(event.kind);
-            Char actor = event.actor == 0 ? null : actors.apply(event.actor);
             if (!(motion && actor == Dungeon.hero && actor != null) && !areaVisible(event, level)) continue;
             if (motion) {
                 if (actor != null && concealed(actor)) continue;
                 actor = frame.beginMotion(event, scene);
-                if (!linkedSprite(actor) || concealed(actor)) continue;
+                if (!linkedSprite(actor) || !actor.sprite.alive || concealed(actor)) continue;
                 CharSprite sprite = actor.sprite;
                 int oldPos = actor.pos;
                 actor.pos = event.to;
                 NativePlay.updateProjectedCell(actor, oldPos);
                 sprite.visible = true;
                 idleAfter.remove(sprite);
-                Barrier step = new Barrier(0, sprite);
-                step.cue = event;
-                barrier = step;
-                ((SpritePresentation) sprite).spdBridge$roomMotion(event, rate, () -> {
-                    step.done = true;
-                    idleAfter.put(sprite, Game.timeTotal + .065f);
-                });
-                if (step.done) barrier = null;
+                Motion step = new Motion(event, sprite);
+                motions.add(step); // install first: teleporting sprites can finish inline
+                ((SpritePresentation) sprite).spdBridge$roomMotion(event, rate, step);
                 continue;
             }
             if (actor != null && hidden(actor, level)) continue;
@@ -182,7 +222,7 @@ final class NativeEffects {
                 case ATTACK: case OPERATE: case ZAP: {
                     float length = ((SpritePresentation) sprite).spdBridge$roomGesture(event.kind, event.to, rate);
                     if (length > 0 && event.kind != Kind.OPERATE && event.kind != Kind.ZAP) {
-                        barrier = new Barrier(Game.timeTotal + length, null);
+                        barrier = new Barrier(Game.timeTotal + length);
                     }
                     break;
                 }
@@ -244,6 +284,19 @@ final class NativeEffects {
                 default:
                     break;
             }
+        }
+    }
+
+    private static boolean independentGroundCue(Event event) {
+        if (event.kind == Kind.RIPPLE) return true;
+        if (event.kind != Kind.PARTICLES || event.actor != 0) return false;
+        // An unowned cell burst can still be an impact. Only the vanilla foliage factories are independent.
+        switch (event.particleOrigin()) {
+            case CELL: case CELL_CENTER: case CELL_BOTTOM: case FLOOR:
+                Emitter.Factory factory = event.particleFactory();
+                return factory == LeafParticle.GENERAL || factory == LeafParticle.LEVEL_SPECIFIC;
+            default:
+                return false;
         }
     }
 
@@ -338,7 +391,7 @@ final class NativeEffects {
         if (event.kind == Kind.TRAP_SHOT) {
             art = event.trapShot() == RoomEffects.TrapShot.DART ? new Dart() : new PoisonDart();
         } else art = RoomProjectile.art(event);
-        Barrier flightEnd = new Barrier(Game.timeTotal + 1.25f, null);
+        Barrier flightEnd = new Barrier(Game.timeTotal + 1.25f);
         barrier = flightEnd;
         projectile.reset(start, end, art, () -> flightEnd.done = true);
         if (event.kind == Kind.PROJECTILE && event.itemId().isEmpty() && event.second > 0) {
@@ -363,7 +416,7 @@ final class NativeEffects {
             if (parent == null) return;
             MagicMissile missile = new MagicMissile();
             parent.add(missile);
-            Barrier flight = new Barrier(Game.timeTotal + 1.5f, null);
+            Barrier flight = new Barrier(Game.timeTotal + 1.5f);
             barrier = flight;
             missile.reset(event.value, start, end, () -> flight.done = true);
             int distance = level.distance(event.from, event.to);
@@ -486,7 +539,7 @@ final class NativeEffects {
                 if (parent == null) return;
                 MagicMissile missile = new MagicMissile();
                 parent.add(missile);
-                Barrier flight = new Barrier(Game.timeTotal + 1.5f, null);
+                Barrier flight = new Barrier(Game.timeTotal + 1.5f);
                 barrier = flight;
                 missile.reset(MagicMissile.SHADOW, start, end, () -> flight.done = true);
                 if (rate > 1) missile.setSpeed(200f * rate);
@@ -585,12 +638,21 @@ final class NativeEffects {
         List<Gizmo> children() { return members; }
     }
 
+    private final class Motion implements Callback {
+        final Event cue;
+        final CharSprite sprite;
+
+        Motion(Event cue, CharSprite sprite) { this.cue = cue; this.sprite = sprite; }
+
+        @Override public void call() {
+            if (motions.remove(this)) idleAfter.put(sprite, Game.timeTotal + .065f);
+        }
+    }
+
     private static final class Barrier {
         float deadline;
         boolean done;
-        final CharSprite motion;
-        Event cue;
-        Barrier(float deadline, CharSprite motion) { this.deadline = deadline; this.motion = motion; }
+        Barrier(float deadline) { this.deadline = deadline; }
     }
 
     private static final class DelayedSound {

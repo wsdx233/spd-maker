@@ -11,3 +11,5 @@ tasks.withType(JavaCompile).configureEach {
     options.release = 11
     options.encoding = 'UTF-8'
 }
+
+dependencies { testImplementation 'junit:junit:4.13.2' }

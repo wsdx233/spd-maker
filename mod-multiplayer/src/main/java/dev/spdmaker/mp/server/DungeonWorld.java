@@ -9,13 +9,24 @@ import com.shatteredpixel.shatteredpixeldungeon.actors.Actor;
 import com.shatteredpixel.shatteredpixeldungeon.actors.Char;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.AscensionChallenge;
 import com.shatteredpixel.shatteredpixeldungeon.actors.blobs.Blob;
+import com.shatteredpixel.shatteredpixeldungeon.actors.blobs.SmokeScreen;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Awareness;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Blindness;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Buff;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Light;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.MagicalSight;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.MindVision;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.RevealedArea;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Shadows;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Hero;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.HeroAction;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.HeroClass;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Talent;
+import com.shatteredpixel.shatteredpixeldungeon.actors.hero.abilities.cleric.PowerOfMany;
+import com.shatteredpixel.shatteredpixeldungeon.actors.hero.abilities.huntress.SpiritHawk;
+import com.shatteredpixel.shatteredpixeldungeon.actors.hero.spells.DivineSense;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Goo;
+import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Mimic;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Mob;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.npcs.Blacksmith;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.npcs.Imp;
@@ -25,6 +36,7 @@ import com.shatteredpixel.shatteredpixeldungeon.items.EquipableItem;
 import com.shatteredpixel.shatteredpixeldungeon.items.Item;
 import com.shatteredpixel.shatteredpixeldungeon.items.armor.ClassArmor;
 import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.Artifact;
+import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.TalismanOfForesight;
 import com.shatteredpixel.shatteredpixeldungeon.items.bags.Bag;
 import com.shatteredpixel.shatteredpixeldungeon.items.bags.MagicalHolster;
 import com.shatteredpixel.shatteredpixeldungeon.items.bombs.Bomb;
@@ -36,7 +48,10 @@ import com.shatteredpixel.shatteredpixeldungeon.items.quest.Pickaxe;
 import com.shatteredpixel.shatteredpixeldungeon.items.scrolls.Scroll;
 import com.shatteredpixel.shatteredpixeldungeon.items.scrolls.exotic.ScrollOfPassage;
 import com.shatteredpixel.shatteredpixeldungeon.items.spells.BeaconOfReturning;
+import com.shatteredpixel.shatteredpixeldungeon.items.trinkets.EyeOfNewt;
 import com.shatteredpixel.shatteredpixeldungeon.items.wands.Wand;
+import com.shatteredpixel.shatteredpixeldungeon.items.wands.WandOfRegrowth;
+import com.shatteredpixel.shatteredpixeldungeon.items.wands.WandOfWarding;
 import com.shatteredpixel.shatteredpixeldungeon.journal.Notes;
 import com.shatteredpixel.shatteredpixeldungeon.levels.CityLevel;
 import com.shatteredpixel.shatteredpixeldungeon.levels.CavesLevel;
@@ -61,6 +76,7 @@ import com.watabou.utils.Random;
 import dev.spdmaker.api.Events;
 import dev.spdmaker.api.ModRuntime;
 import dev.spdmaker.bridge.Authority;
+import dev.spdmaker.bridge.BuffHooks;
 import dev.spdmaker.bridge.ContentBundles;
 import dev.spdmaker.bridge.FloorRoutes;
 import dev.spdmaker.bridge.FloorTransition;
@@ -120,6 +136,7 @@ public final class DungeonWorld implements AutoCloseable {
         final boolean[] fov, direct, visited, mapped;
         final byte[] remembered;
         final WorldMirror.Statics statics = new WorldMirror.Statics();
+        final WorldMirror.Metadata metadata = new WorldMirror.Metadata();
 
         Fog(Level level) {
             fov = new boolean[level.length()];
@@ -144,6 +161,9 @@ public final class DungeonWorld implements AutoCloseable {
         int highestAscent;
         final IdentityHashMap<Item, Integer> ids = new IdentityHashMap<>();
         int nextItem = 1;
+        final WorldMirror.PlayerSections sections = new WorldMirror.PlayerSections();
+        int[] mirrorItemIds = new int[0];
+        int[] itemIdScratch = new int[32];
         PendingPrompt prompt;
         Gift offeredGift;
         long giftGeneration;
@@ -300,6 +320,7 @@ public final class DungeonWorld implements AutoCloseable {
     private final Map<Integer, String> rejectedActions = new LinkedHashMap<>();
     private int nextPrompt;
     private Authority.ActorAccess scheduler;
+    private final SightInputs sightInputs = new SightInputs();
     private LevelWorldContext activeFloor;
     private final ArrayDeque<String> notices = new ArrayDeque<>();
     private boolean closed;
@@ -358,6 +379,10 @@ public final class DungeonWorld implements AutoCloseable {
             throw failure;
         }
     }
+
+    Authority.Scope batch() { return authority.batch(); }
+
+    void suspendBatch() { authority.suspendBatch(); }
 
     public boolean alive(int seat) {
         Player player = players.get(seat);
@@ -457,6 +482,7 @@ public final class DungeonWorld implements AutoCloseable {
             }
             if (choice == null) return "That talent is not available";
             hero.upgradeTalent(choice);
+            refreshVision(player.floor);
             Statistics.qualifiedForRandomVictoryBadge = false;
             return null;
         }
@@ -495,6 +521,16 @@ public final class DungeonWorld implements AutoCloseable {
             player.offeredGift = null;
             player.giftGeneration++;
         }
+    }
+
+    boolean hasAutomaticAction(int seat) {
+        Player player = players.get(seat);
+        return player != null && player.automatic != null;
+    }
+
+    boolean hasPendingEffects(int seat) {
+        Player player = players.get(seat);
+        return player != null && authority.hasPendingEffects(player);
     }
 
     void stopAutomaticAction(int seat) {
@@ -537,17 +573,38 @@ public final class DungeonWorld implements AutoCloseable {
 
     boolean isAutomaticStep(int seat, Wire.Action action) { return players.get(seat).queuedStep == action; }
     private void continueAfterStep(Player player, AutoAction automatic, int beforeInterrupts) {
-        automatic.nextStepAt = System.nanoTime() + AUTO_STEP_INTERVAL;
+        continueAfterStep(player, automatic, beforeInterrupts, 0);
+    }
+
+    private void continueAfterStep(Player player, AutoAction automatic, int beforeInterrupts, long pickupApproachStart) {
+        // Native getCloser updates pos synchronously; the displayed stride runs while this
+        // deadline is pending. Never add another wait for its completion on the client.
+        automatic.nextStepAt = pickupApproachStart != 0 ? pickupApproachStart + AUTO_STEP_INTERVAL
+                : nextStepDeadline(System.nanoTime(), automatic.nextStepAt, automatic.cellAction != null || automatic.approachingGrave());
         automatic.interrupts = beforeInterrupts;
         automatic.pos = player.hero.pos;
         automatic.hp = player.hero.HP;
         if (canContinue(player, automatic)) player.automatic = automatic;
     }
 
+    static long nextStepDeadline(long now, long previous, boolean walking) {
+        // Keep a steady beat across normal tick jitter, but never accumulate catch-up
+        // steps after waiting for votes, a slow frame, or starting a fresh route.
+        long late = now - previous;
+        return (walking && previous != 0 && late >= 0 && late <= AUTO_STEP_INTERVAL / 3 ? previous : now) + AUTO_STEP_INTERVAL;
+    }
+
     Wire.Prompt prompt(int seat) {
-        int id = promptId(seat);
-        if (id == 0) return clearPromptPacket();
         Player player = players.get(seat);
+        if (player == null || player.prompt == null) return clearPromptPacket();
+        try (Authority.Scope world = authority.enter(); Authority.Scope mounted = mount(player.floor);
+             Authority.Scope member = authority.route(player)) {
+            return promptMounted(player, promptId(seat));
+        }
+    }
+
+    private Wire.Prompt promptMounted(Player player, int id) {
+        if (id == 0) return clearPromptPacket();
         RoomPrompts.Request action = player.prompt.action;
         List<Integer> items = java.util.Collections.emptyList();
         List<String> options = java.util.Collections.emptyList();
@@ -557,12 +614,9 @@ public final class DungeonWorld implements AutoCloseable {
             case ITEM:
                 kind = action.alchemy ? Wire.PromptKind.ALCHEMY_ITEM : Wire.PromptKind.ITEM;
                 items = new ArrayList<>();
-                try (Authority.Scope scope = authority.enter(); Authority.Scope mounted = mount(player.floor);
-                     Authority.Scope member = authority.route(player)) {
-                    for (Item candidate : player.hero.belongings) {
-                        if (action.accepts(candidate)) items.add(player.ids.computeIfAbsent(candidate, ignored -> player.nextItem++));
-                        if (items.size() == Wire.MAX_PROMPT_ITEMS) break;
-                    }
+                for (Item candidate : player.hero.belongings) {
+                    if (action.accepts(candidate)) items.add(player.ids.computeIfAbsent(candidate, ignored -> player.nextItem++));
+                    if (items.size() == Wire.MAX_PROMPT_ITEMS) break;
                 }
                 break;
             case OPTIONS:
@@ -598,19 +652,16 @@ public final class DungeonWorld implements AutoCloseable {
                 int augmentId = player.ids.computeIfAbsent(action.targetItem, ignored -> player.nextItem++);
                 return new Wire.Prompt(id, Wire.PromptKind.AUGMENT, augmentId);
             case GHOST_OUTFIT:
-                try (Authority.Scope scope = authority.enter(); Authority.Scope mounted = mount(player.floor);
-                     Authority.Scope member = authority.route(player)) {
-                    if (!action.validFor(player.hero)) {
-                        player.prompt = null;
-                        return clearPromptPacket();
-                    }
-                    int roseId = player.ids.computeIfAbsent(action.progressionSource(), ignored -> player.nextItem++);
-                    return new Wire.Prompt(id, Wire.PromptKind.GHOST_OUTFIT, roseId);
+                if (!action.validFor(player.hero)) {
+                    player.prompt = null;
+                    return clearPromptPacket();
                 }
+                int roseId = player.ids.computeIfAbsent(action.progressionSource(), ignored -> player.nextItem++);
+                return new Wire.Prompt(id, Wire.PromptKind.GHOST_OUTFIT, roseId);
             case REWARD:
                 return rewardPrompt(id, player, action);
             case DIVINATION:
-                return divinationPrompt(id, player, action.discoveries);
+                return divinationPrompt(id, action.discoveries);
             default: throw new AssertionError(action.kind);
         }
         return new Wire.Prompt(id, kind, promptText(action.title), promptText(action.body), options, items);
@@ -620,33 +671,27 @@ public final class DungeonWorld implements AutoCloseable {
         return new Wire.Prompt(0, Wire.PromptKind.NONE, "", "", java.util.Collections.emptyList(), java.util.Collections.emptyList());
     }
 
-    private Wire.Prompt divinationPrompt(int id, Player player, RoomPrompts.Discoveries discoveries) {
+    private Wire.Prompt divinationPrompt(int id, RoomPrompts.Discoveries discoveries) {
         List<Wire.Discovery> previews = new ArrayList<>(discoveries.items.size());
-        try (Authority.Scope scope = authority.enter(); Authority.Scope mounted = mount(player.floor);
-             Authority.Scope member = authority.route(player)) {
-            for (Item item : discoveries.items) {
-                String type = item.getClass().getName();
-                String prefix = "com.shatteredpixel.shatteredpixeldungeon.";
-                String key = type.startsWith(prefix) ? type.substring(prefix.length()) + ".name" : "";
-                previews.add(new Wire.Discovery(nativeImage(item), key, promptText(item.title())));
-            }
+        for (Item item : discoveries.items) {
+            String type = item.getClass().getName();
+            String prefix = "com.shatteredpixel.shatteredpixeldungeon.";
+            String key = type.startsWith(prefix) ? type.substring(prefix.length()) + ".name" : "";
+            previews.add(new Wire.Discovery(nativeImage(item), key, promptText(item.title())));
         }
         return new Wire.Prompt(id, new Wire.Divination(discoveries.scrollImage, previews));
     }
 
     private Wire.Prompt rewardPrompt(int id, Player player, RoomPrompts.Request action) {
         List<Wire.RewardItem> previews = new ArrayList<>(Wire.REWARD_CHOICES);
-        try (Authority.Scope scope = authority.enter(); Authority.Scope mounted = mount(player.floor);
-             Authority.Scope member = authority.route(player)) {
-            if (!action.validFor(player.hero)) {
-                player.prompt = null;
-                return clearPromptPacket();
-            }
-            for (Item reward : action.rewardItems()) {
-                // Read the offer in this seat's vanilla context, without identifying or modifying it.
-                previews.add(new Wire.RewardItem(nativeImage(reward), promptText(reward.title()),
-                        boundedRewardText(reward.info(), Wire.MAX_REWARD_INFO)));
-            }
+        if (!action.validFor(player.hero)) {
+            player.prompt = null;
+            return clearPromptPacket();
+        }
+        for (Item reward : action.rewardItems()) {
+            // Read the offer in this seat's vanilla context, without identifying or modifying it.
+            previews.add(new Wire.RewardItem(nativeImage(reward), promptText(reward.title()),
+                    boundedRewardText(reward.info(), Wire.MAX_REWARD_INFO)));
         }
         return new Wire.Prompt(id, promptText(action.title), boundedRewardText(action.body, Wire.MAX_REWARD_BODY), previews);
     }
@@ -668,15 +713,12 @@ public final class DungeonWorld implements AutoCloseable {
         List<Wire.AlchemyItem> inputs = new ArrayList<>(workbench.inputs.size());
         List<Wire.AlchemyOutput> outputs = new ArrayList<>(workbench.outputs.size());
         List<Integer> eligible = new ArrayList<>(workbench.eligible.size());
-        try (Authority.Scope scope = authority.enter(); Authority.Scope mounted = mount(player.floor);
-             Authority.Scope member = authority.route(player)) {
-            for (Item input : workbench.inputs) inputs.add(alchemyItem(input));
-            for (RoomAlchemy.Output output : workbench.outputs) {
-                outputs.add(new Wire.AlchemyOutput(alchemyItem(output.item), output.cost));
-            }
-            for (Item item : workbench.eligible) {
-                eligible.add(player.ids.computeIfAbsent(item, ignored -> player.nextItem++));
-            }
+        for (Item input : workbench.inputs) inputs.add(alchemyItem(input));
+        for (RoomAlchemy.Output output : workbench.outputs) {
+            outputs.add(new Wire.AlchemyOutput(alchemyItem(output.item), output.cost));
+        }
+        for (Item item : workbench.eligible) {
+            eligible.add(player.ids.computeIfAbsent(item, ignored -> player.nextItem++));
         }
         return new Wire.Prompt(id, new Wire.Alchemy(workbench.energy, workbench.toolkitEnergy,
                 workbench.canRepeat, inputs, outputs, eligible));
@@ -1128,9 +1170,20 @@ public final class DungeonWorld implements AutoCloseable {
 
     /** Group votes authorize one party transfer; split floors resolve only their own occupants. */
     public void resolve(LevelWorldContext floor, Map<Integer, Wire.Action> actions, boolean combatRound) {
-        if (closed || partyLost || partyWon) return;
-        try (Authority.Scope world = authority.enter(); Authority.Scope mounted = mount(floor);
-             Authority.Scope travel = authority.travelWith(this::requestTravel);
+        resolve(floor, actions, combatRound, false);
+    }
+
+    /** A peaceful window can retain its tokens only if this resolution didn't enter combat. */
+    boolean resolve(LevelWorldContext floor, Map<Integer, Wire.Action> actions, boolean combatRound, boolean checkCombat) {
+        if (closed || finished()) return false;
+        try (Authority.Scope world = authority.enter(); Authority.Scope mounted = mount(floor)) {
+            resolveMounted(floor, actions, combatRound);
+            return checkCombat && !finished() && inCombat();
+        }
+    }
+
+    private void resolveMounted(LevelWorldContext floor, Map<Integer, Wire.Action> actions, boolean combatRound) {
+        try (Authority.Scope travel = authority.travelWith(this::requestTravel);
              Authority.Scope transit = authority.transitWith(this::requestTransit);
              Authority.Scope escape = RoomVault.captureEscape(this::requestVaultEscape)) {
             List<Player> pending = new ArrayList<>();
@@ -1201,7 +1254,9 @@ public final class DungeonWorld implements AutoCloseable {
                 } else {
                     simulate(next);
                 }
-                refreshVision(floor);
+                // The next actor, its effects, and movement reveal records all consume this
+                // boundary. Do not defer a real sight change until publication.
+                refreshVisionIfNeeded(floor, nextPlayer != null);
                 updateNotices();
                 if (partyTravel.containsKey(floor) || vaultEscapes.containsKey(floor)) break;
             }
@@ -1577,6 +1632,7 @@ public final class DungeonWorld implements AutoCloseable {
         Heap.Type heapType = heap == null ? null : heap.type;
         Item heapItem = heap == null ? null : heap.peek();
         int terrain = continuation == null ? Dungeon.level.map[cell] : 0;
+        long approachStart = selected instanceof HeroAction.PickUp && before != cell ? System.nanoTime() : 0;
         if (continuation == null) hero.act();
         else ((Authority.HeroAccess) hero).authorityContinueAction();
         if (teammate != null && teammate != player && hero.pos == cell && teammate.hero.pos == before) {
@@ -1586,9 +1642,10 @@ public final class DungeonWorld implements AutoCloseable {
         // don't resolve the click again, even when interacting moved the hero.
         if (hero.curAction == selected && hero.pos != before
                 && (!(selected instanceof HeroAction.Move) || hero.pos != cell)) {
-            if (continuation != null) continueAfterStep(player, continuation, beforeInterrupts);
+            long pickupApproachStart = hero.pos == cell ? approachStart : 0;
+            if (continuation != null) continueAfterStep(player, continuation, beforeInterrupts, pickupApproachStart);
             else if (heap == null || heap.type == heapType && heap.peek() == heapItem) {
-                continueAfterStep(player, new AutoAction(selected, cell, heap, terrain), beforeInterrupts);
+                continueAfterStep(player, new AutoAction(selected, cell, heap, terrain), beforeInterrupts, pickupApproachStart);
             }
         }
     }
@@ -2185,6 +2242,8 @@ public final class DungeonWorld implements AutoCloseable {
             com.shatteredpixel.shatteredpixeldungeon.ui.QuickSlotButton.lastTarget = null;
             unregisterForTravel(hero);
             for (Buff buff : hero.buffs()) unregisterForTravel(buff);
+            player.fog.statics.leaving(Dungeon.level, player.fov(), null);
+            Arrays.fill(player.fov(), false);
         }
         leave(player);
     }
@@ -2263,8 +2322,175 @@ public final class DungeonWorld implements AutoCloseable {
         return false;
     }
 
+    /** Exact, reusable inputs to vanilla Level.updateFieldOfView. A mob moving on an
+     * ordinary floor doesn't affect hero sight. Under mind vision or linked ally sight,
+     * those same moves (and births, deaths and hidden mimics) must be observed at once. */
+    private final class SightInputs {
+        private Level lastLevel;
+        private int[] terrain, values = new int[32];
+        private boolean[] blocking, discoverable;
+        private int size, used;
+        private boolean dirty;
+
+        private void add(int value) {
+            if (used == values.length) values = Arrays.copyOf(values, used * 2);
+            dirty |= value != values[used];
+            values[used++] = value;
+        }
+
+        boolean changed(LevelWorldContext floor) {
+            Level level = floor.level;
+            dirty = lastLevel != level;
+            used = 0;
+            if (dirty || terrain.length != level.length()) {
+                lastLevel = level;
+                blocking = level.losBlocking.clone();
+                terrain = level.map.clone();
+                discoverable = level.discoverable.clone();
+                dirty = true;
+            } else {
+                // Direct writes by vanilla actors/mod callbacks need no notification hook.
+                if (!Arrays.equals(terrain, level.map)) {
+                    System.arraycopy(level.map, 0, terrain, 0, terrain.length);
+                    dirty = true;
+                }
+                if (!Arrays.equals(blocking, level.losBlocking)) {
+                    System.arraycopy(level.losBlocking, 0, blocking, 0, blocking.length);
+                    dirty = true;
+                }
+                if (!Arrays.equals(discoverable, level.discoverable)) {
+                    System.arraycopy(level.discoverable, 0, discoverable, 0, discoverable.length);
+                    dirty = true;
+                }
+            }
+
+            boolean trackMobs = false, trackHeaps = false, smokeBlocks = false;
+            if (level instanceof MiningLevel) add(Blacksmith.Quest.Type());
+            add(floor.members.size());
+            for (Player player : floor.members) {
+                Hero hero = player.hero;
+                add(player.seat.id);
+                add(player.alive() ? hero.pos : -1);
+                if (!player.alive()) continue;
+                add(BuffHooks.view(hero));
+                add(hero.alignment.ordinal());
+                add(hero.subClass.ordinal());
+                add(hero.pointsInTalent(Talent.FARSIGHT));
+                add(hero.buff(Blindness.class) != null || hero.buff(Shadows.class) != null ? 1 : 0);
+                add(hero.buff(MagicalSight.class) != null ? 1 : 0);
+                int senses = hero.pointsInTalent(Talent.HEIGHTENED_SENSES);
+                add(senses);
+                trackMobs |= senses > 0;
+                boolean divine = hero.buff(DivineSense.DivineSenseTracker.class) != null;
+                add(divine ? hero.pointsInTalent(Talent.DIVINE_SENSE) : -1);
+                if (divine) add(hero.heroClass.ordinal());
+                trackMobs |= divine;
+                int eye = -1;
+                EyeOfNewt trinket = hero.belongings.getItem(EyeOfNewt.class);
+                if (trinket != null) {
+                    try (Authority.Scope member = authority.route(player)) { eye = trinket.buffedLvl(); }
+                }
+                add(eye);
+                trackMobs |= eye >= 0;
+                smokeBlocks |= hero.alignment != Char.Alignment.ALLY;
+                boolean awareness = hero.buff(Awareness.class) != null;
+                add(awareness ? 1 : 0);
+                trackHeaps |= awareness;
+
+                // These buffs can carry multiple independent positions/actor IDs.
+                if (hero.buff(MindVision.class) != null) {
+                    int distance = 1;
+                    for (MindVision b : hero.buffs(MindVision.class)) distance = Math.max(distance, b.distance);
+                    add(distance);
+                    trackMobs = true;
+                } else add(0);
+                trackMobs |= addMarkedCells(hero) || awareness;
+            }
+            if (trackHeaps) {
+                add(level.heaps.size);
+                for (Heap heap : level.heaps.values()) add(heap.pos);
+            }
+            Blob smoke = level.blobs.get(SmokeScreen.class);
+            if (smokeBlocks && smoke != null && smoke.volume > 0) {
+                for (int density : smoke.cur) add(density > 0 ? 1 : 0);
+            }
+            for (Mob mob : level.mobs) {
+                boolean linked = mob instanceof WandOfWarding.Ward || mob instanceof WandOfRegrowth.Lotus
+                        || mob instanceof SpiritHawk.HawkAlly || mob.buff(PowerOfMany.PowerBuff.class) != null;
+                if (linked) {
+                    trackMobs = true;
+                    add(mob.id());
+                    add(mob.buff(DivineSense.DivineSenseTracker.class) != null ? 1 : 0);
+                    if (mob.fieldOfView != null) for (boolean cell : mob.fieldOfView) add(cell ? 1 : 0);
+                }
+            }
+            if (trackMobs) for (Mob mob : level.mobs) {
+                add(mob.id());
+                add(mob.pos);
+                add(mob.isAlive() ? 1 : 0);
+                add(Char.hasProp(mob, Char.Property.OBJECT) || mob instanceof Mimic
+                        && mob.alignment == Char.Alignment.NEUTRAL && ((Mimic) mob).stealthy() ? 1 : 0);
+            }
+            dirty |= used != size;
+            size = used;
+            return dirty;
+        }
+
+        private boolean addMarkedCells(Hero hero) {
+            int start = used;
+            if (hero.buff(TalismanOfForesight.CharAwareness.class) != null) {
+                for (TalismanOfForesight.CharAwareness b : hero.buffs(TalismanOfForesight.CharAwareness.class)) {
+                    Actor actor = Actor.findById(b.charID);
+                    if (actor instanceof Char && ((Char) actor).isAlive() && !Char.hasProp((Char) actor, Char.Property.OBJECT)) {
+                        add(b.charID);
+                        add(((Char) actor).pos);
+                    }
+                }
+            }
+            add(-1);
+            if (hero.buff(TalismanOfForesight.HeapAwareness.class) != null) {
+                for (TalismanOfForesight.HeapAwareness b : hero.buffs(TalismanOfForesight.HeapAwareness.class)) {
+                    if (b.depth == Dungeon.depth && b.branch == Dungeon.branch) add(b.pos);
+                }
+            }
+            if (hero.buff(RevealedArea.class) != null) {
+                for (RevealedArea b : hero.buffs(RevealedArea.class)) {
+                    if (b.depth == Dungeon.depth && b.branch == Dungeon.branch) add(b.pos);
+                }
+            }
+            add(-1);
+            return used > start + 2;
+        }
+    }
+
     /** Recompute sight for the mounted floor, then update each seat's explored memory. */
     void refreshVision(LevelWorldContext floor) {
+        refreshVisionIfNeeded(floor, true);
+    }
+
+    private void refreshVisionIfNeeded(LevelWorldContext floor, boolean forced) {
+        // Sample even when forced, so subsequent automatic actors compare with the
+        // floor we actually observed, including arrivals, revivals and talent upgrades.
+        if (!sightInputs.changed(floor) && !forced) {
+            // Preserve native exploration side effects without raycasting: new drops
+            // become seen and e.g. Foresight can map tiles outside the shared FOV.
+            for (Heap heap : floor.level.heaps.values()) {
+                if (!heap.seen && floor.sharedVision[heap.pos]) heap.seen = true;
+            }
+            for (Player player : floor.members) {
+                Fog fog = player.fog;
+                for (int i = 0; i < fog.remembered.length; i++) {
+                    if (fog.remembered[i] == (byte) 255 && (fog.visited[i] || fog.mapped[i])) {
+                        fog.remembered[i] = (byte) WorldMirror.revealedTerrain(floor.level.map[i]);
+                    }
+                }
+            }
+            return;
+        }
+        observeFloor(floor);
+    }
+
+    private void observeFloor(LevelWorldContext floor) {
         Level level = floor.level;
         boolean[] shared = floor.sharedVision;
         if (shared == null) shared = floor.sharedVision = new boolean[level.length()];
@@ -2279,17 +2505,15 @@ public final class DungeonWorld implements AutoCloseable {
         }
         for (Player player : floor.members) {
             Fog fog = player.fog;
-            System.arraycopy(shared, 0, fog.fov, 0, shared.length);
-            for (int i = 0; i < shared.length; i++) {
-                if (shared[i]) fog.visited[i] = true;
-                if (shared[i] || (fog.mapped[i] || fog.visited[i]) && fog.remembered[i] == (byte) 255) {
-                    int tile = level.map[i];
-                    if (tile == Terrain.SECRET_DOOR) tile = Terrain.WALL;
-                    if (tile == Terrain.SECRET_TRAP) tile = Terrain.EMPTY;
-                    fog.remembered[i] = (byte) tile;
-                }
-            }
             try (Authority.Scope member = authority.route(player)) {
+                fog.statics.leaving(level, fog.fov, shared);
+                System.arraycopy(shared, 0, fog.fov, 0, shared.length);
+                for (int i = 0; i < shared.length; i++) {
+                    if (shared[i]) fog.visited[i] = true;
+                    if (shared[i] || (fog.mapped[i] || fog.visited[i]) && fog.remembered[i] == (byte) 255) {
+                        fog.remembered[i] = (byte) WorldMirror.revealedTerrain(level.map[i]);
+                    }
+                }
                 fog.statics.observe(player, level);
             }
         }
@@ -2300,7 +2524,74 @@ public final class DungeonWorld implements AutoCloseable {
         if (closed || player == null) throw new IllegalArgumentException("Unknown seat");
         try (Authority.Scope world = authority.enter(); Authority.Scope mounted = mount(player.floor);
              Authority.Scope member = authority.route(player)) {
-            return WorldMirror.capture(player, floorMembers(), player.fog.remembered, player.fog.statics);
+            prepareMirrorItemIds(player);
+            return mirrorMounted(player);
+        }
+    }
+
+    private WorldMirror mirrorMounted(Player player) {
+        return WorldMirror.capture(player, floorMembers(), player.fog.remembered, player.fog.statics,
+                player.fog.metadata, player.mirrorItemIds);
+    }
+
+    private static void prepareMirrorItemIds(Player player) {
+        int count = 0;
+        for (Item item : player.hero.belongings) addMirrorItemId(player, count++, itemId(player, item));
+        finishMirrorItemIds(player, count);
+    }
+
+    private static int itemId(Player player, Item item) {
+        Integer id = player.ids.get(item);
+        if (id == null) player.ids.put(item, id = player.nextItem++);
+        return id;
+    }
+
+    private static void addMirrorItemId(Player player, int index, int id) {
+        int[] ids = player.itemIdScratch;
+        if (index == ids.length) player.itemIdScratch = ids = Arrays.copyOf(ids, ids.length * 2);
+        ids[index] = id;
+    }
+
+    private static void finishMirrorItemIds(Player player, int count) {
+        int[] ids = player.itemIdScratch;
+        int[] old = player.mirrorItemIds;
+        if (old.length == count) {
+            int i = 0;
+            while (i < count && old[i] == ids[i]) i++;
+            if (i == count) return;
+        }
+        player.mirrorItemIds = Arrays.copyOf(ids, count);
+    }
+
+    static final class Publication {
+        final Wire.Snapshot snapshot;
+        final WorldMirror mirror;
+        final Wire.Prompt prompt;
+
+        Publication(Wire.Snapshot snapshot, WorldMirror mirror, Wire.Prompt prompt) {
+            this.snapshot = snapshot;
+            this.mirror = mirror;
+            this.prompt = prompt;
+        }
+    }
+
+    Publication publication(int seat, int revision, int round, boolean combat, int remainingMillis,
+                            Map<Integer, Wire.Decision> decisions, Map<Integer, Integer> waitRounds,
+                            Map<Integer, Wire.Action> actions, boolean captureMirror, int lastPromptId) {
+        Player player = players.get(seat);
+        if (closed || player == null) throw new IllegalArgumentException("Unknown seat");
+        try (Authority.Scope world = authority.enter(); Authority.Scope mounted = mount(player.floor);
+             Authority.Scope member = authority.route(player)) {
+            boolean prepareMirror = captureMirror || authority.hasPendingEffects(player);
+            Wire.Snapshot snapshot = snapshotMounted(player, revision, round, combat, remainingMillis, decisions, waitRounds,
+                    actions, prepareMirror);
+            if (!prepareMirror && authority.hasPendingEffects(player)) {
+                prepareMirrorItemIds(player);
+                prepareMirror = true;
+            }
+            WorldMirror mirror = prepareMirror ? mirrorMounted(player) : null;
+            int id = promptId(seat);
+            return new Publication(snapshot, mirror, id == lastPromptId ? null : promptMounted(player, id));
         }
     }
 
@@ -2311,74 +2602,85 @@ public final class DungeonWorld implements AutoCloseable {
         if (closed || player == null) throw new IllegalArgumentException("Unknown seat");
         try (Authority.Scope world = authority.enter(); Authority.Scope mounted = mount(player.floor);
              Authority.Scope member = authority.route(player)) {
-            Level level = Dungeon.level;
-            List<Wire.Entity> entities = new ArrayList<>();
-            for (Player other : floorMembers()) {
-                Hero hero = other.hero;
-                if (hero.pos >= 0 && hero.pos < level.length() && (player == other || other.alive() && player.fov()[hero.pos])) {
-                    entities.add(entity(other.seat.id, Wire.Kind.PLAYER, other.seat.name, hero));
-                }
-                Grave grave = other.grave;
-                if (grave != null && player.fov()[grave.cell]) {
-                    entities.add(new Wire.Entity(other.seat.id, Wire.Kind.TOMB, other.seat.name, grave.cell,
-                            0, 0, "", ItemSpriteSheet.TOMB));
-                }
-            }
-            List<Mob> mobs = new ArrayList<>(level.mobs);
-            mobs.sort(Comparator.comparingInt(Actor::id));
-            for (Mob mob : mobs) {
-                if (mob.isAlive() && mob.invisible <= 0 && player.fov()[mob.pos]
-                        && !RoomVisuals.hiddenMimic(mob)) {
-                    entities.add(new Wire.Entity(mob.id(), Wire.Kind.MOB, wireName(mob.name()), mob.pos,
-                            Math.max(0, mob.HP), Math.max(Math.max(0, mob.HP), mob.HT),
-                            spriteKey(mob), 0));
-                }
-            }
-            for (Heap heap : level.heaps.valueList()) {
-                if (!player.fov()[heap.pos] || heap.hidden || heap.peek() == null) continue;
-                String name = heap.type == Heap.Type.HEAP ? heap.peek().name() : heap.type.name().toLowerCase(java.util.Locale.ROOT).replace('_', ' ');
-                entities.add(new Wire.Entity(heap.pos + 1, Wire.Kind.HEAP, wireName(name), heap.pos,
-                        0, 0, heap.type.name(), heapImage(heap)));
-            }
-            List<Wire.Stack> inventory = new ArrayList<>();
-            for (Item item : player.hero.belongings) {
-                if (item.quantity() <= 0) continue;
-                int id = player.ids.computeIfAbsent(item, ignored -> player.nextItem++);
-                String content = ContentBundles.id(item);
-                if (inventory.size() < 256) inventory.add(new Wire.Stack(id, wireName(item.name()), item.quantity(),
-                        item.isEquipped(player.hero), content == null ? "" : content, nativeImage(item)));
-            }
-            player.ids.keySet().removeIf(item -> !player.hero.belongings.contains(item));
-            Wire.Stair stairs = partyWon || !player.alive() ? Wire.Stair.NONE : stair(player.hero);
-            byte[] visible = new byte[level.length()];
-            for (int i = 0; i < visible.length; i++) visible[i] = (byte) (player.fov()[i] ? 1 : 0);
-            List<Wire.Member> members = new ArrayList<>(players.size());
-            for (Player other : players.values()) {
-                Hero hero = other.hero;
-                boolean sameFloor = other.floor == player.floor;
-                int depth = other.floor == null ? Dungeon.depth : other.floor.depth;
-                int branch = other.floor == null ? Dungeon.branch : other.floor.branch;
-                List<Wire.Effect> effects = new ArrayList<>();
-                for (Buff buff : hero.buffs()) {
-                    int icon = buff.icon();
-                    if (icon >= 0 && icon < BuffIndicator.NONE && effects.size() < Wire.MAX_EFFECTS) {
-                        effects.add(new Wire.Effect(icon, wireName(buff.name())));
-                    }
-                }
-                effects.sort(Comparator.comparingInt((Wire.Effect effect) -> effect.icon).thenComparing(effect -> effect.name));
-                int hp = Math.max(0, hero.HP);
-                int cell = sameFloor ? Math.max(0, Math.min(hero.pos, level.length() - 1)) : -1;
-                Wire.Intent intent = sameFloor ? preview(player, other, actions.get(other.seat.id)) : null;
-                members.add(new Wire.Member(other.seat.id, other.seat.name, depth, branch, cell,
-                        hp, Math.max(hp, hero.HT), hero.lvl, other.seat.heroClass, hero.tier(), effects,
-                        decisions.getOrDefault(other.seat.id, Wire.Decision.OFFLINE), waitRounds.getOrDefault(other.seat.id, 0),
-                        other.seat.color, intent));
-            }
-            int theme = Math.min(4, (Dungeon.depth - 1) / 5);
-            return new Wire.Snapshot(revision, round, Dungeon.depth, Dungeon.branch, mode, stairs,
-                    level.width(), level.height(), combat, remainingMillis, player.fog.remembered.clone(), entities, inventory,
-                    theme, visible, members);
+            return snapshotMounted(player, revision, round, combat, remainingMillis, decisions, waitRounds, actions, false);
         }
+    }
+
+    private Wire.Snapshot snapshotMounted(Player player, int revision, int round, boolean combat, int remainingMillis,
+                                          Map<Integer, Wire.Decision> decisions, Map<Integer, Integer> waitRounds,
+                                          Map<Integer, Wire.Action> actions, boolean prepareMirror) {
+        Level level = Dungeon.level;
+        List<Wire.Entity> entities = new ArrayList<>();
+        for (Player other : floorMembers()) {
+            Hero hero = other.hero;
+            if (hero.pos >= 0 && hero.pos < level.length() && (player == other || other.alive() && player.fov()[hero.pos])) {
+                entities.add(entity(other.seat.id, Wire.Kind.PLAYER, other.seat.name, hero));
+            }
+            Grave grave = other.grave;
+            if (grave != null && player.fov()[grave.cell]) {
+                entities.add(new Wire.Entity(other.seat.id, Wire.Kind.TOMB, other.seat.name, grave.cell,
+                        0, 0, "", ItemSpriteSheet.TOMB));
+            }
+        }
+        List<Mob> mobs = new ArrayList<>(level.mobs);
+        mobs.sort(Comparator.comparingInt(Actor::id));
+        for (Mob mob : mobs) {
+            if (mob.isAlive() && mob.invisible <= 0 && player.fov()[mob.pos]
+                    && !RoomVisuals.hiddenMimic(mob)) {
+                entities.add(new Wire.Entity(mob.id(), Wire.Kind.MOB, wireName(mob.name()), mob.pos,
+                        Math.max(0, mob.HP), Math.max(Math.max(0, mob.HP), mob.HT),
+                        spriteKey(mob), 0));
+            }
+        }
+        for (Heap heap : level.heaps.valueList()) {
+            if (!player.fov()[heap.pos] || heap.hidden || heap.peek() == null) continue;
+            String name = heap.type == Heap.Type.HEAP ? heap.peek().name() : heap.type.name().toLowerCase(java.util.Locale.ROOT).replace('_', ' ');
+            entities.add(new Wire.Entity(heap.pos + 1, Wire.Kind.HEAP, wireName(name), heap.pos,
+                    0, 0, heap.type.name(), heapImage(heap)));
+        }
+        List<Wire.Stack> inventory = new ArrayList<>();
+        int mirrorCount = 0;
+        for (Item item : player.hero.belongings) {
+            int quantity = item.quantity();
+            if (quantity <= 0 && !prepareMirror) continue;
+            int id = itemId(player, item);
+            if (prepareMirror) addMirrorItemId(player, mirrorCount++, id);
+            if (quantity <= 0 || inventory.size() >= 256) continue;
+            String content = ContentBundles.id(item);
+            inventory.add(new Wire.Stack(id, wireName(item.name()), quantity,
+                    item.isEquipped(player.hero), content == null ? "" : content, nativeImage(item)));
+        }
+        if (prepareMirror) finishMirrorItemIds(player, mirrorCount);
+        player.ids.keySet().removeIf(item -> !player.hero.belongings.contains(item));
+        Wire.Stair stairs = partyWon || !player.alive() ? Wire.Stair.NONE : stair(player.hero);
+        byte[] visible = new byte[level.length()];
+        for (int i = 0; i < visible.length; i++) visible[i] = (byte) (player.fov()[i] ? 1 : 0);
+        List<Wire.Member> members = new ArrayList<>(players.size());
+        for (Player other : players.values()) {
+            Hero hero = other.hero;
+            boolean sameFloor = other.floor == player.floor;
+            int depth = other.floor == null ? Dungeon.depth : other.floor.depth;
+            int branch = other.floor == null ? Dungeon.branch : other.floor.branch;
+            List<Wire.Effect> effects = new ArrayList<>();
+            for (Buff buff : hero.buffs()) {
+                int icon = buff.icon();
+                if (icon >= 0 && icon < BuffIndicator.NONE && effects.size() < Wire.MAX_EFFECTS) {
+                    effects.add(new Wire.Effect(icon, wireName(buff.name())));
+                }
+            }
+            effects.sort(Comparator.comparingInt((Wire.Effect effect) -> effect.icon).thenComparing(effect -> effect.name));
+            int hp = Math.max(0, hero.HP);
+            int cell = sameFloor ? Math.max(0, Math.min(hero.pos, level.length() - 1)) : -1;
+            Wire.Intent intent = sameFloor ? preview(player, other, actions.get(other.seat.id)) : null;
+            members.add(new Wire.Member(other.seat.id, other.seat.name, depth, branch, cell,
+                    hp, Math.max(hp, hero.HT), hero.lvl, other.seat.heroClass, hero.tier(), effects,
+                    decisions.getOrDefault(other.seat.id, Wire.Decision.OFFLINE), waitRounds.getOrDefault(other.seat.id, 0),
+                    other.seat.color, intent));
+        }
+        int theme = Math.min(4, (Dungeon.depth - 1) / 5);
+        return new Wire.Snapshot(revision, round, Dungeon.depth, Dungeon.branch, mode, stairs,
+                level.width(), level.height(), combat, remainingMillis, player.fog.remembered.clone(), entities, inventory,
+                theme, visible, members);
     }
 
     private Wire.Intent preview(Player viewer, Player owner, Wire.Action action) {

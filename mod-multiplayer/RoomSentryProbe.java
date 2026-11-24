@@ -32,11 +32,15 @@ final class RoomSentryProbe {
             try (RoomClient teammate = connect(room, "Sentry teammate", 1)) {
                 pump(room, walker, teammate, teammate::joined);
                 walker.start();
-                pump(room, walker, teammate, () -> walker.snapshot().depth == 1 && teammate.snapshot().depth == 1);
+                pump(room, walker, teammate, () -> walker.snapshot() != null && teammate.snapshot() != null
+                        && walker.snapshot().depth == 1 && teammate.snapshot().depth == 1);
                 DungeonWorld world = (DungeonWorld) field(RoomServer.class, "world").get(room);
                 Fixture fixture = floor(world, walker.playerId(), teammate.playerId());
                 int revision = walker.snapshot().revision;
-                field(RoomServer.class, "dirty").setBoolean(room, true);
+                // The fixture changes native state outside RoomServer's normal action path.
+                var worldChanged = RoomServer.class.getDeclaredMethod("worldChanged");
+                worldChanged.setAccessible(true);
+                worldChanged.invoke(room);
                 pump(room, walker, teammate, () -> walker.snapshot().revision > revision && NativeSentryProbe.current(walker));
                 NativeSentryProbe replay = new NativeSentryProbe(walker);
                 replay.capture();

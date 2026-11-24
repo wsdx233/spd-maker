@@ -12,6 +12,14 @@ import com.shatteredpixel.shatteredpixeldungeon.levels.Level;
 import com.shatteredpixel.shatteredpixeldungeon.scenes.GameScene;
 import com.shatteredpixel.shatteredpixeldungeon.sprites.HeroSprite;
 import com.shatteredpixel.shatteredpixeldungeon.tiles.CustomTilemap;
+import com.shatteredpixel.shatteredpixeldungeon.tiles.DungeonTerrainTilemap;
+import com.shatteredpixel.shatteredpixeldungeon.tiles.DungeonWallsTilemap;
+import com.shatteredpixel.shatteredpixeldungeon.tiles.FogOfWar;
+import com.shatteredpixel.shatteredpixeldungeon.tiles.GridTileMap;
+import com.shatteredpixel.shatteredpixeldungeon.tiles.RaisedTerrainTilemap;
+import com.shatteredpixel.shatteredpixeldungeon.tiles.TerrainFeaturesTilemap;
+import com.shatteredpixel.shatteredpixeldungeon.tiles.WallBlockingTilemap;
+import com.shatteredpixel.shatteredpixeldungeon.tiles.WallOcclusionTilemap;
 import com.shatteredpixel.shatteredpixeldungeon.ui.StatusPane;
 import com.shatteredpixel.shatteredpixeldungeon.ui.MenuPane;
 import com.shatteredpixel.shatteredpixeldungeon.ui.InventoryPane;
@@ -25,6 +33,7 @@ import com.shatteredpixel.shatteredpixeldungeon.ui.ResumeIndicator;
 import com.watabou.noosa.ui.Component;
 import com.watabou.utils.RectF;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.List;
 import com.watabou.noosa.Gizmo;
 import com.watabou.noosa.Group;
@@ -34,6 +43,7 @@ import dev.spdmaker.bridge.NativePlay;
 import dev.spdmaker.bridge.ui.MenuAccess;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
@@ -56,6 +66,15 @@ abstract class NativeGameSceneMixin implements NativePlay.SceneAccess {
     @Shadow private ActionIndicator action;
     @Shadow private ResumeIndicator resume;
     @Shadow private ArrayList<Tilemap> customTilemaps;
+    @Shadow private DungeonTerrainTilemap tiles;
+    @Shadow private GridTileMap visualGrid;
+    @Shadow private WallOcclusionTilemap occlusion;
+    @Shadow private TerrainFeaturesTilemap terrainFeatures;
+    @Shadow private RaisedTerrainTilemap raisedTerrain;
+    @Shadow private DungeonWallsTilemap walls;
+    @Shadow private FogOfWar fog;
+    @Shadow private WallBlockingTilemap wallBlocking;
+    @Unique private final BitSet spdBridge$tileCells = new BitSet();
     @Shadow protected abstract void addMobSprite(Mob mob);
     @Shadow protected abstract void addHeapSprite(Heap heap);
     @Shadow protected abstract void addBlobSprite(Blob blob);
@@ -212,11 +231,36 @@ abstract class NativeGameSceneMixin implements NativePlay.SceneAccess {
         for (CustomTilemap tile : Dungeon.level.customWalls) addCustomWall(tile);
     }
 
-    @Override public void refreshMap() {
-        GameScene.updateMap();
-        GameScene.updateFog();
-        GameScene.sortMobSprites();
-        GameScene.updateItemDisplays = true;
+    @Override public void updateTerrainCells(BitSet cells) {
+        BitSet visual = spdBridge$tileCells;
+        visual.clear();
+        Level level = Dungeon.level;
+        int width = level.width();
+        for (int cell = cells.nextSetBit(0); cell >= 0; cell = cells.nextSetBit(cell + 1)) {
+            if (level.insideMap(cell)) {
+                visual.set(cell - width - 1, cell - width + 2);
+                visual.set(cell - 1, cell + 2);
+                visual.set(cell + width - 1, cell + width + 2);
+            } else visual.set(cell);
+        }
+        ((NativePlay.TileCells) tiles).roomUpdateTileCells(visual);
+        ((NativePlay.TileCells) occlusion).roomUpdateTileCells(visual);
+        ((NativePlay.TileCells) visualGrid).roomUpdateTileCells(visual);
+        ((NativePlay.TileCells) terrainFeatures).roomUpdateTileCells(visual);
+        ((NativePlay.TileCells) raisedTerrain).roomUpdateTileCells(visual);
+        ((NativePlay.TileCells) walls).roomUpdateTileCells(visual);
+        for (Tilemap custom : customTilemaps) {
+            for (int cell = cells.nextSetBit(0); cell >= 0; cell = cells.nextSetBit(cell + 1)) custom.updateMapCell(cell);
+        }
+    }
+
+    @Override public void updateFeatureCells(BitSet cells) {
+        ((NativePlay.TileCells) terrainFeatures).roomUpdateTileCells(cells);
+    }
+
+    @Override public void updateFogCells(BitSet cells) {
+        ((NativePlay.FogCells) fog).roomUpdateFogCells(cells);
+        ((NativePlay.WallCells) wallBlocking).roomUpdateWallCells(cells);
     }
 }
 

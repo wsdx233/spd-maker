@@ -33,7 +33,7 @@ import java.util.zip.Inflater;
  * DTO lists are immutable and detached from caller-owned list storage.</p>
  */
 public final class Wire {
-    public static final int VERSION = 27;
+    public static final int VERSION = 29;
     public static final int MAX_FRAME = 128 * 1024;
     public static final int CHUNK_SIZE = 32 * 1024;
     public static final int MAX_PACK = 8 * 1024 * 1024;
@@ -604,9 +604,9 @@ public final class Wire {
      * Server-to-client native object mirror. Base revision 0 denotes a full snapshot that
      * replaces the entire mirror. Otherwise apply only to the exact base revision on the
      * same depth and branch, replacing the segments with the given IDs and leaving the
-     * others unchanged. Endpoints enforce direction, baseline and full-snapshot completeness.
-     * The codec verifies framing, not Bundle contents. Use {@link MirrorSegment#inflate()}
-     * to enforce the advertised length before parsing an application-validated Bundle.
+     * others unchanged. Native state consists of the JSON sections in {@link MirrorSections}
+     * and {@link MirrorGrid} (5); effects (4) are transient and delta-only. Endpoints
+     * validate the complete retained baseline after bounded segment inflation.
      */
     public static final class Mirror implements Packet {
         public final int revision;

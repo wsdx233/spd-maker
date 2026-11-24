@@ -178,6 +178,7 @@
       "com/shatteredpixel/shatteredpixeldungeon/levels/RegularLevel",
       "com/shatteredpixel/shatteredpixeldungeon/levels/VaultLevel",
       "com/shatteredpixel/shatteredpixeldungeon/levels/features/Chasm",
+      "com/shatteredpixel/shatteredpixeldungeon/levels/features/HighGrass",
       "com/shatteredpixel/shatteredpixeldungeon/levels/painters/RegularPainter",
       "com/shatteredpixel/shatteredpixeldungeon/levels/rooms/connection/ConnectionRoom",
       "com/shatteredpixel/shatteredpixeldungeon/levels/rooms/special/ShopRoom",

@@ -21,6 +21,7 @@ import com.watabou.noosa.Scene;
 import com.watabou.noosa.audio.Sample;
 import com.watabou.noosa.particles.Emitter;
 import dev.spdmaker.bridge.NativePlay;
+import dev.spdmaker.mp.protocol.MirrorSections;
 import dev.spdmaker.mp.protocol.Wire;
 import org.json.JSONObject;
 
@@ -77,7 +78,12 @@ public final class NativeSentryProbe {
             mirror.install(first);
             effects.skipThrough(first.revision);
             GameScene scene = new GameScene();
-            NativePlay.SceneAccess access = (NativePlay.SceneAccess) scene;
+            NativePlay.SceneAccess access = proxy(NativePlay.SceneAccess.class, (object, method, args) -> {
+                switch (method.getName()) {
+                    case "updateTerrainCells": case "updateFeatureCells": case "updateFogCells": return null;
+                    default: return method.invoke(scene, args);
+                }
+            });
             Group mobs = new Group(), emitters = new Group(), beams = new Group();
             mobs.camera = Camera.main; // The real scene gives mob sprites an inherited camera for visibility checks.
             for (String layer : List.of("heaps", "statuses", "floorEmitters", "healthIndicators", "emoicons", "ripples")) {
@@ -179,7 +185,7 @@ public final class NativeSentryProbe {
 
     private static void reject(NativeMirror mirror, MirrorState state, NativePlay.SceneAccess scene, int id,
                                CorruptRoom corrupt) throws Exception {
-        JSONObject actors = new JSONObject(new String(state.section(MirrorState.ENTITIES), StandardCharsets.UTF_8));
+        JSONObject actors = new JSONObject(new String(state.section(MirrorSections.ENTITIES), StandardCharsets.UTF_8));
         for (int i = 0; i < actors.getJSONArray("mobs").length(); i++) {
             JSONObject mob = actors.getJSONArray("mobs").getJSONObject(i);
             if (mob.getInt("id") != id) continue;
@@ -190,7 +196,7 @@ public final class NativeSentryProbe {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (GZIPOutputStream zip = new GZIPOutputStream(bytes)) { zip.write(raw); }
         Wire.Mirror patch = new Wire.Mirror(state.revision + 1, state.revision, state.depth, state.branch,
-                List.of(new Wire.MirrorSegment(MirrorState.ENTITIES, raw.length, bytes.toByteArray())));
+                List.of(new Wire.MirrorSegment(MirrorSections.ENTITIES, raw.length, bytes.toByteArray())));
         MirrorState invalid = MirrorState.apply(state, patch);
         try {
             mirror.update(invalid, scene);

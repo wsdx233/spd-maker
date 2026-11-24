@@ -35,27 +35,26 @@ final class NativePartyMarkers extends Group {
         this.client = client;
         this.insets = insets;
         camera = PixelScene.uiCamera;
-        for (int i = 0; i < markers.length; i++) add(markers[i] = new Marker());
-        for (int i = 0; i < tombs.length; i++) add(tombs[i] = new TombMarker());
+        active = false; // Annotations track their native sprites and cameras in draw().
     }
 
     @Override public void draw() {
         Level level = Dungeon.level;
         Wire.Snapshot view = client.snapshot();
-        if (view == null || level == null || view.depth != Dungeon.depth || view.branch != Dungeon.branch
-                || view.width != level.width() || view.height != level.height() || !client.joined()) view = null;
+        if (view == null || !client.joined() || view.members.size() == 1 && view.members.get(0).hp > 0) return;
+        if (level == null || view.depth != Dungeon.depth || view.branch != Dungeon.branch
+                || view.width != level.width() || view.height != level.height()) return;
         if (view != tombView) bindTombs(view);
-        for (TombMarker tomb : tombs) tomb.place(view, level);
+        for (TombMarker tomb : tombs) if (tomb != null) tomb.place(view, level);
         int used = 0;
-        if (view != null) {
-            for (int i = 0; i < view.members.size(); i++) {
-                Wire.Member member = view.members.get(i);
-                if (member.id == client.playerId() || member.hp <= 0 || member.cell < 0 || member.cell >= level.length()) continue;
-                if (used == markers.length) break;
-                markers[used++].place(member, mirror.partySprite(member.id));
-            }
+        for (int i = 0; i < view.members.size(); i++) {
+            Wire.Member member = view.members.get(i);
+            if (member.id == client.playerId() || member.hp <= 0 || member.cell < 0 || member.cell >= level.length()) continue;
+            if (used == markers.length) break;
+            if (markers[used] == null) add(markers[used] = new Marker());
+            markers[used++].place(member, mirror.partySprite(member.id));
         }
-        while (used < markers.length) markers[used++].visible = false;
+        while (used < markers.length && markers[used] != null) markers[used++].visible = false;
         super.draw();
     }
 
@@ -69,13 +68,14 @@ final class NativePartyMarkers extends Group {
                 for (int j = 0; j < view.members.size(); j++) {
                     Wire.Member member = view.members.get(j);
                     if (member.id == entity.id) {
+                        if (tombs[used] == null) add(tombs[used] = new TombMarker());
                         tombs[used++].bind(entity, member);
                         break;
                     }
                 }
             }
         }
-        while (used < tombs.length) tombs[used++].entity = null;
+        while (used < tombs.length && tombs[used] != null) tombs[used++].entity = null;
     }
 
     private static final class TombMarker extends Group {
@@ -167,15 +167,23 @@ final class NativePartyMarkers extends Group {
             add(name);
         }
 
+        private void placeLabel(float x, float y) {
+            if (name.left() != x || name.top() != y) name.setPos(x, y);
+        }
+
         void place(Wire.Member member, HeroSprite sprite) {
             visible = true;
             if (last != member) {
-                String label = RoomScene.display(member.name, 10) + " Lv" + member.level;
-                if (!label.equals(name.text())) name.text(label);
-                int color = NativePartyOverlay.color(member);
-                name.hardlight(color);
-                arrow.hardlight(color);
-                ratio = member.maxHp == 0 ? 0 : (float) member.hp / member.maxHp;
+                if (last == null || last.level != member.level || !last.name.equals(member.name)) {
+                    name.text(RoomScene.display(member.name, 10) + " Lv" + member.level);
+                }
+                if (last == null || last.color != member.color) {
+                    int color = NativePartyOverlay.color(member);
+                    name.hardlight(color);
+                    arrow.hardlight(color);
+                }
+                float nextRatio = member.maxHp == 0 ? 0 : (float) member.hp / member.maxHp;
+                if (last == null || nextRatio != ratio) health.level(ratio = nextRatio);
                 for (int i = 0; i < icons.length; i++) {
                     int id = i < member.effects.size() ? member.effects.get(i).icon : BuffIndicator.NONE;
                     if (id >= 0 && id < BuffIndicator.NONE && id != iconIds[i]) icons[i].refresh(id);
@@ -195,9 +203,9 @@ final class NativePartyMarkers extends Group {
             arrow.visible = !overhead;
             health.visible = overhead;
             if (overhead) {
-                name.setPos(PixelScene.align(ui, x - name.width() / 2), PixelScene.align(ui, y - 10));
-                health.setPos(PixelScene.align(ui, x - 8), PixelScene.align(ui, y - 3));
-                health.level(ratio);
+                placeLabel(PixelScene.align(ui, x - name.width() / 2), PixelScene.align(ui, y - 10));
+                float hx = PixelScene.align(ui, x - 8), hy = PixelScene.align(ui, y - 3);
+                if (health.left() != hx || health.top() != hy) health.setPos(hx, hy);
             } else {
                 float dx = x - ui.width / 2, dy = y - ui.height / 2;
                 float edge = Math.max(Math.abs(dx) / Math.max(1, (right - left) / 2),
@@ -207,7 +215,7 @@ final class NativePartyMarkers extends Group {
                 arrow.x = arrowX - arrow.width() / 2;
                 arrow.y = arrowY - arrow.height() / 2;
                 arrow.angle = (float) Math.toDegrees(Math.atan2(dy, dx));
-                name.setPos(clamp(arrowX - name.width() / 2, insets.left + 2, ui.width - insets.right - name.width() - 2), arrowY + 6);
+                placeLabel(clamp(arrowX - name.width() / 2, insets.left + 2, ui.width - insets.right - name.width() - 2), arrowY + 6);
             }
             int count = Math.min(icons.length, member.effects.size());
             for (int i = 0; i < icons.length; i++) {

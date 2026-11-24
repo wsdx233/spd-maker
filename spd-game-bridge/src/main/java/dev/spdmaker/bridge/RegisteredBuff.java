@@ -315,7 +315,7 @@ public final class RegisteredBuff extends FlavourBuff implements ContentBundles.
         if (mirror) {
             roomName = bundle.getString(ContentBundles.ROOM_NAME);
             roomDescription = bundle.getString(ContentBundles.ROOM_DESCRIPTION);
-            roomArt = MirrorBundles.buffArt(MirrorBundles.payload(bundle).opt(MirrorBundles.ROOM_BUFF_ART));
+            roomArt = ((BundlePayload.Mirror) bundle).spdBridge$readBuffArt();
         } else {
             roomArt = null;
             roomName = roomDescription = null;

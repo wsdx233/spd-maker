@@ -100,7 +100,7 @@
     "NativeGhostOutfitWindowMixin", "NativeGhostWeaponButtonMixin", "NativeGhostArmorButtonMixin",
     "NativeHeroSelectSceneMixin", "NativeHeroSelectBackgroundMixin", "NativeHeroSelectConfirmMixin",
     "NativeHeroSelectInfoMixin", "NativeHeroSelectOptionsMixin", "NativeHeroSelectButtonMixin", "NativeHeroSelectExitMixin",
-    "RoomCellEffectsMixin", "RoomCharEffectsMixin", "RoomHeroEffectsMixin", "RoomLogMixin", "RoomMobEffectsMixin", "RoomSampleMixin", "NativeSpriteEffectsMixin",
+    "RoomCellEffectsMixin", "RoomHighGrassEffectsMixin", "RoomCharEffectsMixin", "RoomHeroEffectsMixin", "RoomLogMixin", "RoomMobEffectsMixin", "RoomSampleMixin", "NativeSpriteEffectsMixin",
     "RoomFlashingTrapEffectsMixin", "AuthorityRoomSurpriseMixin", "AuthorityRoomWoundMixin", "AuthorityRoomSpellSpriteMixin",
     "AuthorityRoomEmoMixin", "AuthorityRoomSceneVisualMixin", "AuthorityRoomFlareMixin", "AuthorityRoomShakeMixin", "AuthorityRoomCameraMixin",
     "WelcomeSceneMixin", "TitleSceneMixin", "TitleMenuButtonAccess",

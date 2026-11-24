@@ -1,21 +1,31 @@
 package dev.spdmaker.mp.client;
 
+import com.badlogic.gdx.utils.IntMap;
 import com.shatteredpixel.shatteredpixeldungeon.Dungeon;
 import com.shatteredpixel.shatteredpixeldungeon.QuickSlot;
 import com.shatteredpixel.shatteredpixeldungeon.actors.Actor;
 import com.shatteredpixel.shatteredpixeldungeon.actors.Char;
 import com.shatteredpixel.shatteredpixeldungeon.actors.blobs.Blob;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Barrier;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Degrade;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.EnhancedRings;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Buff;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Burning;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Frost;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Hunger;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Invisibility;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Levitation;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Light;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Paralysis;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Regeneration;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.ScrollEmpower;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.TimeStasis;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Belongings;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Hero;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.HeroClass;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.HeroSubClass;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.abilities.ArmorAbility;
+import com.shatteredpixel.shatteredpixeldungeon.actors.hero.abilities.mage.WildMagic;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.spells.ClericSpell;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.spells.DivineIntervention;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.spells.GuidingLight;
@@ -23,6 +33,8 @@ import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Mob;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.CrystalGuardian;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.CrystalSpire;
 import com.shatteredpixel.shatteredpixeldungeon.effects.TargetedCell;
+import com.shatteredpixel.shatteredpixeldungeon.items.Dewdrop;
+import com.shatteredpixel.shatteredpixeldungeon.items.Generator;
 import com.shatteredpixel.shatteredpixeldungeon.items.Heap;
 import com.shatteredpixel.shatteredpixeldungeon.items.Item;
 import com.shatteredpixel.shatteredpixeldungeon.items.KindOfWeapon;
@@ -31,11 +43,14 @@ import com.shatteredpixel.shatteredpixeldungeon.items.armor.Armor;
 import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.Artifact;
 import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.CloakOfShadows;
 import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.DriedRose;
+import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.TimekeepersHourglass;
 import com.shatteredpixel.shatteredpixeldungeon.items.bags.Bag;
 import com.shatteredpixel.shatteredpixeldungeon.items.bombs.Bomb;
 import com.shatteredpixel.shatteredpixeldungeon.items.potions.Potion;
+import com.shatteredpixel.shatteredpixeldungeon.items.quest.EscapeCrystal;
 import com.shatteredpixel.shatteredpixeldungeon.items.rings.Ring;
 import com.shatteredpixel.shatteredpixeldungeon.items.scrolls.Scroll;
+import com.shatteredpixel.shatteredpixeldungeon.items.wands.WandOfMagicMissile;
 import com.shatteredpixel.shatteredpixeldungeon.items.weapon.Weapon;
 import com.shatteredpixel.shatteredpixeldungeon.items.weapon.enchantments.Blocking;
 import com.shatteredpixel.shatteredpixeldungeon.items.weapon.melee.MeleeWeapon;
@@ -59,6 +74,7 @@ import com.shatteredpixel.shatteredpixeldungeon.ui.BossHealthBar;
 import com.shatteredpixel.shatteredpixeldungeon.ui.BuffIndicator;
 import com.watabou.noosa.Game;
 import com.watabou.noosa.Gizmo;
+import com.watabou.noosa.Image;
 import com.watabou.utils.Bundlable;
 import com.watabou.utils.Bundle;
 import com.watabou.utils.Reflection;
@@ -74,6 +90,7 @@ import dev.spdmaker.bridge.MirrorMapArt;
 import dev.spdmaker.bridge.MirrorTerrain;
 import dev.spdmaker.bridge.NativePlay;
 import dev.spdmaker.bridge.RegisteredBlob;
+import dev.spdmaker.bridge.RegisteredBuff;
 import dev.spdmaker.bridge.RegisteredPlant;
 import dev.spdmaker.bridge.RegisteredTrap;
 import dev.spdmaker.bridge.RegisteredLevel;
@@ -83,6 +100,8 @@ import dev.spdmaker.bridge.RoomEffects.SpritePresentation;
 import dev.spdmaker.bridge.RoomMusic;
 import dev.spdmaker.bridge.RoomVisuals;
 import dev.spdmaker.bridge.SentryPresentation;
+import dev.spdmaker.mp.protocol.MirrorGrid;
+import dev.spdmaker.mp.protocol.MirrorSections;
 import dev.spdmaker.mp.protocol.Wire;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -110,8 +129,8 @@ import java.util.function.Supplier;
 final class NativeMirror {
     private static final String GAME_PACKAGE = "com.shatteredpixel.shatteredpixeldungeon.";
     private static final String TYPE = "__className";
-    private static final int MAX_SIDE = 160;
-    private static final int MAX_CELLS = 16_384;
+    private static final int MAX_SIDE = MirrorGrid.MAX_SIDE;
+    private static final int MAX_CELLS = MirrorGrid.MAX_CELLS;
     private static final int MAX_DEPTH = 32;
     private static final int MAX_NODES = 250_000;
     private static final int MAX_ITEMS = 256;
@@ -135,15 +154,28 @@ final class NativeMirror {
     private MirrorState installed;
     private Level level;
     private MapData geometry;
-    private byte[] parsedMapBytes;
-    private MapData parsedMap;
+    private Snapshot validated;
+    private final BitSet terrainDirty = new BitSet(), fogDirty = new BitSet(), featureDirty = new BitSet();
     private final IdentityHashMap<Item, Integer> itemIds = new IdentityHashMap<>();
     private Map<Integer, Saved<Item>> inventory = new HashMap<>();
-    private Map<Integer, Saved<Mob>> mobs = new LinkedHashMap<>();
-    private Map<Integer, Saved<Heap>> heaps = new LinkedHashMap<>();
+    private IntMap<Saved<Mob>> mobs = new IntMap<>(), spareMobs = new IntMap<>();
+    private IntMap<Saved<Heap>> heaps = new IntMap<>(), spareHeaps = new IntMap<>();
+    private final IntMap<Saved<Plant>> plants = new IntMap<>();
+    private final IntMap<Saved<Trap>> traps = new IntMap<>();
+    private final BitSet missingFeatures = new BitSet();
+    private final IntMap<Char> projected = new IntMap<>();
     private final Map<Integer, Ally> allies = new LinkedHashMap<>();
     private List<AllyData> allyData = List.of();
     private JSONObject lastEntities;
+    private HeroData lastHero;
+    private InventoryData lastInventory;
+    private JSONObject lastJournal;
+    private Buff[] savedBuffs;
+    private Set<Buff> attachedBuffs;
+    private int buffRevision;
+    private final List<BuffStatus> heroHud = new ArrayList<>();
+    private final Image buffTint = new Image();
+    private final Item[] placeholders = new Item[QuickSlot.SIZE];
     private int heroId;
     private int bossId;
     private boolean bossBleeding;
@@ -152,7 +184,7 @@ final class NativeMirror {
     int itemId(Item item) { return itemIds.getOrDefault(item, 0); }
     boolean hasItem(int id) { return inventory.containsKey(id); }
 
-    int[] vaultLocks() { return geometry.vaultLocks; }
+    int[] vaultLocks() { return geometry.meta.vaultLocks; }
 
     Char actor(int id) {
         if (id <= 0 || installed == null) return null;
@@ -174,41 +206,30 @@ final class NativeMirror {
     }
 
     boolean requiresScene(MirrorState state) throws IOException {
-        MapData next = map(state);
+        MapData next = snapshot(state).map;
         return installed == null || installed.depth != state.depth || installed.branch != state.branch
-                || next.width != geometry.width || next.height != geometry.height || !next.type.equals(geometry.type)
-                || next.variance != geometry.variance || next.theme != geometry.theme
-                || !Objects.equals(next.tiles, geometry.tiles) || !Objects.equals(next.water, geometry.water);
+                || next.width != geometry.width || next.height != geometry.height || !next.meta.type.equals(geometry.meta.type)
+                || next.meta.variance != geometry.meta.variance || next.meta.theme != geometry.meta.theme
+                || !Objects.equals(next.meta.tiles, geometry.meta.tiles) || !Objects.equals(next.meta.water, geometry.meta.water);
     }
 
     InterlevelScene.Mode arrivalMode(MirrorState state) throws IOException {
-        try {
-            String mode = json(state.section(MirrorState.HERO)).getString("arrival");
-            switch (mode) {
-                case "ASCEND": case "DESCEND": case "FALL": case "RETURN":
-                    return InterlevelScene.Mode.valueOf(mode);
-                default: throw invalid("unknown floor arrival kind");
-            }
-        } catch (JSONException failure) {
-            throw new IOException("Missing native floor arrival kind", failure);
-        }
+        InterlevelScene.Mode arrival = snapshot(state).hero.data.arrival;
+        if (arrival == InterlevelScene.Mode.NONE) throw invalid("unknown floor arrival kind");
+        return arrival;
     }
 
     void install(MirrorState state) throws IOException {
-        MapData map = map(state);
-        Check check = new Check(map);
+        Snapshot snapshot = snapshot(state);
+        MapData map = snapshot.map;
         try {
-            check.map();
-            HeroData self = check.hero(json(state.section(MirrorState.HERO)));
-            EntityData actors = check.entities(json(state.section(MirrorState.ENTITIES)));
-            check.seat(self, actors);
             BossHealthBar.assignBoss(null);
             playing = null;
-            try (MirrorBundles scope = check.scope()) {
-                Level next = map.theme == null ? LEVELS.get(map.type).get()
-                        : RegisteredLevel.mirror(map.theme, map.tiles, map.water);
-                next.version = map.version;
-                next.feeling = map.feeling;
+            try (MirrorBundles scope = snapshot.scope()) {
+                Level next = map.meta.theme == null ? LEVELS.get(map.meta.type).get()
+                        : RegisteredLevel.mirror(map.meta.theme, map.meta.tiles, map.meta.water);
+                next.version = map.meta.version;
+                next.feeling = map.meta.feeling;
                 next.setSize(map.width, map.height);
                 next.transitions = new ArrayList<>();
                 next.customTiles = new ArrayList<>();
@@ -225,20 +246,27 @@ final class NativeMirror {
                 Dungeon.droppedItems = new SparseArray<>();
                 Dungeon.level = next;
                 Dungeon.hero = new Hero();
-                NativePlay.varianceSeed(map.variance);
+                NativePlay.varianceSeed(map.meta.variance);
                 TargetedCell.cells.clear();
                 itemIds.clear();
                 inventory.clear();
                 mobs.clear();
                 heaps.clear();
+                plants.clear();
+                traps.clear();
                 allies.clear();
                 lastEntities = null;
+                lastHero = null; // A fresh floor/run must install globals even for identical records.
+                lastInventory = null;
+                lastJournal = null;
                 level = next;
-                applyMap(map, true);
+                applyMap(map, true, true, 7);
                 level.buildFlagMaps();
                 level.cleanWalls();
-                applyHero(self, scope);
-                applyEntities(actors, null, null, false, false);
+                applyHero(snapshot, scope);
+                applyHeaps(snapshot.heaps.data, null, null);
+                applyFeatures(snapshot.features.data, null, true, true, null);
+                applyEntities(snapshot.entities.data, null, null, false);
                 level.buildFlagMaps();
                 level.cleanWalls();
             }
@@ -258,23 +286,25 @@ final class NativeMirror {
 
     Frame frame(MirrorState state) throws IOException {
         if (requiresScene(state) || Dungeon.level != level) throw invalid("floor changed during update");
-        return new Frame(state, map(state));
+        return new Frame(snapshot(state));
     }
 
     final class Frame {
         final MirrorState state;
         private final MapData map;
-        private final Check check;
-        private EntityData entities;
+        private final Snapshot snapshot;
+        private final EntityData entities;
         private boolean geometryApplied;
-        private boolean featuresStaged, blobsStaged;
-        private Map<Integer, Saved<Mob>> entering;
+        private boolean heapsStaged, plantsStaged, trapsStaged, blobsStaged;
+        private BitSet revealed;
+        private IntMap<Saved<Mob>> entering;
 
-        Frame(MirrorState state, MapData map) {
-            this.state = state;
-            this.map = map;
-            this.check = new Check(map);
-            geometryApplied = !state.changed(installed, MirrorState.MAP);
+        Frame(Snapshot snapshot) {
+            this.snapshot = snapshot;
+            state = snapshot.state;
+            map = snapshot.map;
+            entities = state.changed(installed, MirrorSections.ENTITIES) ? snapshot.entities.data : null;
+            geometryApplied = map == geometry;
         }
 
         boolean[] nextFov() { return geometryApplied ? null : map.fov; }
@@ -284,20 +314,9 @@ final class NativeMirror {
             return arrival == null ? NativeMirror.this.actor(id) : arrival.object;
         }
 
-        private EntityData entities() throws IOException, JSONException {
-            if (entities == null) {
-                entities = check.entities(json(state.section(MirrorState.ENTITIES)));
-                if (entities.actorIds.contains(heroId) || entities.reveal != null && entities.reveal.actorIds.contains(heroId)) {
-                    throw invalid("duplicate seat actor ID");
-                }
-            }
-            return entities;
-        }
-
         private void geometry(NativePlay.SceneAccess scene) throws IOException, JSONException {
             if (!geometryApplied) {
-                check.map();
-                try (MirrorBundles scope = check.scope()) {
+                try (MirrorBundles scope = snapshot.metadata.scope()) {
                     updateGeometry(map, scene);
                 }
                 geometryApplied = true;
@@ -308,22 +327,22 @@ final class NativeMirror {
             if (geometryApplied) return;
             boolean[] oldFov = geometry.fov;
             geometry(scene);
-            try (MirrorBundles scope = check.scope()) {
+            try (MirrorBundles scope = snapshot.entities.scope()) {
                 if (step != null) {
                     BitSet cells = (BitSet) step.cells.clone();
                     // This may be a coalesced client frame; don't overwrite records we already saw.
                     for (int cell = cells.nextSetBit(0); cell >= 0; cell = cells.nextSetBit(cell + 1)) {
                         if (oldFov[cell]) cells.clear(cell);
                     }
-                    Map<Integer, Saved<Heap>> next = new LinkedHashMap<>(heaps);
-                    next.keySet().removeIf(cells::get);
-                    for (Map.Entry<Integer, Saved<Heap>> entry : records(step.heaps, "pos", Heap.class, heaps).entrySet()) {
-                        if (cells.get(entry.getKey())) next.put(entry.getKey(), entry.getValue());
+                    revealed = cells;
+                    if (!cells.isEmpty()) {
+                        applyHeaps(step.heaps, scene, cells);
+                        heapsStaged = true;
                     }
-                    applyHeaps(next, scene);
-                    revealFeatures(level.plants, step.plants, cells, Plant.class);
-                    featuresStaged = !cells.isEmpty();
-                    revealFeatures(level.traps, step.traps, cells, Trap.class);
+                    featureDirty.clear();
+                    plantsStaged = updateFeatures(level.plants, plants, step.features.plants, cells, Plant.class);
+                    trapsStaged = updateFeatures(level.traps, traps, step.features.traps, cells, Trap.class);
+                    refreshFeatures(scene);
                     for (int i = 0; i < step.mobs.length(); i++) {
                         JSONObject record = step.mobs.getJSONObject(i);
                         int id = record.getInt("id");
@@ -346,14 +365,14 @@ final class NativeMirror {
         }
 
         private void enter(int id, Saved<Mob> actor) {
-            if (entering == null) entering = new HashMap<>();
+            if (entering == null) entering = new IntMap<>();
             entering.put(id, actor);
         }
         Char beginMotion(RoomEffects.Event cue, NativePlay.SceneAccess scene) throws IOException {
             try {
                 Char actor = actor(cue.actor);
                 if (!geometryApplied) {
-                    EntityData incoming = state.changed(installed, MirrorState.ENTITIES) ? entities() : null;
+                    EntityData incoming = entities;
                     RevealData step = incoming == null ? null : incoming.reveal;
                     if (step != null && step.matches(cue) && (actor instanceof Hero || incoming.hasAlly(cue.actor))) {
                         reveal(step, scene);
@@ -361,14 +380,14 @@ final class NativeMirror {
                         reveal(null, scene);
                     }
                 }
-                if (actor != null || !state.changed(installed, MirrorState.ENTITIES)) return actor;
+                if (actor != null || entities == null) return actor;
                 // Only materialize the arriving actor. HP comes from the motion cue, not the final frame.
-                EntityData incoming = entities();
+                EntityData incoming = entities;
                 for (int i = 0; i < incoming.mobs.length(); i++) {
                     JSONObject record = incoming.mobs.getJSONObject(i);
                     if (record.getInt("id") != cue.actor) continue;
                     Mob mob;
-                    try (MirrorBundles scope = check.scope()) {
+                    try (MirrorBundles scope = snapshot.entities.scope()) {
                         mob = load(record, Mob.class);
                     }
                     Saved<Mob> saved = new Saved<>(record, mob);
@@ -407,19 +426,36 @@ final class NativeMirror {
     void commit(Frame frame, NativePlay.SceneAccess scene, NativeEffects effects) throws IOException {
         MirrorState state = frame.state;
         MapData map = frame.map;
-        boolean changedHero = state.changed(installed, MirrorState.HERO);
-        boolean changedEntities = state.changed(installed, MirrorState.ENTITIES);
-        Check check = frame.check;
+        Snapshot snapshot = frame.snapshot;
+        boolean heroChanged = snapshot.heroChanged(lastHero, lastInventory, lastJournal);
+        boolean changedEntities = frame.entities != null;
         try {
-            HeroData self = changedHero ? check.hero(json(state.section(MirrorState.HERO))) : null;
-            EntityData actors = changedEntities ? frame.entities() : null;
-            check.seat(self, actors);
+            EntityData actors = frame.entities;
             frame.geometry(scene);
-            try (MirrorBundles scope = check.scope()) {
-                if (self != null) applyHero(self, scope);
-                if (actors != null) {
-                    frame.commitArrivals(actors);
-                    applyEntities(actors, scene, effects, frame.featuresStaged, frame.blobsStaged);
+            if (heroChanged) {
+                try (MirrorBundles scope = snapshot.heroScope()) { applyHero(snapshot, scope); }
+            }
+            boolean changedHeaps = state.changed(installed, MirrorSections.HEAPS);
+            if (frame.heapsStaged || changedHeaps) {
+                try (MirrorBundles scope = snapshot.heaps.scope()) {
+                    applyHeaps(snapshot.heaps.data, scene, changedHeaps ? null : frame.revealed);
+                }
+            }
+            boolean changedFeatures = state.changed(installed, MirrorSections.FEATURES);
+            if (frame.plantsStaged || frame.trapsStaged || changedFeatures) {
+                FeatureData next = snapshot.features.data;
+                // Staging can replace a retained final record with its pre-impact version.
+                try (MirrorBundles scope = snapshot.features.scope()) {
+                    applyFeatures(next, scene, frame.plantsStaged || changedFeatures, frame.trapsStaged || changedFeatures,
+                            changedFeatures ? null : frame.revealed);
+                }
+            }
+            if (actors != null || frame.blobsStaged) {
+                try (MirrorBundles scope = snapshot.entities.scope()) {
+                    if (actors != null) {
+                        frame.commitArrivals(actors);
+                        applyEntities(actors, scene, effects, frame.blobsStaged);
+                    } else applyBlobs(snapshot.entities.data.blobs, scene);
                 }
             }
             syncAllies(scene); // The initial floor is installed before a GameScene exists.
@@ -430,13 +466,12 @@ final class NativeMirror {
                 BossHealthBar.assignBoss(boss.object);
                 BossHealthBar.bleed(bossBleeding);
             }
-            if (map.music != playing) {
-                map.music.play();
-                playing = map.music;
+            if (map.meta.music != playing) {
+                map.meta.music.play();
+                playing = map.meta.music;
             }
-            if (state.changed(installed, MirrorState.MAP) || changedEntities) GameScene.afterObserve();
-            if (changedHero || changedEntities) GameScene.sortMobSprites();
-            if (changedHero) GameScene.updateItemDisplays = true;
+            if (map != geometry || changedEntities) GameScene.afterObserve();
+            if (heroChanged || changedEntities) GameScene.sortMobSprites();
             geometry = map;
             installed = state;
             projectActors();
@@ -448,27 +483,29 @@ final class NativeMirror {
     }
 
     private void updateGeometry(MapData map, NativePlay.SceneAccess scene) throws JSONException, IOException {
-        boolean changedCustom = !equalLayers(geometry.raw, map.raw);
-        BitSet terrainDirty = new BitSet();
-        BitSet fogDirty = new BitSet();
-        for (int i = 0; i < map.cells; i++) {
+        boolean metadataChanged = geometry.meta != map.meta;
+        int changedCustom = metadataChanged ? changedLayers(geometry.meta.raw, map.meta.raw) : 0;
+        boolean changedTransitions = metadataChanged && changedRecords(geometry.meta.raw, map.meta.raw, "transitions");
+        terrainDirty.clear();
+        fogDirty.clear();
+        for (int i = 0; geometry.grid != map.grid && i < map.cells; i++) {
             if (geometry.terrain[i] != map.terrain[i]) terrainDirty.set(i);
             if (geometry.fov[i] != map.fov[i] || geometry.visited[i] != map.visited[i]
                     || geometry.mapped[i] != map.mapped[i]) fogDirty.set(i);
         }
-        applyMap(map, changedCustom);
+        applyMap(map, geometry.grid != map.grid, changedTransitions, changedCustom);
         for (int cell = terrainDirty.nextSetBit(0); cell >= 0; cell = terrainDirty.nextSetBit(cell + 1)) {
             if (level.insideMap(cell)) level.updateCellFlags(cell);
             updateDiscoverable(cell);
-        }
-        if (changedCustom) {
-            scene.rebuildCustomTiles();
-            GameScene.updateMap();
-        } else {
-            for (int cell = terrainDirty.nextSetBit(0); cell >= 0; cell = terrainDirty.nextSetBit(cell + 1)) {
-                GameScene.updateMap(cell);
+            int x = cell % map.width, y = cell / map.width;
+            for (int row = Math.max(0, y - 1); row <= Math.min(map.height - 1, y + 1); row++) {
+                fogDirty.set(row * map.width + Math.max(0, x - 1), row * map.width + Math.min(map.width, x + 2));
             }
-            if (!fogDirty.isEmpty()) refreshFog(fogDirty, map.width);
+        }
+        if (scene != null) {
+            if (changedCustom != 0) scene.rebuildCustomTiles();
+            if (!terrainDirty.isEmpty()) scene.updateTerrainCells(terrainDirty);
+            if (!fogDirty.isEmpty()) scene.updateFogCells(fogDirty);
         }
     }
 
@@ -487,24 +524,17 @@ final class NativeMirror {
 
     private void projectActors() { projectActors(null); }
 
-    private void projectActors(Map<Integer, Saved<Mob>> entering) {
-        Map<Integer, Char> actors = new HashMap<>();
-        if (Dungeon.hero.isAlive()) actors.put(heroId, Dungeon.hero);
-        for (Map.Entry<Integer, Saved<Mob>> entry : mobs.entrySet()) {
-            Mob mob = entry.getValue().object;
-            if (mob.isAlive() && level.heroFOV[mob.pos]) actors.put(entry.getKey(), mob);
-        }
+    private void projectActors(IntMap<Saved<Mob>> entering) {
+        projected.clear();
+        projected.put(heroId, Dungeon.hero);
+        for (IntMap.Entry<Saved<Mob>> entry : mobs) projected.put(entry.key, entry.value.object);
         if (entering != null) {
-            for (Map.Entry<Integer, Saved<Mob>> entry : entering.entrySet()) {
-                Mob mob = entry.getValue().object;
-                if (mob.isAlive() && level.heroFOV[mob.pos]) actors.put(entry.getKey(), mob);
-            }
+            for (IntMap.Entry<Saved<Mob>> entry : entering) projected.put(entry.key, entry.value.object);
         }
         for (Map.Entry<Integer, Ally> entry : allies.entrySet()) {
-            Hero hero = entry.getValue().hero;
-            if (hero.isAlive() && level.heroFOV[hero.pos]) actors.put(entry.getKey(), hero);
+            projected.put(entry.getKey(), entry.getValue().hero);
         }
-        NativePlay.projectActors(actors);
+        NativePlay.projectActors(projected);
     }
 
     private void updateDiscoverable(int changed) {
@@ -519,29 +549,17 @@ final class NativeMirror {
                     break;
                 }
             }
+            if (level.discoverable[cell] != visible) fogDirty.set(cell);
             level.discoverable[cell] = visible;
         }
     }
 
-    private static void refreshFog(BitSet dirty, int width) {
-        int left = width, right = 0, top = dirty.nextSetBit(0) / width, bottom = top;
-        for (int cell = dirty.nextSetBit(0); cell >= 0; cell = dirty.nextSetBit(cell + 1)) {
-            left = Math.min(left, cell % width);
-            right = Math.max(right, cell % width);
-            bottom = cell / width;
-        }
-        GameScene.updateFog(left, top, right - left + 1, bottom - top + 1);
-    }
-
     /** Refresh the vanilla bag while AlchemyScene is open. No floor view lives in that scene. */
-    void updateAlchemyInventory(MirrorState state, MirrorState previous) throws IOException {
-        if (!state.changed(previous, MirrorState.HERO)) return;
-        try {
-            Check check = new Check(map(state));
-            HeroData self = check.hero(json(state.section(MirrorState.HERO)));
-            try (MirrorBundles scope = check.scope()) {
-                applyHero(self, scope);
-            }
+    void updateAlchemyInventory(MirrorState state) throws IOException {
+        Snapshot snapshot = snapshot(state);
+        if (!snapshot.heroChanged(lastHero, lastInventory, lastJournal)) return;
+        try (MirrorBundles scope = snapshot.heroScope()) {
+            applyHero(snapshot, scope);
         } catch (IOException failure) {
             throw failure;
         } catch (Exception failure) {
@@ -549,44 +567,143 @@ final class NativeMirror {
         }
     }
 
-    private MapData map(MirrorState state) throws IOException {
-        byte[] bytes = state.section(MirrorState.MAP);
-        if (state.depth < 1 || state.depth > FloorSpec.MAX_DEPTH || state.branch < 0 || state.branch > FloorSpec.MAX_BRANCH) {
-            throw invalid("floor identifier");
+    private Snapshot snapshot(MirrorState state) throws IOException {
+        if (validated != null && validated.state == state) return validated;
+        try {
+            Snapshot candidate = new Snapshot(state, validated);
+            validated = candidate; // All parts, budgets and cross-part constraints passed.
+            return candidate;
+        } catch (JSONException failure) {
+            throw new IOException("Invalid native room snapshot", failure);
         }
-        if (parsedMapBytes != bytes) {
-            try {
-                parsedMap = new MapData(json(bytes));
-                parsedMapBytes = bytes;
-            } catch (JSONException failure) {
-                throw new IOException("Invalid native map", failure);
-            }
-        }
-        return parsedMap;
     }
 
-    private void applyMap(MapData map, boolean custom) throws JSONException, IOException {
-        int[] render = MirrorTerrain.get(level);
-        if (render == null) MirrorTerrain.install(level, map.terrain.clone());
-        else System.arraycopy(map.terrain, 0, render, 0, map.cells);
-        for (int i = 0; i < map.cells; i++) {
-            // Native simulation helpers expect Terrain.flags to be indexable and unseen cells to be solid.
-            level.map[i] = map.terrain[i] == MirrorTerrain.UNKNOWN ? Terrain.WALL : map.terrain[i];
+    private static final class Part<T> {
+        final T data;
+        final int nodes;
+        final MirrorBundles.Approval approval;
+
+        Part(T data, Check check) {
+            this.data = data;
+            nodes = check.nodes;
+            approval = new MirrorBundles.Approval(check.types, check.references);
         }
-        System.arraycopy(map.visited, 0, level.visited, 0, map.cells);
-        System.arraycopy(map.mapped, 0, level.mapped, 0, map.cells);
-        System.arraycopy(map.fov, 0, level.heroFOV, 0, map.cells);
-        level.locked = map.locked;
-        level.feeling = map.feeling;
-        level.viewDistance = map.distance;
+
+        MirrorBundles scope() { return new MirrorBundles(approval); }
+    }
+
+    private static final class Snapshot {
+        final MirrorState state;
+        final MapData map;
+        final Part<MapMetadata> metadata;
+        final Part<HeroData> hero;
+        final Part<InventoryData> inventory;
+        final Part<JSONObject> journal;
+        final Part<EntityData> entities;
+        final Part<HeapData> heaps;
+        final Part<FeatureData> features;
+        private int remaining;
+
+        Snapshot(MirrorState state, Snapshot previous) throws IOException, JSONException {
+            this.state = state;
+            if (state.depth < 1 || state.depth > FloorSpec.MAX_DEPTH || state.branch < 0 || state.branch > FloorSpec.MAX_BRANCH) {
+                throw invalid("floor identifier");
+            }
+            MirrorState old = previous == null ? null : previous.state;
+            MapData oldMap = previous == null ? null : previous.map;
+            boolean changedMap = state.changed(old, MirrorSections.MAP);
+            boolean changedGrid = state.changed(old, MirrorGrid.SEGMENT);
+            MapMetadata meta = changedMap ? new MapMetadata(json(state.section(MirrorSections.MAP))) : previous.metadata.data;
+            map = changedMap || changedGrid ? new MapData(meta, state.section(MirrorGrid.SEGMENT), oldMap) : oldMap;
+            // Preserve the old charge for the four grid arrays and their leaves.
+            remaining = MAX_NODES - 4 * (1 + map.cells);
+            metadata = part(MirrorSections.MAP, changedMap ? null : previous.metadata, (check, raw) -> check.map());
+            if (!changedMap && changedGrid) map.checkFootprints();
+
+            boolean resized = oldMap == null || oldMap.width != map.width || oldMap.height != map.height;
+            hero = part(MirrorSections.HERO, resized || state.changed(old, MirrorSections.HERO) ? null : previous.hero, Check::hero);
+            inventory = part(MirrorSections.INVENTORY,
+                    resized || state.changed(old, MirrorSections.INVENTORY) ? null : previous.inventory, Check::inventory);
+            journal = part(MirrorSections.JOURNAL,
+                    resized || state.changed(old, MirrorSections.JOURNAL) ? null : previous.journal, Check::journal);
+            entities = part(MirrorSections.ENTITIES,
+                    resized || state.changed(old, MirrorSections.ENTITIES) ? null : previous.entities, Check::entities);
+            heaps = part(MirrorSections.HEAPS,
+                    resized || state.changed(old, MirrorSections.HEAPS) ? null : previous.heaps, Check::heaps);
+            features = part(MirrorSections.FEATURES,
+                    resized || state.changed(old, MirrorSections.FEATURES) ? null : previous.features, Check::features);
+
+            if (oldMap != map && changedGrid) {
+                if (previous != null && entities == previous.entities) checkVisible(entities.data.visible, map);
+                if (previous != null && heaps == previous.heaps) checkSeen(heaps.data.seen, map);
+                if (previous != null && features == previous.features) checkSeen(features.data.seen, map);
+            }
+            if (entities.data.actorIds.contains(hero.data.actor)
+                    || entities.data.reveal != null && entities.data.reveal.actorIds.contains(hero.data.actor)) {
+                throw invalid("duplicate seat actor ID");
+            }
+        }
+
+        private <T> Part<T> part(int id, Part<T> retained, PartReader<T> reader) throws IOException, JSONException {
+            if (retained == null) {
+                Check check = new Check(map, remaining);
+                JSONObject raw = id == MirrorSections.MAP ? map.meta.raw : json(state.section(id));
+                check.tree(raw, 0, id == MirrorSections.INVENTORY);
+                retained = new Part<>(reader.read(check, raw), check);
+            }
+            remaining -= retained.nodes;
+            if (remaining < 0) throw invalid("snapshot structure is too large");
+            return retained;
+        }
+
+        boolean heroChanged(HeroData self, InventoryData bag, JSONObject notes) {
+            return self != hero.data || bag != inventory.data || notes != journal.data;
+        }
+
+        MirrorBundles heroScope() {
+            return new MirrorBundles(hero.approval, inventory.approval, journal.approval);
+        }
+
+        MirrorBundles scope() {
+            return new MirrorBundles(metadata.approval, hero.approval, inventory.approval, journal.approval,
+                    entities.approval, heaps.approval, features.approval);
+        }
+    }
+
+    @FunctionalInterface private interface PartReader<T> {
+        T read(Check check, JSONObject raw) throws IOException;
+    }
+
+    private static void checkSeen(BitSet seen, MapData map) throws IOException {
+        for (int i = seen.nextSetBit(0); i >= 0; i = seen.nextSetBit(i + 1)) {
+            if (map.terrain[i] == MirrorTerrain.UNKNOWN || !(map.visited[i] || map.fov[i])) throw invalid("hidden retained feature");
+        }
+    }
+
+    private void applyMap(MapData map, boolean gridChanged, boolean transitions, int layers) throws JSONException, IOException {
+        if (gridChanged) {
+            int[] render = MirrorTerrain.get(level);
+            if (render == null) MirrorTerrain.install(level, map.terrain.clone());
+            else System.arraycopy(map.terrain, 0, render, 0, map.cells);
+            for (int i = 0; i < map.cells; i++) {
+                // Native simulation helpers expect Terrain.flags to be indexable and unseen cells to be solid.
+                level.map[i] = map.terrain[i] == MirrorTerrain.UNKNOWN ? Terrain.WALL : map.terrain[i];
+            }
+            System.arraycopy(map.visited, 0, level.visited, 0, map.cells);
+            System.arraycopy(map.mapped, 0, level.mapped, 0, map.cells);
+            System.arraycopy(map.fov, 0, level.heroFOV, 0, map.cells);
+        }
+        level.locked = map.meta.locked;
+        level.feeling = map.meta.feeling;
+        level.viewDistance = map.meta.distance;
         if (Dungeon.hero != null) Dungeon.hero.fieldOfView = level.heroFOV;
-        level.transitions.clear();
-        level.transitions.addAll(loadList(map.raw, "transitions", LevelTransition.class));
-        if (custom) {
-            replace(level.customTiles, loadList(map.raw, TILE_LAYERS[0], CustomTilemap.class));
-            replace(level.customTerrain, loadList(map.raw, TILE_LAYERS[1], CustomTilemap.class));
-            replace(level.customWalls, loadList(map.raw, TILE_LAYERS[2], CustomTilemap.class));
+        if (transitions) {
+            level.transitions.clear();
+            level.transitions.addAll(loadList(map.meta.raw, "transitions", LevelTransition.class));
         }
+        if ((layers & 1) != 0) replace(level.customTiles, loadList(map.meta.raw, TILE_LAYERS[0], CustomTilemap.class));
+        if ((layers & 2) != 0) replace(level.customTerrain, loadList(map.meta.raw, TILE_LAYERS[1], CustomTilemap.class));
+        if ((layers & 4) != 0) replace(level.customWalls, loadList(map.meta.raw, TILE_LAYERS[2], CustomTilemap.class));
     }
 
     private static boolean activeCloak(JSONObject record) {
@@ -599,6 +716,9 @@ final class NativeMirror {
         if (buff instanceof Invisibility || buff instanceof CloakOfShadows.cloakStealth) return CharSprite.State.INVISIBLE;
         if (buff instanceof Burning) return CharSprite.State.BURNING;
         if (buff instanceof Levitation) return CharSprite.State.LEVITATING;
+        if (buff instanceof Paralysis || buff instanceof TimeStasis || buff instanceof TimekeepersHourglass.timeStasis) {
+            return CharSprite.State.PARALYSED;
+        }
         if (buff instanceof Barrier || buff instanceof Blocking.BlockBuff || buff instanceof DivineIntervention.DivineShield) {
             return CharSprite.State.SHIELDED;
         }
@@ -608,6 +728,10 @@ final class NativeMirror {
     private static int refreshHeroBuffFx(Set<Buff> buffs, boolean on) {
         int states = 0;
         for (Buff buff : buffs) {
+            if (buff instanceof Frost) {
+                states |= (1 << CharSprite.State.FROZEN.ordinal()) | (1 << CharSprite.State.PARALYSED.ordinal());
+                continue;
+            }
             CharSprite.State persistent = persistentHeroState(buff);
             if (persistent == null) buff.fx(on);
             else states |= 1 << persistent.ordinal();
@@ -615,82 +739,214 @@ final class NativeMirror {
         return states;
     }
 
-    private void applyHero(HeroData self, MirrorBundles scope) throws JSONException, IOException {
+    // ItemStatusHandler keys are flat fields of the hero section, not item records.
+    private static final class Identification {
+        static final Identification POTIONS = new Identification(Generator.Category.POTION);
+        static final Identification RINGS = new Identification(Generator.Category.RING);
+        static final Identification SCROLLS = new Identification(Generator.Category.SCROLL);
+        final String[] labels, known;
+
+        Identification(Generator.Category category) {
+            labels = new String[category.classes.length];
+            known = new String[labels.length];
+            for (int i = 0; i < labels.length; i++) {
+                String item = category.classes[i].getSimpleName();
+                labels[i] = item + "_label";
+                known[i] = item + "_known";
+            }
+        }
+    }
+
+    private static boolean anyChanged(JSONObject old, JSONObject next, String[] keys) {
+        for (String key : keys) if (changedRecords(old, next, key)) return true;
+        return false;
+    }
+
+    private static final String[] ITEM_HERO_FIELDS = {"class", "subClass", "lvl", "talents_tier_1",
+            "talents_tier_2", "talents_tier_3", "talents_tier_4", "replacements"};
+
+    // ItemSlot derives strength, levels and weapon charges from the hero. Compare the
+    // display inputs, not the buff records: a cooldown ticking isn't a bag change.
+    private static int itemBuffFlags(Hero hero) {
+        return (hero.belongings.lostInventory() ? 1 : 0) | (hero.buff(Degrade.class) != null ? 2 : 0)
+                | (hero.buff(EnhancedRings.class) != null ? 4 : 0) | (hero.buff(ScrollEmpower.class) != null ? 8 : 0)
+                | (hero.buff(WildMagic.WildMagicTracker.class) != null ? 16 : 0);
+    }
+
+    private static int weaponCharges(Hero hero) {
+        MeleeWeapon.Charger buff = hero.buff(MeleeWeapon.Charger.class);
+        return buff == null ? -1 : buff.charges;
+    }
+
+    private static int wandBoost(Hero hero) {
+        WandOfMagicMissile.MagicCharge buff = hero.buff(WandOfMagicMissile.MagicCharge.class);
+        return buff == null ? 0 : buff.level();
+    }
+
+    private static final Set<String> MOTION_HERO = Set.of("pos", "prev_pos", "HP", "time", "buffs");
+    private static final Set<String> HUNGER_TICK = Set.of("time", "level", "partialDamage");
+    private static final Set<String> REGEN_TICK = Set.of("time", Regeneration.PARTIAL_REGEN);
+    private static final Set<String> BUFF_TIME = Set.of("time");
+    private int restoredViewDistance;
+    private final BitSet tickedBuffs = new BitSet();
+
+    private boolean applyHeroMotion(JSONObject next, Hero hero) throws JSONException {
+        JSONObject before = lastHero.record;
+        if (((NativePlay.HeroBuffCache) hero).roomBuffRevision() != buffRevision
+                || level.viewDistance != restoredViewDistance || !jsonEqualsExcept(before, next, MOTION_HERO)) return false;
+        if (before == next) {
+            applyHeroScalars(next, hero);
+            return true;
+        }
+        JSONArray old = before.getJSONArray("buffs"), incoming = next.getJSONArray("buffs");
+        if (incoming.length() != savedBuffs.length) return false;
+        tickedBuffs.clear();
+        for (int i = 0; i < incoming.length(); i++) {
+            JSONObject was = old.getJSONObject(i), now = incoming.getJSONObject(i);
+            if (jsonEquals(was, now)) continue;
+            Buff live = savedBuffs[i];
+            if (live == null || live.target != hero || !attachedBuffs.contains(live)) return false;
+            Class<?> type = live.getClass();
+            Set<String> fields;
+            if (type == Hunger.class || type == Regeneration.class) {
+                // These two vanilla restores assign scalars only. Actor.restoreFromBundle can
+                // allocate a new ID on collision: only update the exact, unscheduled actor.
+                int id = now.optInt("id");
+                if (id <= 0 || live.id() != id || Actor.findById(id) != null) return false;
+                fields = type == Hunger.class ? HUNGER_TICK : REGEN_TICK;
+            } else if (!now.has(ContentBundles.ID) && type.getName().equals(now.opt(TYPE))) {
+                // A validated vanilla record's time is Actor's scheduling field. Do not
+                // rebuild buffs (e.g. the warrior's seal) just to copy that timestamp.
+                fields = BUFF_TIME;
+            } else return false;
+            if (!jsonEqualsExcept(was, now, fields)) return false;
+            tickedBuffs.set(i);
+        }
+        // Commit only after checking the entire record (including equipment, classes and IDs).
+        for (int i = tickedBuffs.nextSetBit(0); i >= 0; i = tickedBuffs.nextSetBit(i + 1)) {
+            JSONObject record = incoming.getJSONObject(i);
+            Buff live = savedBuffs[i];
+            if (live instanceof Hunger || live instanceof Regeneration) live.restoreFromBundle(MirrorBundles.wrap(record));
+            else ((NativePlay.MotionTime) live).roomTime((float) record.optDouble("time", 0));
+        }
+        applyHeroScalars(next, hero);
+        return true;
+    }
+
+    private static void applyHeroScalars(JSONObject next, Hero hero) throws JSONException {
+        hero.pos = next.getInt("pos");
+        hero.HP = next.getInt("HP");
+        NativePlay.motionFields(hero, next.optInt("prev_pos"), (float) next.optDouble("time", 0));
+        hero.needsIncomingDOTUpdate = true;
+    }
+
+    // BuffIndicator keys its buttons by object, not by class, ID or icon. A replacement
+    // needs a relayout even when it looks identical, or clicks still inspect the old buff.
+    private static final class BuffStatus {
+        Buff target;
+        int icon, fade;
+        Buff.buffType type;
+        String text;
+        long rg, ba, addRG, addBA;
+
+        boolean update(Buff buff, int index, Image tint) {
+            int f = Float.floatToIntBits(buff.iconFadePercent());
+            String t = buff.iconTextDisplay();
+            tint.resetColor();
+            // Mirrored registered art is immutable on this instance. Don't load its PNG to compare it.
+            if (!(buff instanceof RegisteredBuff)) buff.tintIcon(tint);
+            long r = pair(tint.rm, tint.gm), b = pair(tint.bm, tint.am);
+            long ar = pair(tint.ra, tint.ga), ab = pair(tint.ba, tint.aa);
+            boolean changed = buff != target || index != icon || f != fade || !Objects.equals(t, text)
+                    || type != buff.type || r != rg || b != ba || ar != addRG || ab != addBA;
+            target = buff; icon = index; fade = f; text = t;
+            type = buff.type;
+            rg = r; ba = b; addRG = ar; addBA = ab;
+            return changed;
+        }
+
+        private static long pair(float a, float b) {
+            return (long) Float.floatToIntBits(a) << 32 | (Float.floatToIntBits(b) & 0xffffffffL);
+        }
+    }
+
+    private void refreshHeroHud() {
+        int n = 0;
+        boolean changed = false;
+        for (Buff buff : attachedBuffs) {
+            int icon = buff.icon();
+            if (icon == BuffIndicator.NONE) continue;
+            if (n == heroHud.size()) heroHud.add(new BuffStatus());
+            changed |= heroHud.get(n++).update(buff, icon, buffTint);
+        }
+        while (heroHud.size() > n) {
+            heroHud.remove(heroHud.size() - 1);
+            changed = true;
+        }
+        if (changed) BuffIndicator.refreshHero();
+    }
+
+    private void applyHero(Snapshot snapshot, MirrorBundles scope) throws JSONException, IOException {
+        HeroData self = snapshot.hero.data;
+        InventoryData bag = snapshot.inventory.data;
+        JSONObject journal = snapshot.journal.data;
+        boolean changedJournal = journal != lastJournal, changedInventory = bag != lastInventory;
         Hero hero = Dungeon.hero;
         int oldPos = hero.pos;
         int oldTier = hero.tier();
         HeroClass oldClass = hero.heroClass;
         boolean alive = hero.isAlive();
         CharSprite sprite = hero.sprite;
-        Bundle bundle = MirrorBundles.wrap(self.raw);
-        Dungeon.quickslot = new QuickSlot();
-        Potion.restore(bundle);
-        Ring.restore(bundle);
-        Scroll.restore(bundle);
+        boolean potionLabels = changedJournal && anyChanged(lastJournal, journal, Identification.POTIONS.labels);
+        boolean ringLabels = changedJournal && anyChanged(lastJournal, journal, Identification.RINGS.labels);
+        boolean scrollLabels = changedJournal && anyChanged(lastJournal, journal, Identification.SCROLLS.labels);
+        boolean labelsChanged = potionLabels || ringLabels || scrollLabels;
+        boolean potions = potionLabels || changedJournal && anyChanged(lastJournal, journal, Identification.POTIONS.known);
+        boolean rings = ringLabels || changedJournal && anyChanged(lastJournal, journal, Identification.RINGS.known);
+        boolean scrolls = scrollLabels || changedJournal && anyChanged(lastJournal, journal, Identification.SCROLLS.known);
+        boolean newPlaceholders = labelsChanged || changedInventory && (lastInventory == null
+                || changedRecords(lastInventory.raw, bag.raw, "placeholders") || changedRecords(lastInventory.raw, bag.raw, "placements"));
+        boolean repaint = GameScene.updateItemDisplays || potions || rings || scrolls || newPlaceholders
+                || changedInventory || self.gold != Dungeon.gold || self.energy != Dungeon.energy
+                || lastHero == null || self != lastHero && anyChanged(lastHero.record, self.record, ITEM_HERO_FIELDS);
+        int strength = repaint ? 0 : hero.STR(), flags = repaint ? 0 : itemBuffFlags(hero);
+        int charges = repaint ? 0 : weaponCharges(hero), boost = repaint ? 0 : wandBoost(hero);
+        if (potions || rings || scrolls) {
+            Bundle bundle = MirrorBundles.wrap(journal);
+            if (potions) Potion.restore(bundle);
+            if (rings) Ring.restore(bundle);
+            if (scrolls) Scroll.restore(bundle);
+        }
         Dungeon.gold = self.gold;
         Dungeon.energy = self.energy;
-        NativePlay.ghostQuestCompleted(self.ghostQuestCompleted);
+        if (changedJournal) {
+            boolean completed = journal.getBoolean("ghostQuestCompleted");
+            repaint |= NativePlay.ghostQuestCompleted() != completed;
+            NativePlay.ghostQuestCompleted(completed);
+        }
         boolean changedArt = NativePlay.localHeroArt(self.sheet, self.portrait);
 
-        // Reuse exact same server item across hero-only frames without running additive item restores again.
-        // A reused bag covers its entire subtree, which is itself checked against the transmitted item IDs.
-        for (int i = 0; i < self.items.size(); i++) {
-            JSONObject record = self.items.get(i);
-            // Vanilla reconstructs a cloak's active buff through item restore. Reusing an
-            // attached cloak would leave Hero.restoreFromBundle unable to reattach that buff.
-            if (activeCloak(record)) continue;
-            Saved<Item> saved = inventory.get(self.ids[i]);
-            if (saved == null || !saved.matches(record)) continue;
-            if (saved.object instanceof Bag) {
-                List<JSONObject> children = new ArrayList<>();
-                inventoryRecords(record.getJSONArray("inventory"), children);
-                Iterator<Item> restored = ((Bag) saved.object).iterator();
-                boolean identical = i + children.size() < self.items.size();
-                for (int j = 0; identical && j < children.size(); j++) {
-                    Saved<Item> child = inventory.get(self.ids[i + j + 1]);
-                    identical = restored.hasNext() && child != null && child.object == restored.next()
-                            && child.matches(children.get(j)) && !activeCloak(children.get(j));
-                }
-                identical &= !restored.hasNext();
-                if (!identical) continue;
-            }
-            scope.remember(record, saved.object);
+        boolean simple = lastHero != null && !labelsChanged && (!changedInventory || canRebind(bag))
+                && applyHeroMotion(self.record, hero);
+        int oldBuffStates = 0;
+        if (!simple) {
+            Set<Buff> oldBuffs = hero.buffs();
+            if (sprite != null) oldBuffStates = refreshHeroBuffFx(oldBuffs, false);
+            repaint = restoreHeroInventory(self, bag, hero, oldBuffs, scope, labelsChanged, newPlaceholders, repaint);
+            restoredViewDistance = level.viewDistance;
+            attachedBuffs = hero.buffs(); // Includes non-serialized equipment passives, in UI order.
+            buffRevision = ((NativePlay.HeroBuffCache) hero).roomBuffRevision();
+        } else if (changedInventory) {
+            rebindBackpack(bag, hero, scope);
+            repaint = bindInventory(bag, hero, scope, newPlaceholders, repaint, Dungeon.quickslot);
         }
-        // Rebuild buff data, but leave persistent sprite resources alone unless their state changes.
-        Set<Buff> oldBuffs = hero.buffs();
-        int oldBuffStates = sprite == null ? 0 : refreshHeroBuffFx(oldBuffs, false);
-        hero.sprite = null;
-        try {
-            for (Buff buff : oldBuffs) hero.remove(buff);
-            // Removing buffs without detach leaves derived state behind; rebuild it from this snapshot.
-            hero.invisible = 0;
-            hero.viewDistance = level.viewDistance;
-            hero.flying = false;
-            hero.needsShieldUpdate = true;
-            hero.needsIncomingDOTUpdate = true;
-            hero.belongings.lostInventory(false);
-            // As in a fresh vanilla load, let serialized buffs attach before restoring the
-            // subclass; an earlier Invisibility buff must not create a duplicate Preparation.
-            if (hero.subClass == HeroSubClass.ASSASSIN) hero.subClass = HeroSubClass.NONE;
-            hero.restoreFromBundle(bundle.getBundle("hero"));
-            hero.resting = self.resting;
-            for (JSONObject record : self.items) {
-                if (!activeCloak(record)) continue;
-                CloakOfShadows cloak = (CloakOfShadows) scope.object(record);
-                // The equipped cloak is already activated by Belongings. Bag restore skips
-                // pickup effects, so explicitly restore a backpack cloak used via Light Cloak.
-                if (!cloak.isEquipped(hero)) cloak.activate(hero);
-            }
-        } finally {
-            Belongings.bundleRestoring = false;
-            hero.sprite = sprite;
-        }
+        hero.resting = self.resting;
         hero.fieldOfView = level.heroFOV;
         hero.ready = hero.isAlive();
         heroId = self.actor;
         ActionIndicator.clearAction();
         if (self.actionBuff > 0 && hero.isAlive()) {
-            for (Buff buff : hero.buffs()) {
+            for (Buff buff : attachedBuffs) {
                 if (buff instanceof ActionIndicator.Action && buff.id() == self.actionBuff) {
                     ActionIndicator.setAction((ActionIndicator.Action) buff);
                     break;
@@ -698,30 +954,9 @@ final class NativeMirror {
             }
         }
 
-        IdentityHashMap<Item, JSONObject> bound = new IdentityHashMap<>();
-        Map<Integer, Saved<Item>> next = new HashMap<>();
-        itemIds.clear();
-        for (int i = 0; i < self.items.size(); i++) {
-            JSONObject record = self.items.get(i);
-            Item item = Item.class.cast(scope.object(record));
-            if (item == null || bound.put(item, record) != null) throw invalid("inventory restore changed item identity");
-            next.put(self.ids[i], new Saved<>(record, item));
-            itemIds.put(item, self.ids[i]);
+        if (changedJournal && (changedRecords(lastJournal, journal, "records") || changedRecords(lastJournal, journal, "next_custom_id"))) {
+            Notes.restoreFromBundle(MirrorBundles.wrap(journal));
         }
-        int restoredCount = 0;
-        for (Item item : hero.belongings) {
-            if (!bound.containsKey(item)) throw invalid("inventory restore changed membership");
-            restoredCount++;
-        }
-        if (restoredCount != next.size()) throw invalid("inventory restore changed item count");
-        inventory = next;
-        Dungeon.quickslot.reset();
-        Dungeon.quickslot.restorePlaceholders(bundle);
-        for (Map.Entry<Item, JSONObject> entry : bound.entrySet()) {
-            JSONObject record = entry.getValue();
-            if (record.has("quickslotpos")) Dungeon.quickslot.setSlot(record.getInt("quickslotpos"), entry.getKey());
-        }
-        Notes.restoreFromBundle(bundle);
         if (sprite != null) {
             if (oldPos != hero.pos) {
                 sprite.turnTo(oldPos, hero.pos);
@@ -734,60 +969,250 @@ final class NativeMirror {
                 sprite.die();
             }
             if (!alive && hero.isAlive()) sprite.idle();
-            int newBuffStates = refreshHeroBuffFx(hero.buffs(), true);
-            for (int changed = oldBuffStates ^ newBuffStates; changed != 0; changed &= changed - 1) {
-                int bit = Integer.lowestOneBit(changed);
-                CharSprite.State state = SPRITE_STATES[Integer.numberOfTrailingZeros(bit)];
-                if ((newBuffStates & bit) != 0) sprite.add(state);
-                else sprite.remove(state);
+            if (!simple) updateHeroBuffFx(sprite, oldBuffStates);
+        }
+        refreshHeroHud();
+        // Vanilla restore can request a refresh while rebuilding unchanged items and buffs.
+        // Preserve requests pending on entry and let later UI work add its own.
+        GameScene.updateItemDisplays = repaint || strength != hero.STR() || flags != itemBuffFlags(hero)
+                || charges != weaponCharges(hero) || boost != wandBoost(hero);
+        lastHero = self;
+        lastInventory = bag;
+        lastJournal = journal;
+    }
+
+    private static final Set<String> ITEM_SLOT = Set.of("quickslotpos");
+    private static final Set<String> STACK_FIELDS = Set.of("quickslotpos", "quantity");
+    private static final Set<String> BAG_FIELDS = Set.of("quickslotpos", "inventory");
+
+    private boolean canRebind(InventoryData next) {
+        for (int i = 0; i < EQUIPMENT.length; i++) {
+            int id = next.equipped[i];
+            if (id != lastInventory.equipped[i] || id != 0
+                    && !jsonEqualsExcept(lastInventory.raw.optJSONObject(EQUIPMENT[i]), next.raw.optJSONObject(EQUIPMENT[i]), ITEM_SLOT)) {
+                return false;
             }
-            BuffIndicator.refreshHero();
+        }
+        // Unchanged equipment and active items remain attached. Changes to an active cloak,
+        // an artifact or a registered proxy take the full vanilla restoration path.
+        for (int i = 0; i < next.ids.length; i++) {
+            JSONObject record = next.items.get(i);
+            Saved<Item> saved = inventory.get(next.ids[i]);
+            if (saved != null && jsonEqualsExcept(saved.record, record, saved.object instanceof Bag ? BAG_FIELDS : ITEM_SLOT)) continue;
+            if (activeCloak(record) || record.has(ContentBundles.ID)
+                    || saved != null && (activeCloak(saved.record) || saved.object instanceof Artifact
+                    || saved.record.has(ContentBundles.ID))) return false;
+        }
+        for (Map.Entry<Integer, Saved<Item>> entry : inventory.entrySet()) {
+            JSONObject record = entry.getValue().record;
+            if ((activeCloak(record) || record.has(ContentBundles.ID)) && !next.idSet.contains(entry.getKey())) return false;
+        }
+        return true;
+    }
+
+    private void rebindBackpack(InventoryData next, Hero hero, MirrorBundles scope) throws IOException, JSONException {
+        QuickSlot liveSlots = Dungeon.quickslot;
+        Dungeon.quickslot = new QuickSlot();
+        Belongings.bundleRestoring = true;
+        try {
+            int start = 0;
+            for (int id : next.equipped) if (id != 0) {
+                scope.remember(next.items.get(start++), inventory.get(id).object);
+            }
+            rebuildBag(hero.belongings.backpack, next.raw.getJSONArray("inventory"), next, start, scope);
+        } finally {
+            Belongings.bundleRestoring = false;
+            Dungeon.quickslot = liveSlots;
+        }
+    }
+
+    private int rebuildBag(Bag bag, JSONArray records, InventoryData next, int index, MirrorBundles scope)
+            throws IOException, JSONException {
+        List<Item> items = bag == null ? null : new ArrayList<>(records.length());
+        for (int i = 0; i < records.length(); i++) {
+            JSONObject record = records.getJSONObject(i);
+            Saved<Item> saved = inventory.get(next.ids[index++]);
+            Item item;
+            JSONArray children = record.optJSONArray("inventory");
+            boolean rebuildChildren = saved != null && saved.object instanceof Bag
+                    && jsonEqualsExcept(saved.record, record, BAG_FIELDS);
+            if (rebuildChildren) {
+                item = saved.object;
+                index = rebuildBag((Bag) item, children, next, index, scope);
+            } else {
+                // Bind surviving children before native restore of a new bag. An item moved
+                // into a newly acquired bag still has its original identity and quickslot.
+                if (children != null) index = rebuildBag(null, children, next, index, scope);
+                if (children == null && saved != null && jsonEqualsExcept(saved.record, record, ITEM_SLOT)) item = saved.object;
+                else if (saved != null && saved.object.stackable && !(saved.object instanceof Dewdrop)
+                        && jsonEqualsExcept(saved.record, record, STACK_FIELDS)) item = saved.object.quantity(record.getInt("quantity"));
+                else item = load(record, Item.class);
+            }
+            scope.remember(record, item);
+            if (items != null) items.add(item);
+        }
+        if (items != null && !bag.items.equals(items)) replace(bag.items, items);
+        return index;
+    }
+
+    private boolean restoreHeroInventory(HeroData self, InventoryData bag, Hero hero, Set<Buff> oldBuffs,
+                                         MirrorBundles scope, boolean labelsChanged, boolean newPlaceholders,
+                                         boolean repaint) throws JSONException, IOException {
+        CharSprite sprite = hero.sprite;
+        QuickSlot oldSlots = Dungeon.quickslot;
+        Dungeon.quickslot = new QuickSlot(); // Isolate vanilla restore's incidental bindings.
+
+        // Reuse exact same server item across hero-only frames without running additive item restores again.
+        // A reused bag covers its entire subtree, which is itself checked against the transmitted item IDs.
+        // Item constructors cache appearance labels; a remap must reconstruct those items too.
+        for (int i = 0; !labelsChanged && i < bag.items.size(); i++) {
+            JSONObject record = bag.items.get(i);
+            // Vanilla reconstructs a cloak's active buff through item restore. Reusing an
+            // attached cloak would leave Hero.restoreFromBundle unable to reattach that buff.
+            if (activeCloak(record)) continue;
+            Saved<Item> saved = inventory.get(bag.ids[i]);
+            if (saved == null || !saved.matches(record)) continue;
+            if (saved.object instanceof Bag) {
+                List<JSONObject> children = new ArrayList<>();
+                inventoryRecords(record.getJSONArray("inventory"), children);
+                Iterator<Item> restored = ((Bag) saved.object).iterator();
+                boolean identical = i + children.size() < bag.items.size();
+                for (int j = 0; identical && j < children.size(); j++) {
+                    Saved<Item> child = inventory.get(bag.ids[i + j + 1]);
+                    identical = restored.hasNext() && child != null && child.object == restored.next()
+                            && child.matches(children.get(j)) && !activeCloak(children.get(j));
+                }
+                identical &= !restored.hasNext();
+                if (!identical) continue;
+            }
+            scope.remember(record, saved.object);
+        }
+        hero.sprite = null;
+        try {
+            for (Buff buff : oldBuffs) hero.remove(buff);
+            // Removing buffs without detach leaves derived state behind; rebuild it from this snapshot.
+            hero.invisible = 0;
+            hero.paralysed = 0;
+            hero.rooted = false;
+            hero.deathMarked = false;
+            ((NativePlay.HeroBuffCache) hero).roomClearBerserk();
+            hero.viewDistance = level.viewDistance;
+            hero.flying = false;
+            hero.needsShieldUpdate = true;
+            hero.needsIncomingDOTUpdate = true;
+            hero.belongings.lostInventory(false);
+            // As in a fresh vanilla load, let serialized buffs attach before restoring the
+            // subclass; an earlier Invisibility buff must not create a duplicate Preparation.
+            if (hero.subClass == HeroSubClass.ASSASSIN) hero.subClass = HeroSubClass.NONE;
+            // Only the full restore needs a combined root. Its children borrow the approved
+            // section nodes, so nested restores use their original identity and allowlists.
+            JSONObject root = new JSONObject();
+            for (Iterator<String> keys = self.record.keys(); keys.hasNext();) {
+                String key = keys.next();
+                root.put(key, self.record.get(key));
+            }
+            root.put("quantity", 1);
+            root.put("inventory", bag.raw.get("inventory"));
+            for (String key : EQUIPMENT) if (bag.raw.has(key)) root.put(key, bag.raw.get(key));
+            hero.restoreFromBundle(MirrorBundles.wrap(root));
+            for (JSONObject record : bag.items) {
+                if (!activeCloak(record)) continue;
+                CloakOfShadows cloak = (CloakOfShadows) scope.object(record);
+                // The equipped cloak is already activated by Belongings. Bag restore skips
+                // pickup effects, so explicitly restore a backpack cloak used via Light Cloak.
+                if (!cloak.isEquipped(hero)) cloak.activate(hero);
+            }
+        } finally {
+            Belongings.bundleRestoring = false;
+            hero.sprite = sprite;
+        }
+        // Serialized order excludes equipment-created passives; don't zip hero.buffs() with the wire array.
+        JSONArray records = self.record.getJSONArray("buffs");
+        savedBuffs = new Buff[records.length()];
+        for (int i = 0; i < savedBuffs.length; i++) savedBuffs[i] = (Buff) scope.object(records.getJSONObject(i));
+        return bindInventory(bag, hero, scope, newPlaceholders, repaint, oldSlots);
+    }
+
+    private boolean bindInventory(InventoryData bag, Hero hero, MirrorBundles scope, boolean newPlaceholders,
+                                  boolean repaint, QuickSlot oldSlots) throws IOException, JSONException {
+        IdentityHashMap<Item, JSONObject> bound = new IdentityHashMap<>();
+        Map<Integer, Saved<Item>> next = new HashMap<>();
+        itemIds.clear();
+        for (int i = 0; i < bag.items.size(); i++) {
+            JSONObject record = bag.items.get(i);
+            Item item = Item.class.cast(scope.object(record));
+            if (item == null || bound.put(item, record) != null) throw invalid("inventory restore changed item identity");
+            Saved<Item> saved = inventory.get(bag.ids[i]);
+            if (saved == null || saved.object != item) {
+                repaint = true; // Includes forced rebinds such as an active cloak.
+                saved = new Saved<>(record, item);
+            } else {
+                saved.record = record;
+            }
+            next.put(bag.ids[i], saved);
+            itemIds.put(item, bag.ids[i]);
+        }
+        int restoredCount = 0;
+        for (Item item : hero.belongings) {
+            if (!bound.containsKey(item)) throw invalid("inventory restore changed membership");
+            restoredCount++;
+        }
+        if (restoredCount != next.size()) throw invalid("inventory restore changed item count");
+        inventory = next;
+        Dungeon.quickslot = new QuickSlot();
+        if (newPlaceholders) {
+            Dungeon.quickslot.restorePlaceholders(MirrorBundles.wrap(bag.raw));
+            for (int i = 0; i < placeholders.length; i++) placeholders[i] = Dungeon.quickslot.getItem(i);
+        } else {
+            // Keep displayed placeholder objects bound even when a hero-only restore runs.
+            for (int i = 0; i < placeholders.length; i++) {
+                if (placeholders[i] != null) Dungeon.quickslot.setSlot(i, placeholders[i]);
+            }
+        }
+        for (Map.Entry<Item, JSONObject> entry : bound.entrySet()) {
+            JSONObject record = entry.getValue();
+            if (record.has("quickslotpos")) Dungeon.quickslot.setSlot(record.getInt("quickslotpos"), entry.getKey());
+        }
+        for (int i = 0; !repaint && i < QuickSlot.SIZE; i++) {
+            repaint = oldSlots.getItem(i) != Dungeon.quickslot.getItem(i);
+        }
+        return repaint;
+    }
+
+    private void updateHeroBuffFx(CharSprite sprite, int oldBuffStates) {
+        int newBuffStates = refreshHeroBuffFx(attachedBuffs, true);
+        for (int changed = oldBuffStates ^ newBuffStates; changed != 0; changed &= changed - 1) {
+            int bit = Integer.lowestOneBit(changed);
+            CharSprite.State state = SPRITE_STATES[Integer.numberOfTrailingZeros(bit)];
+            if ((newBuffStates & bit) != 0) sprite.add(state);
+            else sprite.remove(state);
         }
     }
 
     private void applyEntities(EntityData data, NativePlay.SceneAccess scene, NativeEffects effects,
-                               boolean featuresStaged, boolean blobsStaged) throws JSONException, IOException {
-        Map<Integer, Saved<Mob>> nextMobs = records(data.mobs, "id", Mob.class, mobs);
-        Map<Integer, Saved<Heap>> nextHeaps = records(data.heaps, "pos", Heap.class, heaps);
-        boolean changedPlants = featuresStaged || changedRecords(lastEntities, data.raw, "plants");
-        boolean changedTraps = featuresStaged || changedRecords(lastEntities, data.raw, "traps");
+                               boolean blobsStaged) throws JSONException, IOException {
+        IntMap<Saved<Mob>> nextMobs = collectMobs(data.mobs);
         boolean changedTargets = changedRecords(lastEntities, data.raw, "targeted_cells");
         boolean changedBlobs = blobsStaged || changedRecords(lastEntities, data.raw, "blobs");
 
-        level.mobs.clear();
+        for (IntMap.Entry<Saved<Mob>> entry : mobs) {
+            if (nextMobs.get(entry.key) != entry.value) level.mobs.remove(entry.value.object);
+        }
         for (Saved<Mob> saved : nextMobs.values()) level.mobs.add(saved.object);
-        applyHeaps(nextHeaps, scene);
-        if (changedPlants) {
-            int[] previous = level.plants.keyArray();
-            level.plants.clear();
-            for (Plant plant : loadList(data.raw, "plants", Plant.class)) level.plants.put(plant.pos, plant);
-            if (scene != null) {
-                for (int cell : previous) GameScene.updateMap(cell);
-                for (int cell : level.plants.keyArray()) GameScene.updateMap(cell);
-            }
-        }
-        if (changedTraps) {
-            int[] previous = level.traps.keyArray();
-            level.traps.clear();
-            for (Trap trap : loadList(data.raw, "traps", Trap.class)) level.traps.put(trap.pos, trap);
-            if (scene != null) {
-                for (int cell : previous) GameScene.updateMap(cell);
-                for (int cell : level.traps.keyArray()) GameScene.updateMap(cell);
-            }
-        }
-
         if (scene != null) {
-            for (Map.Entry<Integer, Saved<Mob>> entry : mobs.entrySet()) {
-                Mob old = entry.getValue().object;
-                Saved<Mob> replacement = nextMobs.get(entry.getKey());
+            for (IntMap.Entry<Saved<Mob>> entry : mobs) {
+                Mob old = entry.value.object;
+                Saved<Mob> replacement = nextMobs.get(entry.key);
                 if (old.sprite == null || replacement != null && replacement.object == old) continue;
                 Mob incoming = replacement == null ? null : replacement.object;
                 if (incoming != null && incoming.getClass() == old.getClass()
-                        && incoming.spriteClass == old.spriteClass) {
+                        && incoming.spriteClass == old.spriteClass
+                        && !changedRecords(entry.value.record, replacement.record, ContentBundles.ID)
+                        && !changedRecords(entry.value.record, replacement.record, MirrorBundles.ROOM_SPRITE)) {
                     CharSprite sprite = old.sprite;
-                    if (!entry.getValue().sameBuffs(replacement)) for (Buff buff : old.buffs()) buff.fx(false);
+                    if (!entry.value.sameBuffs(replacement)) for (Buff buff : old.buffs()) buff.fx(false);
                     ((SpritePresentation) sprite).spdBridge$roomRelink(incoming, old.pos == incoming.pos);
-                    if (entry.getValue().spritePhase != replacement.spritePhase) {
+                    if (entry.value.spritePhase != replacement.spritePhase) {
                         if (sprite instanceof CrystalSpireSprite) {
                             ((CrystalSpireSprite) sprite).updateIdle();
                         } else if (sprite instanceof CrystalGuardianSprite && incoming instanceof CrystalGuardian) {
@@ -804,11 +1229,14 @@ final class NativeMirror {
                     remove(old.sprite);
                 }
             }
-            for (Saved<Mob> saved : nextMobs.values()) {
-                Mob mob = saved.object;
+            // Preserve wire order when introducing sprites (stable depth-sort ties).
+            for (int i = 0; i < data.mobs.length(); i++) {
+                Mob mob = nextMobs.get(data.mobs.getJSONObject(i).getInt("id")).object;
                 if (mob.sprite == null) scene.addMob(mob);
             }
         }
+        spareMobs = mobs;
+        spareMobs.clear();
         mobs = nextMobs;
         if (changedBlobs) applyBlobs(data.blobs, scene);
 
@@ -827,15 +1255,33 @@ final class NativeMirror {
         bossBleeding = data.bossBleeding;
     }
 
-    private void applyHeaps(Map<Integer, Saved<Heap>> next, NativePlay.SceneAccess scene) {
+    private void applyHeaps(HeapData data, NativePlay.SceneAccess scene, BitSet cells) throws IOException {
+        spareHeaps.clear();
+        if (cells == null) {
+            for (IntMap.Entry<JSONObject> entry : data.records) rememberHeap(entry.key, entry.value);
+        } else {
+            // Keep fog memory untouched outside pre-impact cells, including when the final
+            // HEAPS section was retained by MirrorState and only staged cells need restoring.
+            for (IntMap.Entry<Saved<Heap>> entry : heaps) {
+                if (!cells.get(entry.key)) spareHeaps.put(entry.key, entry.value);
+            }
+            for (int cell = cells.nextSetBit(0); cell >= 0; cell = cells.nextSetBit(cell + 1)) {
+                JSONObject record = data.records.get(cell);
+                if (record != null) rememberHeap(cell, record);
+            }
+        }
+        applyHeaps(spareHeaps, scene);
+    }
+
+    private void applyHeaps(IntMap<Saved<Heap>> next, NativePlay.SceneAccess scene) {
         level.heaps.clear();
         for (Saved<Heap> saved : next.values()) {
             if (!saved.object.isEmpty()) level.heaps.put(saved.object.pos, saved.object);
         }
         if (scene != null) {
-            for (Map.Entry<Integer, Saved<Heap>> entry : heaps.entrySet()) {
-                Heap old = entry.getValue().object;
-                Saved<Heap> replacement = next.get(entry.getKey());
+            for (IntMap.Entry<Saved<Heap>> entry : heaps) {
+                Heap old = entry.value.object;
+                Saved<Heap> replacement = next.get(entry.key);
                 if (old.sprite == null || replacement != null && replacement.object == old) continue;
                 if (replacement != null && !replacement.object.isEmpty()) {
                     replacement.object.sprite = old.sprite;
@@ -845,27 +1291,64 @@ final class NativeMirror {
                     remove(old.sprite);
                 }
             }
-            for (Heap heap : level.heaps.valueList()) if (heap.sprite == null) scene.addHeap(heap);
+            for (Saved<Heap> saved : next.values()) {
+                if (saved.object.sprite == null && !saved.object.isEmpty()) scene.addHeap(saved.object);
+            }
         }
+        spareHeaps = heaps;
+        spareHeaps.clear();
         heaps = next;
     }
 
-    private static <T extends Bundlable> void revealFeatures(SparseArray<T> layer, JSONArray records, BitSet cells,
-            Class<T> type) throws JSONException, IOException {
-        for (int cell = cells.nextSetBit(0); cell >= 0; cell = cells.nextSetBit(cell + 1)) {
-            if (layer.get(cell) != null) {
-                layer.remove(cell);
-                GameScene.updateMap(cell);
+    private void applyFeatures(FeatureData data, NativePlay.SceneAccess scene, boolean applyPlants, boolean applyTraps,
+                               BitSet cells) throws IOException {
+        featureDirty.clear();
+        if (applyPlants) updateFeatures(level.plants, plants, data.plants, cells, Plant.class);
+        if (applyTraps) updateFeatures(level.traps, traps, data.traps, cells, Trap.class);
+        refreshFeatures(scene);
+    }
+
+    private void refreshFeatures(NativePlay.SceneAccess scene) {
+        if (scene != null && !featureDirty.isEmpty()) scene.updateFeatureCells(featureDirty);
+    }
+
+    private <T extends Bundlable> boolean updateFeatures(SparseArray<T> layer, IntMap<Saved<T>> installed,
+            IntMap<JSONObject> records, BitSet reveal, Class<T> type) throws IOException {
+        boolean changed = false;
+        if (reveal != null) {
+            for (int cell = reveal.nextSetBit(0); cell >= 0; cell = reveal.nextSetBit(cell + 1)) {
+                changed |= updateFeature(layer, installed, records.get(cell), cell, type);
             }
+            return changed;
         }
-        for (int i = 0; i < records.length(); i++) {
-            JSONObject record = records.getJSONObject(i);
-            int cell = record.getInt("pos");
-            if (cells.get(cell)) {
-                layer.put(cell, load(record, type));
-                GameScene.updateMap(cell);
-            }
+        missingFeatures.clear();
+        for (IntMap.Entry<Saved<T>> entry : installed) {
+            if (!records.containsKey(entry.key)) missingFeatures.set(entry.key);
         }
+        for (int cell = missingFeatures.nextSetBit(0); cell >= 0; cell = missingFeatures.nextSetBit(cell + 1)) {
+            changed |= updateFeature(layer, installed, null, cell, type);
+        }
+        for (IntMap.Entry<JSONObject> entry : records) {
+            changed |= updateFeature(layer, installed, entry.value, entry.key, type);
+        }
+        return changed;
+    }
+
+    private <T extends Bundlable> boolean updateFeature(SparseArray<T> layer, IntMap<Saved<T>> installed,
+            JSONObject record, int cell, Class<T> type) throws IOException {
+        Saved<T> saved = installed.get(cell);
+        if (record == null) {
+            if (saved == null) return false;
+            installed.remove(cell);
+            layer.remove(cell);
+        } else {
+            if (saved != null && saved.matches(record)) return false;
+            T object = load(record, type);
+            installed.put(cell, new Saved<>(record, object));
+            layer.put(cell, object);
+        }
+        featureDirty.set(cell);
+        return true;
     }
 
     private boolean stageBlobs(List<BlobData> reveal, BitSet cells, boolean[] fov, NativePlay.SceneAccess scene)
@@ -929,12 +1412,11 @@ final class NativeMirror {
     }
 
     private void syncAllies(NativePlay.SceneAccess scene) {
-        Set<Integer> retained = new HashSet<>();
+        if (allyData.isEmpty() && allies.isEmpty()) return;
         for (AllyData data : allyData) {
-            retained.add(data.id);
             Ally ally = allies.get(data.id);
             // Keep the same sprite if this ally was introduced during motion playback.
-            if (ally == null || ally.hero.heroClass != data.heroClass || ally.tier != data.tier
+            if (ally == null || ally.seat != data.seat || ally.hero.heroClass != data.heroClass || ally.tier != data.tier
                     || !Objects.equals(ally.sheet, data.sheet)) {
                 if (ally != null) remove(ally.sprite);
                 ally = addAlly(data, data.pos, data.hp, scene);
@@ -952,7 +1434,9 @@ final class NativeMirror {
         }
         for (Iterator<Map.Entry<Integer, Ally>> it = allies.entrySet().iterator(); it.hasNext();) {
             Map.Entry<Integer, Ally> entry = it.next();
-            if (!retained.contains(entry.getKey())) {
+            boolean retained = false;
+            for (AllyData data : allyData) if (data.id == entry.getKey()) { retained = true; break; }
+            if (!retained) {
                 remove(entry.getValue().sprite);
                 it.remove();
             }
@@ -960,7 +1444,46 @@ final class NativeMirror {
     }
 
     private static boolean changedRecords(JSONObject old, JSONObject next, String key) {
-        return old == null || !old.optJSONArray(key).toString().equals(next.optJSONArray(key).toString());
+        return old == null || !jsonEquals(old.opt(key), next.opt(key));
+    }
+
+    private static boolean jsonEqualsExcept(JSONObject left, JSONObject right, Set<String> ignored) {
+        if (left == right) return true;
+        if (left == null || right == null) return false;
+        int matched = 0;
+        for (Iterator<String> it = left.keys(); it.hasNext();) {
+            String key = it.next();
+            if (ignored.contains(key)) continue;
+            if (!jsonEquals(left.opt(key), right.opt(key))) return false;
+            matched++;
+        }
+        for (String key : ignored) if (right.has(key)) matched++;
+        return matched == right.length();
+    }
+
+    // Parsed, depth-bounded JSON. Objects are unordered, arrays ordered. Don't coerce
+    // scalars (in particular, JSONObject.NULL.equals(null) on some platforms).
+    private static boolean jsonEquals(Object a, Object b) {
+        if (a == b) return true;
+        if (a == null || b == null) return false;
+        if (a instanceof JSONObject && b instanceof JSONObject) {
+            JSONObject left = (JSONObject) a, right = (JSONObject) b;
+            if (left.length() != right.length()) return false;
+            for (Iterator<String> it = left.keys(); it.hasNext();) {
+                String key = it.next();
+                if (!jsonEquals(left.opt(key), right.opt(key))) return false;
+            }
+            return true;
+        }
+        if (a instanceof JSONArray && b instanceof JSONArray) {
+            JSONArray left = (JSONArray) a, right = (JSONArray) b;
+            if (left.length() != right.length()) return false;
+            for (int i = 0; i < left.length(); i++) {
+                if (!jsonEquals(left.opt(i), right.opt(i))) return false;
+            }
+            return true;
+        }
+        return a.equals(b);
     }
 
     private static void remove(Gizmo gizmo) {
@@ -983,31 +1506,53 @@ final class NativeMirror {
         return result;
     }
 
-    private static <T extends Bundlable> T load(JSONObject record, Class<T> type) throws JSONException, IOException {
-        JSONObject wrapper = new JSONObject();
-        wrapper.put("entry", record);
-        Bundlable restored = MirrorBundles.wrap(wrapper).get("entry");
+    private static <T extends Bundlable> T load(JSONObject record, Class<T> type) throws IOException {
+        Bundlable restored = MirrorBundles.restore(record);
         if (!type.isInstance(restored)) throw invalid("missing restored " + type.getSimpleName());
         return type.cast(restored);
     }
 
-    private static <T extends Bundlable> Map<Integer, Saved<T>> records(JSONArray records, String key, Class<T> type,
-            Map<Integer, Saved<T>> old) throws JSONException, IOException {
-        Map<Integer, Saved<T>> next = new LinkedHashMap<>();
+    private static final Set<String> MOTION_FIELDS = Set.of("pos", "prev_pos", "time");
+
+    private IntMap<Saved<Mob>> collectMobs(JSONArray records) throws JSONException, IOException {
+        spareMobs.clear();
         for (int i = 0; i < records.length(); i++) {
             JSONObject record = records.getJSONObject(i);
-            int id = record.getInt(key);
-            Saved<T> saved = old.get(id);
-            next.put(id, saved != null && saved.matches(record) ? saved : new Saved<>(record, load(record, type)));
+            int id = record.getInt("id");
+            Saved<Mob> saved = mobs.get(id);
+            // In particular do not ignore HP, buffs, class, content ID, or subclass fields.
+            // They can change derived state, health-dependent sprites or the native actor's type.
+            // Playback may have applied a health cue even if both snapshots have the same HP.
+            if (saved != null && saved.object.HP == record.getInt("HP")
+                    && jsonEqualsExcept(saved.record, record, MOTION_FIELDS)) {
+                Mob mob = saved.object;
+                int pos = record.getInt("pos");
+                if (mob.pos != pos && mob.sprite != null) {
+                    mob.sprite.turnTo(mob.pos, pos);
+                    mob.sprite.place(pos);
+                }
+                mob.pos = pos;
+                NativePlay.motionFields(mob, record.optInt("prev_pos"), (float) record.optDouble("time", 0));
+                saved.record = record;
+            } else {
+                saved = new Saved<>(record, load(record, Mob.class));
+            }
+            spareMobs.put(id, saved);
         }
-        return next;
+        return spareMobs;
     }
 
-    private static boolean equalLayers(JSONObject old, JSONObject next) {
-        for (String key : TILE_LAYERS) {
-            if (!old.optJSONArray(key).toString().equals(next.optJSONArray(key).toString())) return false;
+    private void rememberHeap(int cell, JSONObject record) throws IOException {
+        Saved<Heap> saved = heaps.get(cell);
+        spareHeaps.put(cell, saved != null && saved.matches(record) ? saved : new Saved<>(record, load(record, Heap.class)));
+    }
+
+    private static int changedLayers(JSONObject old, JSONObject next) {
+        int mask = 0;
+        for (int i = 0; i < TILE_LAYERS.length; i++) {
+            if (changedRecords(old, next, TILE_LAYERS[i])) mask |= 1 << i;
         }
-        return true;
+        return mask;
     }
 
     private static <T extends Level> void level(Map<String, Supplier<? extends Level>> types,
@@ -1036,12 +1581,11 @@ final class NativeMirror {
     }
 
     private static final class Saved<T> {
-        final String key, buffs;
+        JSONObject record;
         final float spritePhase;
         final T object;
         Saved(JSONObject data, T object) {
-            key = data.toString();
-            buffs = object instanceof Mob ? data.optString("buffs") : null;
+            record = data;
             // Keep the snapshot value; playback may already have applied impact HP to the old mob.
             if (object instanceof CrystalSpire) {
                 CrystalSpire spire = (CrystalSpire) object;
@@ -1053,8 +1597,8 @@ final class NativeMirror {
             }
             this.object = object;
         }
-        boolean sameBuffs(Saved<T> next) { return Objects.equals(buffs, next.buffs); }
-        boolean matches(JSONObject data) { return key.equals(data.toString()); }
+        boolean sameBuffs(Saved<T> next) { return !changedRecords(record, next.record, "buffs"); }
+        boolean matches(JSONObject data) { return jsonEquals(record, data); }
     }
 
     private static final class Ally {
@@ -1104,7 +1648,7 @@ final class NativeMirror {
         }
     }
 
-    private static final class MapData {
+    private static final class MapMetadata {
         private static final int[] NO_VAULT_LOCKS = new int[0];
         final JSONObject raw;
         final String type;
@@ -1115,10 +1659,14 @@ final class NativeMirror {
         final boolean locked;
         final Level.Feeling feeling;
         final RoomMusic music;
-        final int[] terrain, vaultLocks;
-        final boolean[] fov, visited, mapped;
+        final int[] vaultLocks;
+        // Compiled once at metadata validation: grid-only changes must still cover every tile/stair.
+        final BitSet known = new BitSet(), centers = new BitSet();
 
-        MapData(JSONObject raw) throws IOException {
+        MapMetadata(JSONObject raw) throws IOException {
+            if (raw.has("map") || raw.has("visited") || raw.has("mapped") || raw.has("fov")) {
+                throw invalid("grid fields in map metadata");
+            }
             this.raw = raw;
             type = string(raw, "levelClass", 160);
             if (type.equals(RegisteredLevel.class.getName())) {
@@ -1140,19 +1688,6 @@ final class NativeMirror {
             locked = bool(raw.opt("locked"), "locked");
             feeling = enumValue(raw, "feeling", Level.Feeling.class);
             music = enumValue(raw, "music", RoomMusic.class);
-            JSONArray tiles = array(raw, "map", cells, cells);
-            terrain = new int[cells];
-            fov = booleans(raw, "fov", cells);
-            visited = booleans(raw, "visited", cells);
-            mapped = booleans(raw, "mapped", cells);
-            for (int i = 0; i < cells; i++) {
-                int tile = integer(tiles.opt(i), 0, MirrorTerrain.UNKNOWN, "terrain");
-                if (tile != MirrorTerrain.UNKNOWN && (tile > Terrain.CUSTOM_DECO_WTR
-                        || !fov[i] && !visited[i] && !mapped[i]) || tile == MirrorTerrain.UNKNOWN && fov[i]) {
-                    throw invalid("terrain outside map knowledge");
-                }
-                terrain[i] = tile;
-            }
             if (!raw.has("vaultLocks")) {
                 vaultLocks = NO_VAULT_LOCKS;
             } else {
@@ -1162,11 +1697,53 @@ final class NativeMirror {
                 vaultLocks[0] = integer(locks.opt(0), 0, 2, "vault lock style");
                 for (int i = 1; i < vaultLocks.length; i++) {
                     int cell = integer(locks.opt(i), 0, cells - 1, "vault lock cell");
-                    if (!fov[cell] || terrain[cell] != Terrain.LOCKED_DOOR || i > 1 && cell == vaultLocks[1]) {
-                        throw invalid("hidden, duplicate or unsealed vault lock");
+                    if (i > 1 && cell == vaultLocks[1]) {
+                        throw invalid("duplicate vault lock");
                     }
                     vaultLocks[i] = cell;
                 }
+            }
+        }
+    }
+
+    private static final class MapData {
+        final MapMetadata meta;
+        final byte[] grid;
+        final int width, height, cells;
+        final int[] terrain;
+        final boolean[] fov, visited, mapped;
+
+        MapData(MapMetadata meta, byte[] grid, MapData previous) throws IOException {
+            this.meta = meta;
+            this.grid = grid; // MirrorState has already checked flags, extent and exact length.
+            width = meta.width;
+            height = meta.height;
+            cells = meta.cells;
+            if (MirrorGrid.width(grid) != width || MirrorGrid.height(grid) != height) throw invalid("grid dimensions differ from metadata");
+            if (previous != null && previous.grid == grid) {
+                terrain = previous.terrain;
+                fov = previous.fov;
+                visited = previous.visited;
+                mapped = previous.mapped;
+            } else {
+                terrain = new int[cells];
+                fov = new boolean[cells];
+                mapped = new boolean[cells];
+                visited = new boolean[cells];
+                MirrorGrid.unpack(grid, width, height, Terrain.CUSTOM_DECO_WTR, terrain, visited, mapped, fov);
+            }
+            for (int i = 1; i < meta.vaultLocks.length; i++) {
+                int cell = meta.vaultLocks[i];
+                if (!fov[cell] || terrain[cell] != Terrain.LOCKED_DOOR) throw invalid("hidden or unsealed vault lock");
+            }
+        }
+
+        void checkFootprints() throws IOException {
+            for (int i = meta.known.nextSetBit(0); i >= 0; i = meta.known.nextSetBit(i + 1)) {
+                if (terrain[i] == MirrorTerrain.UNKNOWN) throw invalid("hidden transition or custom tile bounds");
+            }
+            for (int i = meta.centers.nextSetBit(0); i >= 0; i = meta.centers.nextSetBit(i + 1)) {
+                if (terrain[i] == Terrain.WALL || terrain[i] == Terrain.WALL_DECO) throw invalid("hidden stair center");
             }
         }
     }
@@ -1179,24 +1756,48 @@ final class NativeMirror {
     }
 
     private static final class HeroData {
-        final JSONObject raw;
+        final JSONObject record;
         final int gold, energy, actor, actionBuff;
-        final boolean ghostQuestCompleted, resting;
+        final boolean resting;
         final String sheet, portrait;
-        final List<JSONObject> items = new ArrayList<>();
-        int[] ids;
+        final InterlevelScene.Mode arrival;
         HeroData(JSONObject raw, JSONObject hero) throws IOException {
-            this.raw = raw;
+            record = hero;
             gold = integer(raw, "gold", 0, Integer.MAX_VALUE);
             energy = integer(raw, "energy", 0, Integer.MAX_VALUE);
             actor = integer(hero, "id", 1, Integer.MAX_VALUE);
             actionBuff = integer(raw, "actionBuff", 0, Integer.MAX_VALUE);
-            ghostQuestCompleted = bool(raw.opt("ghostQuestCompleted"), "ghost quest completion");
             resting = bool(raw.opt("resting"), "hero resting");
             String owner = archetype(hero);
             sheet = heroArt(raw, HeroArchetypes.ROOM_SHEET, owner);
             portrait = heroArt(raw, HeroArchetypes.ROOM_AVATAR, owner);
+            switch (string(raw, "arrival", 8)) {
+                case "NONE": case "ASCEND": case "DESCEND": case "FALL": case "RETURN":
+                    arrival = InterlevelScene.Mode.valueOf(raw.optString("arrival"));
+                    break;
+                default: throw invalid("unknown floor arrival kind");
+            }
         }
+    }
+
+    private static final class InventoryData {
+        final JSONObject raw;
+        final List<JSONObject> items = new ArrayList<>(); // Vanilla Belongings iteration order.
+        final int[] equipped = new int[EQUIPMENT.length]; // Item IDs, 0 for an empty slot.
+        final Set<Integer> idSet = new HashSet<>();
+        int[] ids;
+
+        InventoryData(JSONObject raw) { this.raw = raw; }
+    }
+
+    private static final class HeapData {
+        final IntMap<JSONObject> records = new IntMap<>();
+        final BitSet seen = new BitSet();
+    }
+
+    private static final class FeatureData {
+        final IntMap<JSONObject> plants = new IntMap<>(), traps = new IntMap<>();
+        final BitSet seen = new BitSet();
     }
 
     private static final class BlobData {
@@ -1218,25 +1819,34 @@ final class NativeMirror {
         final BitSet cells = new BitSet();
         final Set<Integer> actorIds = new HashSet<>();
         final List<BlobData> blobs = new ArrayList<>();
-        JSONArray mobs, heaps, plants, traps;
+        JSONArray mobs;
+        HeapData heaps;
+        FeatureData features;
         int actor, from, to;
 
         boolean matches(RoomEffects.Event cue) { return actor == cue.actor && from == cue.from && to == cue.to; }
     }
 
+    // Sparse summary for checking a retained section against a new GRID without reading JSON.
+    private static void checkVisible(BitSet visible, MapData map) throws IOException {
+        for (int i = visible.nextSetBit(0); i >= 0; i = visible.nextSetBit(i + 1)) {
+            if (!map.fov[i]) throw invalid("retained entity outside visibility");
+        }
+    }
+
     private static final class EntityData {
         final JSONObject raw;
-        final JSONArray mobs, heaps;
+        final JSONArray mobs;
         final Set<Integer> actorIds = new HashSet<>();
         final List<AllyData> allies = new ArrayList<>();
         final List<BlobData> blobs = new ArrayList<>();
         final int bossId;
         final boolean bossBleeding;
+        final BitSet visible = new BitSet();
         RevealData reveal;
         EntityData(JSONObject raw, int cells) throws IOException {
             this.raw = raw;
             mobs = array(raw, "mobs", 0, Math.min(MAX_MOBS, cells));
-            heaps = array(raw, "heaps", 0, cells);
             bossId = integer(raw, "bossId", 0, Integer.MAX_VALUE);
             bossBleeding = bool(raw.opt("bossBleeding"), "bossBleeding");
             if (bossId == 0 && bossBleeding) throw invalid("missing bleeding boss");
@@ -1253,12 +1863,14 @@ final class NativeMirror {
         private final IdentityHashMap<JSONObject, Class<?>> types = new IdentityHashMap<>();
         private final IdentityHashMap<JSONObject, Map<String, Class<?>>> references = new IdentityHashMap<>();
         private int nodes;
-        Check(MapData map) { this.map = map; }
-        MirrorBundles scope() { return new MirrorBundles(types, references); }
+        private final int budget;
+        Check(MapData map, int budget) {
+            this.map = map;
+            this.budget = budget;
+        }
 
-        void map() throws IOException {
-            tree(map.raw, 0);
-            JSONArray transitions = array(map.raw, "transitions", 0, 32);
+        MapMetadata map() throws IOException {
+            JSONArray transitions = array(map.meta.raw, "transitions", 0, 32);
             for (int i = 0; i < transitions.length(); i++) {
                 JSONObject data = object(transitions.opt(i), "transition");
                 exact(data, LevelTransition.class);
@@ -1269,19 +1881,20 @@ final class NativeMirror {
                 int center = integer(data, "center", 0, map.cells - 1);
                 int x = center % map.width, y = center / map.width;
                 if (x < left || x > right || y < top || y > bottom) throw invalid("transition bounds");
-                if (!knownRectangle(left, top, right + 1, bottom + 1)) throw invalid("hidden transition bounds");
+                footprint(left, top, right + 1, bottom + 1);
+                map.meta.centers.set(center);
                 integer(data, "dest_depth", 0, FloorSpec.MAX_DEPTH);
                 integer(data, "dest_branch", 0, FloorSpec.MAX_BRANCH);
                 enumValue(data, "type", LevelTransition.Type.class);
                 if (data.has("dest_type")) enumValue(data, "dest_type", LevelTransition.Type.class);
             }
-            for (String key : TILE_LAYERS) each(array(map.raw, key, 0, 128), CustomTilemap.class, data -> {
+            for (String key : TILE_LAYERS) each(array(map.meta.raw, key, 0, 128), CustomTilemap.class, data -> {
                 int x = integer(data, "tileX", -map.width, map.width - 1);
                 int y = integer(data, "tileY", -map.height, map.height - 1);
                 int w = integer(data, "tileW", 1, map.width + 4);
                 int h = integer(data, "tileH", 1, map.height + 4);
                 if (w * h > MAX_CELLS || x + w <= 0 || y + h <= 0) throw invalid("custom tile bounds");
-                if (!knownRectangle(x, y, x + w, y + h)) throw invalid("hidden custom tiles");
+                footprint(x, y, x + w, y + h);
                 if (types.get(data).getEnclosingClass() == CityBossLevel.class
                         && (x != 0 || y != 0 || w != map.width || h != map.height || h < 22)) {
                     throw invalid("city boss tile bounds");
@@ -1295,19 +1908,18 @@ final class NativeMirror {
                     }
                 }
             });
+            map.checkFootprints();
+            return map.meta;
         }
 
-        private boolean knownRectangle(int left, int top, int right, int bottom) {
+        private void footprint(int left, int top, int right, int bottom) {
             for (int y = Math.max(0, top); y < Math.min(map.height, bottom); y++) {
-                for (int x = Math.max(0, left); x < Math.min(map.width, right); x++) {
-                    if (map.terrain[x + y * map.width] == MirrorTerrain.UNKNOWN) return false;
-                }
+                int row = y * map.width;
+                map.meta.known.set(row + Math.max(0, left), row + Math.min(map.width, right));
             }
-            return true;
         }
 
         HeroData hero(JSONObject raw) throws IOException {
-            tree(raw, 0);
             JSONObject data = object(raw.opt("hero"), "hero");
             exact(data, Hero.class);
             charData(data, false);
@@ -1319,29 +1931,42 @@ final class NativeMirror {
             integer(data, "exp", 0, MAX_COUNTER);
             integer(data, "STR", 1, MAX_COUNTER);
             if (data.has("armorAbility")) type(object(data.opt("armorAbility"), "armor ability"), ArmorAbility.class);
+            if (data.has("inventory")) throw invalid("inventory in hero section");
+            if (data.has("spd_bridge.mod_data") || data.has("spd_bridge.active_skills") || data.has("spd_bridge.identified")
+                    || data.has("spd_bridge.generated_artifacts") || data.has("spd_bridge.generated_rooms")
+                    || data.has("spd_bridge.challenges")) throw invalid("private hero data");
+            for (String key : EQUIPMENT) if (data.has(key)) throw invalid("equipment in hero section");
+            return result;
+        }
+
+        InventoryData inventory(JSONObject raw) throws IOException {
+            InventoryData result = new InventoryData(raw);
             for (int i = 0; i < EQUIPMENT.length; i++) {
                 String key = EQUIPMENT[i];
-                if (data.has(key)) {
-                    JSONObject equipped = object(data.opt(key), key);
+                if (raw.has(key)) {
+                    JSONObject equipped = object(raw.opt(key), key);
                     type(equipped, EQUIPMENT_TYPES[i]);
+                    result.equipped[i] = result.items.size() + 1; // Resolve ordinals after validating IDs.
                     result.items.add(equipped);
                 }
             }
-            inventoryRecords(array(data, "inventory", 0, MAX_ITEMS), result.items);
+            inventoryRecords(array(raw, "inventory", 0, MAX_ITEMS), result.items);
             JSONArray ids = array(raw, "itemIds", result.items.size(), result.items.size());
             result.ids = new int[ids.length()];
-            Set<Integer> unique = new HashSet<>();
             boolean[] usedSlots = booleans(raw, "placements", QuickSlot.SIZE);
             int placeholders = 0;
             for (boolean used : usedSlots) if (used) placeholders++;
-            each(array(raw, "placeholders", placeholders, placeholders), Item.class, entry -> {
+            JSONArray entries = array(raw, "placeholders", placeholders, placeholders);
+            for (int slot = 0, i = 0; slot < usedSlots.length; slot++) {
+                if (!usedSlots[slot]) continue;
+                JSONObject entry = object(entries.opt(i++), "quickslot placeholder");
+                type(entry, Item.class);
                 integer(entry, "quantity", 0, 0);
-            });
-            each(array(raw, "records", 0, 1024), Notes.Record.class, ignored -> {});
-            integer(raw, "next_custom_id", 0, Integer.MAX_VALUE);
+                if (entry.has("quickslotpos")) integer(entry, "quickslotpos", slot, slot);
+            }
             for (int i = 0; i < ids.length(); i++) {
                 result.ids[i] = integer(ids.opt(i), 1, Integer.MAX_VALUE, "item ID");
-                if (!unique.add(result.ids[i])) throw invalid("duplicate item ID");
+                if (!result.idSet.add(result.ids[i])) throw invalid("duplicate item ID");
                 JSONObject record = result.items.get(i);
                 type(record, Item.class);
                 integer(record, "quantity", 1, MAX_COUNTER);
@@ -1351,6 +1976,26 @@ final class NativeMirror {
                     usedSlots[slot] = true;
                 }
             }
+            for (int i = 0; i < result.equipped.length; i++) {
+                if (result.equipped[i] != 0) result.equipped[i] = result.ids[result.equipped[i] - 1];
+            }
+            return result;
+        }
+
+        private void inventoryRecords(JSONArray records, List<JSONObject> ordered) throws IOException {
+            each(records, Item.class, record -> {
+                if (ordered.size() == MAX_ITEMS) throw invalid("inventory too large");
+                ordered.add(record);
+                if (Bag.class.isAssignableFrom(types.get(record))) {
+                    inventoryRecords(array(record, "inventory", 0, MAX_ITEMS), ordered);
+                } else if (record.has("inventory")) throw invalid("inventory on non-bag item");
+            });
+        }
+
+        JSONObject journal(JSONObject raw) throws IOException {
+            each(array(raw, "records", 0, 1024), Notes.Record.class, ignored -> {});
+            integer(raw, "next_custom_id", 0, Integer.MAX_VALUE);
+            bool(raw.opt("ghostQuestCompleted"), "ghost quest completion");
             for (Iterator<String> keys = raw.keys(); keys.hasNext();) {
                 String key = keys.next();
                 if (key.endsWith("_label")) {
@@ -1361,21 +2006,22 @@ final class NativeMirror {
                     bool(raw.opt(key), key);
                 }
             }
-            return result;
+            return raw;
         }
 
         EntityData entities(JSONObject raw) throws IOException {
-            tree(raw, 0);
             EntityData result = new EntityData(raw, map.cells);
-            mobs(result.mobs, result.actorIds, cell -> map.fov[cell]);
+            if (raw.has("heaps") || raw.has("plants") || raw.has("traps")) throw invalid("static records in entities section");
+            java.util.function.IntPredicate visible = cell -> { result.visible.set(cell); return map.fov[cell]; };
+            mobs(result.mobs, result.actorIds, visible);
             if (result.bossId != 0 && !result.actorIds.contains(result.bossId)) throw invalid("boss outside visibility");
-            java.util.function.IntPredicate seen = cell -> map.terrain[cell] != MirrorTerrain.UNKNOWN
-                    && (map.visited[cell] || map.fov[cell]);
-            staticEntities(raw, result.heaps, seen);
             positions(array(raw, "targeted_cells", 0, Math.min(1024, map.cells)), TargetedCell.class,
-                    cell -> map.fov[cell], data -> finite(data.opt("time"), "time"));
-            blobs(raw, result.blobs, result.actorIds, cell -> map.fov[cell]);
-            if (raw.has("reveal")) result.reveal = reveal(object(raw.opt("reveal"), "motion reveal"));
+                    visible, data -> finite(data.opt("time"), "time"));
+            blobs(raw, result.blobs, result.actorIds, visible);
+            if (raw.has("reveal")) {
+                result.reveal = reveal(object(raw.opt("reveal"), "motion reveal"));
+                result.visible.or(result.reveal.cells);
+            }
             Set<Integer> seats = new HashSet<>();
             for (Iterator<String> keys = raw.keys(); keys.hasNext();) {
                 String key = keys.next();
@@ -1390,7 +2036,7 @@ final class NativeMirror {
                 }
                 if (seats.size() >= Wire.MAX_PLAYERS) throw invalid("too many allies");
                 AllyData ally = new AllyData(seat, object(raw.opt(key), key), map.cells);
-                if (!map.fov[ally.pos]) throw invalid("ally outside visibility");
+                if (!visible.test(ally.pos)) throw invalid("ally outside visibility");
                 addUnique(result.actorIds, ally.id, "actor ID");
                 result.allies.add(ally);
             }
@@ -1410,11 +2056,9 @@ final class NativeMirror {
                 result.cells.set(cell);
             }
             result.mobs = array(raw, "mobs", 0, Math.min(MAX_MOBS, map.cells));
-            result.heaps = array(raw, "heaps", 0, map.cells);
-            result.plants = array(raw, "plants", 0, Math.min(1024, map.cells));
-            result.traps = array(raw, "traps", 0, Math.min(1024, map.cells));
             mobs(result.mobs, result.actorIds, result.cells::get);
-            staticEntities(raw, result.heaps, result.cells::get);
+            result.heaps = heaps(raw, result.cells::get);
+            result.features = features(raw, result.cells::get);
             blobs(raw, result.blobs, result.actorIds, result.cells::get);
             return result;
         }
@@ -1431,14 +2075,31 @@ final class NativeMirror {
             });
         }
 
-        private void staticEntities(JSONObject raw, JSONArray heaps, java.util.function.IntPredicate allowed) throws IOException {
+        HeapData heaps(JSONObject raw) throws IOException { return heaps(raw, this::seen); }
+
+        private HeapData heaps(JSONObject raw, java.util.function.IntPredicate allowed) throws IOException {
+            HeapData result = new HeapData();
+            JSONArray heaps = array(raw, "heaps", 0, map.cells);
             positions(heaps, Heap.class, allowed, data -> {
                 enumValue(data, "type", Heap.Type.class);
                 if (!bool(data.opt("seen"), "heap visibility")) throw invalid("unseen heap");
                 each(array(data, "items", 1, MAX_ITEMS), Item.class, ignored -> {});
+                int cell = data.optInt("pos");
+                result.records.put(cell, data);
+                result.seen.set(cell);
             });
+            return result;
+        }
+
+        FeatureData features(JSONObject raw) throws IOException { return features(raw, this::seen); }
+
+        private FeatureData features(JSONObject raw, java.util.function.IntPredicate allowed) throws IOException {
+            FeatureData result = new FeatureData();
             positions(array(raw, "plants", 0, Math.min(1024, map.cells)), Plant.class, allowed, data -> {
                 if (types.get(data) == RegisteredPlant.class) featureArt(data, 15);
+                int cell = data.optInt("pos");
+                result.plants.put(cell, data);
+                result.seen.set(cell);
             });
             positions(array(raw, "traps", 0, Math.min(1024, map.cells)), Trap.class, allowed, data -> {
                 if (!bool(data.opt("visible"), "trap visibility")) throw invalid("hidden trap");
@@ -1447,7 +2108,11 @@ final class NativeMirror {
                     featureArt(data, 8);
                     integer(data, MirrorMapArt.SHAPE, 0, 6);
                 }
+                int cell = data.optInt("pos");
+                result.traps.put(cell, data);
+                result.seen.set(cell);
             });
+            return result;
         }
 
         private void featureArt(JSONObject data, int maxFrame) throws IOException {
@@ -1486,9 +2151,8 @@ final class NativeMirror {
             });
         }
 
-        void seat(HeroData self, EntityData actors) throws IOException {
-            if (self != null && actors != null && (actors.actorIds.contains(self.actor)
-                    || actors.reveal != null && actors.reveal.actorIds.contains(self.actor))) throw invalid("duplicate seat actor ID");
+        private boolean seen(int cell) {
+            return map.terrain[cell] != MirrorTerrain.UNKNOWN && (map.visited[cell] || map.fov[cell]);
         }
 
         private void charData(JSONObject data, boolean visible) throws IOException {
@@ -1510,8 +2174,16 @@ final class NativeMirror {
             });
         }
 
-        private void tree(Object value, int depth) throws IOException {
-            if (++nodes > MAX_NODES || depth > MAX_DEPTH) throw invalid("snapshot structure is too large");
+        private void charge(int count, int depth) throws IOException {
+            nodes += count;
+            if (nodes > budget || depth > MAX_DEPTH) throw invalid("snapshot structure is too large");
+        }
+
+        private void tree(Object value, int depth, boolean inventoryRoot) throws IOException {
+            charge(1, depth);
+            if (depth == MAX_DEPTH && (value instanceof JSONObject || value instanceof JSONArray)) {
+                throw invalid("snapshot nesting");
+            }
             if (value instanceof JSONObject) {
                 JSONObject data = (JSONObject) value;
                 if (data.length() > 512) throw invalid("unsupported native record");
@@ -1528,11 +2200,15 @@ final class NativeMirror {
                 }
                 if (owner != null) types.put(data, owner);
                 if (owner == SentryRoom.Sentry.class) sentryRoom(data);
+                if (owner == EscapeCrystal.class && data.has(EscapeCrystal.STORED_ITEMS)) throw invalid("private escape crystal stash");
                 for (Iterator<String> it = data.keys(); it.hasNext();) {
                     String key = it.next();
                     if (key.length() > 160) throw invalid("record key too long");
                     Object child = data.opt(key);
-                    if (owner == SentryRoom.Sentry.class && key.equals("room")) continue; // Validated as a leaf above.
+                    if (owner == SentryRoom.Sentry.class && key.equals("room")) {
+                        charge(6, depth + 2); // Fixed object with five validated scalar fields.
+                        continue;
+                    }
                     if (owner == CloakOfShadows.class && key.equals("buff")) {
                         // This is data for the enclosing item, not an instantiable Bundle object.
                         // CloakOfShadows itself constructs cloakStealth before restoring the fields.
@@ -1543,13 +2219,16 @@ final class NativeMirror {
                         integer(stealth, "id", 0, Integer.MAX_VALUE);
                         finite(stealth.opt("time"), "cloak stealth time");
                         integer(stealth, "turnsToCost", 0, 4);
+                        charge(5, depth + 2);
                         continue;
                     }
                     if (owner != null && !key.equals(TYPE)) reference(data, owner, key, child);
-                    tree(child, depth + 1);
+                    // Gear and backpack records used to sit one level below the section root.
+                    int offset = inventoryRoot && (key.equals("inventory") || isEquipment(key)) ? 2 : 1;
+                    tree(child, depth + offset, false);
                 }
                 if (owner != null) {
-                    if (Item.class.isAssignableFrom(owner) || owner == Hero.class) {
+                    if (Item.class.isAssignableFrom(owner)) {
                         integer(data, "level", -128, 128);
                         integer(data, "quantity", 0, MAX_COUNTER);
                         if (data.has("quickslotpos")) integer(data, "quickslotpos", 0, QuickSlot.SIZE - 1);
@@ -1578,7 +2257,7 @@ final class NativeMirror {
             } else if (value instanceof JSONArray) {
                 JSONArray array = (JSONArray) value;
                 if (array.length() > MAX_CELLS) throw invalid("array too long");
-                for (int i = 0; i < array.length(); i++) tree(array.opt(i), depth + 1);
+                for (int i = 0; i < array.length(); i++) tree(array.opt(i), depth + 1, false);
             } else if (value instanceof String) {
                 if (((String) value).length() > 4096) throw invalid("string too long");
             } else if (value instanceof Number) {
@@ -1893,6 +2572,11 @@ final class NativeMirror {
     private static <T extends Enum<T>> T enumValue(JSONObject data, String key, Class<T> type) throws IOException {
         try { return Enum.valueOf(type, string(data, key, 64)); }
         catch (IllegalArgumentException error) { throw invalid("invalid enum: " + key); }
+    }
+
+    private static boolean isEquipment(String key) {
+        for (String name : EQUIPMENT) if (name.equals(key)) return true;
+        return false;
     }
 
     private static void inventoryRecords(JSONArray array, List<JSONObject> ordered) throws IOException {

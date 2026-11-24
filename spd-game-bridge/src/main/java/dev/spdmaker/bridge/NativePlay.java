@@ -1,5 +1,7 @@
 package dev.spdmaker.bridge;
 
+import com.badlogic.gdx.utils.IntArray;
+import com.badlogic.gdx.utils.IntMap;
 import com.shatteredpixel.shatteredpixeldungeon.Dungeon;
 import com.shatteredpixel.shatteredpixeldungeon.QuickSlot;
 import com.shatteredpixel.shatteredpixeldungeon.ShatteredPixelDungeon;
@@ -35,7 +37,7 @@ import com.watabou.noosa.Scene;
 import com.watabou.utils.PointF;
 import dev.spdmaker.api.Names;
 
-import java.util.HashMap;
+import java.util.BitSet;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -92,26 +94,57 @@ public final class NativePlay {
 
     public interface QuickslotAccess { int roomSlot(); }
 
+    public interface MotionTime { void roomTime(float time); }
+    public interface MotionOrigin { void roomPreviousPos(int cell); }
+    public interface HeroBuffCache {
+        void roomClearBerserk();
+        int roomBuffRevision();
+    }
+
+    /** Cosmetic snapshot assignment, not a move/spend (which would run game logic). */
+    public static void motionFields(Char ch, int previousPos, float time) {
+        ((MotionOrigin) ch).roomPreviousPos(previousPos);
+        ((MotionTime) ch).roomTime(time);
+    }
+
     public interface SelectorAccess { boolean roomSelectorIs(CellSelector.Listener listener); }
 
-    /** A lookup-only snapshot; never mounted into Actor's scheduler, ID allocator or actor maps. */
+    /** Render-thread lookup view, never mounted into Actor's scheduler, ID allocator or actor maps. */
     public static final class ActorProjection {
         private final Level level = Dungeon.level;
         private final Scene scene = Game.scene();
-        private final Map<Integer, Char> byId = new HashMap<>();
+        private IntMap<Char> byId = new IntMap<>(), pending = new IntMap<>();
         private final Char[] byCell = new Char[level.length()];
+        private final IntArray occupied = new IntArray();
         private final Map<Char, Integer> ids = new IdentityHashMap<>();
 
-        private ActorProjection(Map<Integer, ? extends Char> visible) {
-            for (Map.Entry<Integer, ? extends Char> entry : visible.entrySet()) {
-                Char actor = entry.getValue();
-                int id = entry.getKey();
+        private ActorProjection() { }
+
+        private void replace(IntMap<Char> visible) {
+            // isAlive() can run vanilla callbacks. Finish filtering while all queries still
+            // see the previous complete view; index updates below invoke no actor code.
+            pending.clear();
+            for (IntMap.Entry<Char> entry : visible) {
+                Char actor = entry.value;
+                int id = entry.key;
                 if (id <= 0 || actor == null || !actor.isAlive() || actor.pos < 0 || actor.pos >= level.length()) continue;
                 if (actor != Dungeon.hero && (!level.heroFOV[actor.pos] || actor.invisible > 0)) continue;
-                byId.put(id, actor);
-                ids.put(actor, id);
-                index(actor);
+                pending.put(id, actor);
             }
+            // Actor.pos can already be the *new* cell; clear the cells we actually indexed.
+            for (int i = 0; i < occupied.size; i++) byCell[occupied.items[i]] = null;
+            occupied.clear();
+            for (IntMap.Entry<Char> old : byId) {
+                if (pending.get(old.key) != old.value) ids.remove(old.value);
+            }
+            IntMap<Char> previous = byId;
+            byId = pending;
+            pending = previous;
+            for (IntMap.Entry<Char> entry : byId) {
+                if (previous.get(entry.key) != entry.value) ids.put(entry.value, entry.key);
+                index(entry.value);
+            }
+            pending.clear();
         }
 
         public Char byId(int id) { return byId.get(id); }
@@ -121,6 +154,7 @@ public final class NativePlay {
 
         private void index(Char actor) {
             Char at = byCell[actor.pos];
+            if (at == null) occupied.add(actor.pos);
             if (at == null || actor == Dungeon.hero || (at != Dungeon.hero && id(actor) < id(at))) {
                 byCell[actor.pos] = actor;
             }
@@ -160,10 +194,17 @@ public final class NativePlay {
         void addCustomTerrain(CustomTilemap tile);
         void addCustomWall(CustomTilemap tile);
         void rebuildCustomTiles();
-        void refreshMap();
+        // Synchronous, borrowed sets in level cell coordinates.
+        void updateTerrainCells(BitSet cells);
+        void updateFeatureCells(BitSet cells);
+        void updateFogCells(BitSet cells);
         void addPartyMapOverlay(com.watabou.noosa.Group overlay);
         int partyHudBounds(List<com.watabou.utils.RectF> occupied);
     }
+
+    public interface TileCells { void roomUpdateTileCells(BitSet cells); }
+    public interface FogCells { void roomUpdateFogCells(BitSet cells); }
+    public interface WallCells { void roomUpdateWallCells(BitSet cells); }
 
     private NativePlay() { }
 
@@ -283,14 +324,18 @@ public final class NativePlay {
     }
 
     /** Publish the complete room mirror only, after Bundle restoration is over. */
-    public static void projectActors(Map<Integer, ? extends Char> visible) {
+    public static void projectActors(IntMap<Char> visible) {
         if (!roomRender() || !(Game.scene() instanceof GameScene) || Dungeon.level == null) return;
-        if (actors != null && actors.scene == Game.scene() && actors.level == Dungeon.level) {
-            previousTargetId = actors.id(QuickSlotButton.lastTarget);
+        ActorProjection view = actors;
+        if (view != null && view.scene == Game.scene() && view.level == Dungeon.level
+                && view.byCell.length == Dungeon.level.length()) {
+            previousTargetId = view.id(QuickSlotButton.lastTarget);
         } else {
             previousTargetId = 0;
+            view = new ActorProjection();
         }
-        actors = new ActorProjection(visible);
+        view.replace(visible);
+        actors = view;
     }
 
     public static int projectedActorId(Char actor) {

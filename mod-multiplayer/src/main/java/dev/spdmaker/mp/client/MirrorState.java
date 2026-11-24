@@ -1,6 +1,8 @@
 package dev.spdmaker.mp.client;
 
 import dev.spdmaker.bridge.RoomEffects;
+import dev.spdmaker.mp.protocol.MirrorGrid;
+import dev.spdmaker.mp.protocol.MirrorSections;
 import dev.spdmaker.mp.protocol.Wire;
 
 import java.io.IOException;
@@ -11,7 +13,6 @@ import java.util.concurrent.TimeUnit;
 
 /** The connection's atomic, bounded native baseline. No game objects are deserialized here. */
 final class MirrorState {
-    static final int MAP = 1, ENTITIES = 2, HERO = 3;
     private static final int MAX_EFFECT_FRAMES = 8;
     private static final long EFFECT_TTL = TimeUnit.SECONDS.toNanos(2);
 
@@ -36,7 +37,7 @@ final class MirrorState {
                 || frame.depth != current.depth || frame.branch != current.branch)) {
             throw new IOException("Missing native room baseline");
         }
-        byte[][] next = reset ? new byte[HERO][] : current.sections.clone();
+        byte[][] next = reset ? new byte[MirrorSections.FEATURES][] : current.sections.clone();
         byte[] effects = null;
         for (Wire.MirrorSegment segment : frame.segments) {
             if (segment.id == RoomEffects.SEGMENT) {
@@ -44,11 +45,22 @@ final class MirrorState {
                 effects = segment.inflate();
                 continue;
             }
-            if (segment.id < MAP || segment.id > HERO) throw new IOException("Unknown native room section");
-            next[segment.id - 1] = segment.inflate();
+            if (segment.id == MirrorGrid.SEGMENT) {
+                if (segment.uncompressedLength > MirrorGrid.MAX_BYTES) throw new IOException("Native grid too large");
+                byte[] grid = segment.inflate();
+                MirrorGrid.validate(grid);
+                next[MirrorGrid.SEGMENT - 1] = grid;
+            } else {
+                if (segment.id < MirrorSections.MAP || segment.id > MirrorSections.FEATURES) {
+                    throw new IOException("Unknown native room section");
+                }
+                next[segment.id - 1] = segment.inflate();
+            }
         }
         int size = 0;
-        for (byte[] section : next) {
+        for (int i = 0; i < next.length; i++) {
+            if (i == RoomEffects.SEGMENT - 1) continue; // Never retained.
+            byte[] section = next[i];
             if (section == null) throw new IOException("Incomplete native room state");
             size += section.length;
         }

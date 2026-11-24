@@ -7,6 +7,7 @@ import com.watabou.utils.SparseArray;
 import java.util.HashSet;
 import dev.spdmaker.bridge.Authority;
 import dev.spdmaker.bridge.GameEvents;
+import dev.spdmaker.bridge.NativePlay;
 import dev.spdmaker.bridge.RoomAudio;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -14,7 +15,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Redirect;
 
 @Mixin(value = Actor.class, remap = false)
-abstract class ActorMixin implements Authority.ActorAccess {
+abstract class ActorMixin implements Authority.ActorAccess, NativePlay.MotionTime {
     @Shadow protected abstract boolean act();
     @Shadow protected int actPriority;
     @Shadow private float time;
@@ -26,6 +27,7 @@ abstract class ActorMixin implements Authority.ActorAccess {
     @Shadow private static int nextID;
     @Shadow private int id;
 
+    @Override public void roomTime(float value) { time = value; }
     @Override public int authorityPriority() { return actPriority; }
     @Override public float authorityTime() { return time; }
     @Override public int authorityNextId() { return nextID; }

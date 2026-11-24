@@ -4,6 +4,7 @@ import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Belongings;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Hero;
 import com.watabou.utils.Bundle;
 import dev.spdmaker.bridge.ActiveSkillState;
+import dev.spdmaker.bridge.MirrorBundles;
 import dev.spdmaker.bridge.ModDataComponent;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
@@ -28,7 +29,8 @@ abstract class HeroDataMixin implements ModDataComponent.Holder, ActiveSkillStat
     @Redirect(method = "storeInBundle(Lcom/watabou/utils/Bundle;)V", at = @At(value = "INVOKE",
             target = "Lcom/shatteredpixel/shatteredpixeldungeon/actors/hero/Belongings;storeInBundle(Lcom/watabou/utils/Bundle;)V"))
     private void spdBridge$storeData(Belongings belongings, Bundle bundle) {
-        belongings.storeInBundle(bundle);
+        // The room publishes the same vanilla belongings fields in their own segment.
+        if (!MirrorBundles.capturing()) belongings.storeInBundle(bundle);
         if (spdBridge$data != null) spdBridge$data.store(bundle);
         if (spdBridge$skills != null) spdBridge$skills.store(bundle);
     }

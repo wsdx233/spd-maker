@@ -725,7 +725,7 @@ public final class RoomScene extends PixelScene {
         old.close();
     }
 
-    private static final class Session implements LifecycleListener {
+    static final class Session implements LifecycleListener {
         private final Application app;
         private RoomServer server;
         private RoomClient client;
@@ -752,7 +752,7 @@ public final class RoomScene extends PixelScene {
             if (closed || binding || client != null) return;
             try {
                 Authority.prepareLobby();
-                client = new RoomClient(address, Game.version, name, hero);
+                client = new RoomClient(address, Game.version, name, hero, server);
             } catch (RuntimeException e) {
                 feedback("connect_failed", localizedStatus(Objects.toString(e.getMessage(), e.getClass().getSimpleName())));
                 if (server != null) { server.close(); server = null; }
@@ -760,8 +760,15 @@ public final class RoomScene extends PixelScene {
         }
 
         void tick() {
-            if (server != null) server.tick();
-            if (client != null) client.tick();
+            tick(client, server);
+        }
+
+        static void tick(RoomClient client, RoomServer server) {
+            if (server != null) {
+                if (client != null) client.tick(); // Admit HELLO/ACKs before the authority drains its inbox.
+                server.tick();
+            }
+            if (client != null) client.tick(); // Install this tick's authoritative response, including deltas.
         }
 
         void host() {

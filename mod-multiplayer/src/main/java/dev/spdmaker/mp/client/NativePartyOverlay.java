@@ -77,6 +77,7 @@ final class NativePartyOverlay {
         private Wire.Snapshot last;
         private float expand = 1;
         private int teammateCount;
+        private final RectF placed = new RectF();
         private com.shatteredpixel.shatteredpixeldungeon.messages.Languages language;
 
         Roster(NativeRoom room, RoomClient client) {
@@ -95,17 +96,29 @@ final class NativePartyOverlay {
 
         void present(RectF lane) {
             Wire.Snapshot next = client.snapshot();
-            if (next != last || language != com.shatteredpixel.shatteredpixeldungeon.messages.Messages.lang()) {
+            boolean translated = language != com.shatteredpixel.shatteredpixeldungeon.messages.Messages.lang();
+            boolean changed = translated;
+            if (next != last || translated) {
                 language = com.shatteredpixel.shatteredpixeldungeon.messages.Messages.lang();
                 last = next;
-                teammateCount = 0;
-                if (next != null && next.depth != 0) for (Wire.Member member : next.members) {
-                    if (member.id != client.playerId() && teammateCount < rows.length) rows[teammateCount++].apply(member);
+                int count = 0;
+                if (next != null && next.depth != 0) for (int i = 0; i < next.members.size(); i++) {
+                    Wire.Member member = next.members.get(i);
+                    if (member.id != client.playerId() && count < rows.length) {
+                        changed |= rows[count++].apply(member, translated);
+                    }
                 }
-                if (teammateCount > 0) title.text(text("party", teammateCount + 1));
+                if (count != teammateCount || translated) {
+                    teammateCount = count;
+                    if (count > 0) title.text(text("party", count + 1));
+                    changed = true;
+                }
             }
             visible = active = teammateCount > 0 && lane.height() >= HudRails.HEADER && lane.width() >= 54;
-            if (!visible) return;
+            if (!visible) { placed.setEmpty(); return; }
+            if (!changed && expand == (room.rosterCollapsed ? 0 : 1) && lane.left == placed.left
+                    && lane.top == placed.top && lane.right == placed.right && lane.bottom == placed.bottom) return;
+            placed.set(lane.left, lane.top, lane.right, lane.bottom);
             float x = lane.left, y = lane.top;
             header.place(x, y, Math.min(lane.width(), Math.max(46, title.width() + 17)), HudRails.HEADER);
             title.setPos(x + 13, y + 3);
@@ -148,7 +161,13 @@ final class NativePartyOverlay {
                 skull.scale.set(.6f);
             }
 
-            void apply(Wire.Member next) {
+            boolean apply(Wire.Member next, boolean translated) {
+                // Countdown-only snapshots carry fresh Member objects but identical display inputs.
+                if (!translated && member != null && member.id == next.id && member.name.equals(next.name)
+                        && member.color == next.color && member.hp == next.hp && member.maxHp == next.maxHp
+                        && member.armorTier == next.armorTier && member.heroClass == next.heroClass
+                        && member.depth == next.depth && member.branch == next.branch && member.decision == next.decision
+                        && member.waitRounds == next.waitRounds && sameCaption(member.intent, next.intent)) return false;
                 member = next;
                 relayout = true;
                 lastOpacity = -1;
@@ -165,6 +184,11 @@ final class NativePartyOverlay {
                     tier = member.armorTier;
                     add(avatar = HeroSprite.avatar(type, tier));
                 }
+                return true;
+            }
+
+            private boolean sameCaption(Wire.Intent a, Wire.Intent b) {
+                return a == b || a != null && b != null && a.kind == b.kind && a.turns == b.turns && a.detail.equals(b.detail);
             }
 
             @Override void place(float x, float y, float width, float height) {
@@ -255,6 +279,7 @@ final class NativePartyOverlay {
             this.room = room;
             this.mirror = mirror;
             camera = Camera.main;
+            active = false; // Children are positioned and faded explicitly by draw().
             add(routes);
             add(boxes);
             add(symbols);
@@ -272,32 +297,51 @@ final class NativePartyOverlay {
             Wire.Snapshot view = client.joined() && client.playing() && room.showsPartyMap() ? client.snapshot() : null;
             if (view != null && (Dungeon.level == null || view.depth != Dungeon.depth || view.branch != Dungeon.branch
                     || view.width != Dungeon.level.width() || view.height != Dungeon.level.height())) view = null;
-            if (last != view) {
-                last = view;
+            if (view == null) {
+                if (last != null) updateRoutes(null);
+                last = null;
+                rejectedAt = Float.NEGATIVE_INFINITY;
+                return;
+            }
+            // Route previews and rejected clicks are local feedback even in a one-seat room.
+            boolean party = view.members.size() > 1;
+            boxes.visible = symbols.visible = party;
+            if (party && last != view && !sameSymbols(last, view)) {
                 used = 0;
                 for (Image[] slot : icons) for (Image icon : slot) if (icon != null) icon.visible = false;
-                if (view != null) {
-                    for (Wire.Member member : view.members) {
-                        if (member.intent != null) {
-                            drawIntent(view, member);
-                        } else if (member.id != client.playerId() && member.cell >= 0 && view.visible[member.cell] != 0) {
-                            if (member.decision == Wire.Decision.THINKING) {
-                                drawIcon(view, member, member.cell, CHOOSING, Icons.INFO);
-                            } else if (member.decision == Wire.Decision.WAIT_ME) {
-                                drawIcon(view, member, member.cell, WAITING, Icons.BUSY);
-                            }
+                for (Wire.Member member : view.members) {
+                    if (member.intent != null) {
+                        drawIntent(view, member);
+                    } else if (member.id != client.playerId() && member.cell >= 0 && view.visible[member.cell] != 0) {
+                        if (member.decision == Wire.Decision.THINKING) {
+                            drawIcon(view, member, member.cell, CHOOSING, Icons.INFO);
+                        } else if (member.decision == Wire.Decision.WAIT_ME) {
+                            drawIcon(view, member, member.cell, WAITING, Icons.BUSY);
                         }
                     }
                 }
                 for (int i = used; i < pixels.size(); i++) pixels.get(i).visible = false;
             }
+            last = view;
             updateRoutes(view);
-            updateMarks(view);
+            if (party) updateMarks(view);
             float opacity = 1f - (Game.timeTotal - rejectedAt) / .55f;
-            if (view == null) rejectedAt = Float.NEGATIVE_INFINITY;
-            rejected.visible = view != null && opacity > 0f;
+            rejected.visible = opacity > 0f;
             if (rejected.visible) rejected.alpha(.58f * opacity);
             super.draw();
+        }
+
+        private static boolean sameSymbols(Wire.Snapshot old, Wire.Snapshot view) {
+            if (old == null || old.width != view.width || old.depth != view.depth || old.branch != view.branch
+                    || old.members.size() != view.members.size()) return false;
+            for (int i = 0; i < view.members.size(); i++) {
+                Wire.Member a = old.members.get(i), b = view.members.get(i);
+                if (a.id != b.id || a.color != b.color || a.cell != b.cell || a.decision != b.decision
+                        || a.cell >= 0 && old.visible[a.cell] != view.visible[b.cell]) return false;
+                if (a.intent != b.intent && (a.intent == null || b.intent == null || a.intent.kind != b.intent.kind
+                        || a.intent.cell != b.intent.cell || hasRoute(a) != hasRoute(b))) return false;
+            }
+            return true;
         }
 
         private void updateRoutes(Wire.Snapshot view) {
