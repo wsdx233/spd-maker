@@ -65,10 +65,18 @@ import com.watabou.utils.Reflection;
 import com.watabou.utils.SparseArray;
 import com.watabou.utils.PathFinder;
 import dev.spdmaker.api.Names;
+import dev.spdmaker.api.level.FloorSpec;
 import dev.spdmaker.bridge.ContentBundles;
 import dev.spdmaker.bridge.HeroArchetypes;
+import dev.spdmaker.bridge.LevelFeatures;
 import dev.spdmaker.bridge.MirrorBundles;
+import dev.spdmaker.bridge.MirrorMapArt;
+import dev.spdmaker.bridge.MirrorTerrain;
 import dev.spdmaker.bridge.NativePlay;
+import dev.spdmaker.bridge.RegisteredBlob;
+import dev.spdmaker.bridge.RegisteredPlant;
+import dev.spdmaker.bridge.RegisteredTrap;
+import dev.spdmaker.bridge.RegisteredLevel;
 import dev.spdmaker.bridge.RegisteredWeapon;
 import dev.spdmaker.bridge.RoomEffects;
 import dev.spdmaker.bridge.RoomEffects.SpritePresentation;
@@ -156,12 +164,7 @@ final class NativeMirror {
     }
 
     HeroSprite partySprite(int seat) {
-        for (AllyData data : allyData) {
-            if (data.seat == seat) {
-                Ally ally = allies.get(data.id);
-                return ally == null ? null : ally.sprite;
-            }
-        }
+        for (Ally ally : allies.values()) if (ally.seat == seat) return ally.sprite;
         return null;
     }
 
@@ -174,7 +177,8 @@ final class NativeMirror {
         MapData next = map(state);
         return installed == null || installed.depth != state.depth || installed.branch != state.branch
                 || next.width != geometry.width || next.height != geometry.height || !next.type.equals(geometry.type)
-                || next.variance != geometry.variance;
+                || next.variance != geometry.variance || next.theme != geometry.theme
+                || !Objects.equals(next.tiles, geometry.tiles) || !Objects.equals(next.water, geometry.water);
     }
 
     InterlevelScene.Mode arrivalMode(MirrorState state) throws IOException {
@@ -201,7 +205,8 @@ final class NativeMirror {
             BossHealthBar.assignBoss(null);
             playing = null;
             try (MirrorBundles scope = check.scope()) {
-                Level next = LEVELS.get(map.type).get();
+                Level next = map.theme == null ? LEVELS.get(map.type).get()
+                        : RegisteredLevel.mirror(map.theme, map.tiles, map.water);
                 next.version = map.version;
                 next.feeling = map.feeling;
                 next.setSize(map.width, map.height);
@@ -233,7 +238,7 @@ final class NativeMirror {
                 level.buildFlagMaps();
                 level.cleanWalls();
                 applyHero(self, scope);
-                applyEntities(actors, null, null);
+                applyEntities(actors, null, null, false, false);
                 level.buildFlagMaps();
                 level.cleanWalls();
             }
@@ -262,6 +267,7 @@ final class NativeMirror {
         private final Check check;
         private EntityData entities;
         private boolean geometryApplied;
+        private boolean featuresStaged, blobsStaged;
         private Map<Integer, Saved<Mob>> entering;
 
         Frame(MirrorState state, MapData map) {
@@ -281,7 +287,9 @@ final class NativeMirror {
         private EntityData entities() throws IOException, JSONException {
             if (entities == null) {
                 entities = check.entities(json(state.section(MirrorState.ENTITIES)));
-                if (entities.actorIds.contains(heroId)) throw invalid("duplicate seat actor ID");
+                if (entities.actorIds.contains(heroId) || entities.reveal != null && entities.reveal.actorIds.contains(heroId)) {
+                    throw invalid("duplicate seat actor ID");
+                }
             }
             return entities;
         }
@@ -296,10 +304,63 @@ final class NativeMirror {
             }
         }
 
+        private void reveal(RevealData step, NativePlay.SceneAccess scene) throws IOException, JSONException {
+            if (geometryApplied) return;
+            boolean[] oldFov = geometry.fov;
+            geometry(scene);
+            try (MirrorBundles scope = check.scope()) {
+                if (step != null) {
+                    BitSet cells = (BitSet) step.cells.clone();
+                    // This may be a coalesced client frame; don't overwrite records we already saw.
+                    for (int cell = cells.nextSetBit(0); cell >= 0; cell = cells.nextSetBit(cell + 1)) {
+                        if (oldFov[cell]) cells.clear(cell);
+                    }
+                    Map<Integer, Saved<Heap>> next = new LinkedHashMap<>(heaps);
+                    next.keySet().removeIf(cells::get);
+                    for (Map.Entry<Integer, Saved<Heap>> entry : records(step.heaps, "pos", Heap.class, heaps).entrySet()) {
+                        if (cells.get(entry.getKey())) next.put(entry.getKey(), entry.getValue());
+                    }
+                    applyHeaps(next, scene);
+                    revealFeatures(level.plants, step.plants, cells, Plant.class);
+                    featuresStaged = !cells.isEmpty();
+                    revealFeatures(level.traps, step.traps, cells, Trap.class);
+                    for (int i = 0; i < step.mobs.length(); i++) {
+                        JSONObject record = step.mobs.getJSONObject(i);
+                        int id = record.getInt("id");
+                        if (!cells.get(record.getInt("pos")) || actor(id) != null) continue;
+                        Mob mob = load(record, Mob.class);
+                        scene.addMob(mob);
+                        level.mobs.add(mob);
+                        enter(id, new Saved<>(record, mob));
+                    }
+                    blobsStaged = stageBlobs(step.blobs, cells, map.fov, scene);
+                } else {
+                    blobsStaged = stageBlobs(List.of(), null, map.fov, scene);
+                }
+            }
+            for (Mob mob : level.mobs) {
+                // Moving actors are made visible by their own cue; do not prolong offscreen actors.
+                if (mob.sprite != null && mob.isAlive()) mob.sprite.visible = map.fov[mob.pos];
+            }
+            projectActors(entering);
+        }
+
+        private void enter(int id, Saved<Mob> actor) {
+            if (entering == null) entering = new HashMap<>();
+            entering.put(id, actor);
+        }
         Char beginMotion(RoomEffects.Event cue, NativePlay.SceneAccess scene) throws IOException {
             try {
                 Char actor = actor(cue.actor);
-                if (actor == Dungeon.hero) geometry(scene);
+                if (!geometryApplied) {
+                    EntityData incoming = state.changed(installed, MirrorState.ENTITIES) ? entities() : null;
+                    RevealData step = incoming == null ? null : incoming.reveal;
+                    if (step != null && step.matches(cue) && (actor instanceof Hero || incoming.hasAlly(cue.actor))) {
+                        reveal(step, scene);
+                    } else if (step == null && actor == Dungeon.hero) {
+                        reveal(null, scene);
+                    }
+                }
                 if (actor != null || !state.changed(installed, MirrorState.ENTITIES)) return actor;
                 // Only materialize the arriving actor. HP comes from the motion cue, not the final frame.
                 EntityData incoming = entities();
@@ -314,8 +375,7 @@ final class NativeMirror {
                     mob.pos = cue.from;
                     mob.HP = Math.min(mob.HT, cue.value);
                     scene.addMob(mob);
-                    if (entering == null) entering = new HashMap<>();
-                    entering.put(cue.actor, saved);
+                    enter(cue.actor, saved);
                     return mob;
                 }
                 for (AllyData ally : incoming.allies) {
@@ -329,6 +389,7 @@ final class NativeMirror {
 
         private void commitArrivals(EntityData incoming) throws JSONException {
             if (entering == null) return;
+            mobs.putAll(entering);
             for (int i = 0; i < incoming.mobs.length(); i++) {
                 JSONObject record = incoming.mobs.getJSONObject(i);
                 int id = record.getInt("id");
@@ -339,7 +400,6 @@ final class NativeMirror {
                 if (mob.pos != pos && mob.sprite != null) mob.sprite.place(pos);
                 mob.pos = pos;
                 mob.HP = record.getInt("HP");
-                mobs.put(id, arrival);
             }
         }
     }
@@ -359,7 +419,7 @@ final class NativeMirror {
                 if (self != null) applyHero(self, scope);
                 if (actors != null) {
                     frame.commitArrivals(actors);
-                    applyEntities(actors, scene, effects);
+                    applyEntities(actors, scene, effects, frame.featuresStaged, frame.blobsStaged);
                 }
             }
             syncAllies(scene); // The initial floor is installed before a GameScene exists.
@@ -418,19 +478,27 @@ final class NativeMirror {
         hero.pos = cell;
         hero.HT = data.ht;
         hero.HP = Math.min(hp, data.ht);
-        HeroSprite sprite = NativePlay.allySprite(hero, data.tier);
+        HeroSprite sprite = NativePlay.allySprite(hero, data.tier, data.sheet);
         scene.addAlly(sprite);
-        Ally ally = new Ally(hero, sprite, data.tier);
+        Ally ally = new Ally(hero, sprite, data.tier, data.seat, data.sheet);
         allies.put(data.id, ally);
         return ally;
     }
 
-    private void projectActors() {
+    private void projectActors() { projectActors(null); }
+
+    private void projectActors(Map<Integer, Saved<Mob>> entering) {
         Map<Integer, Char> actors = new HashMap<>();
         if (Dungeon.hero.isAlive()) actors.put(heroId, Dungeon.hero);
         for (Map.Entry<Integer, Saved<Mob>> entry : mobs.entrySet()) {
             Mob mob = entry.getValue().object;
             if (mob.isAlive() && level.heroFOV[mob.pos]) actors.put(entry.getKey(), mob);
+        }
+        if (entering != null) {
+            for (Map.Entry<Integer, Saved<Mob>> entry : entering.entrySet()) {
+                Mob mob = entry.getValue().object;
+                if (mob.isAlive() && level.heroFOV[mob.pos]) actors.put(entry.getKey(), mob);
+            }
         }
         for (Map.Entry<Integer, Ally> entry : allies.entrySet()) {
             Hero hero = entry.getValue().hero;
@@ -483,7 +551,7 @@ final class NativeMirror {
 
     private MapData map(MirrorState state) throws IOException {
         byte[] bytes = state.section(MirrorState.MAP);
-        if (state.depth < 1 || state.depth > 30 || state.branch < 0 || state.branch > 1) {
+        if (state.depth < 1 || state.depth > FloorSpec.MAX_DEPTH || state.branch < 0 || state.branch > FloorSpec.MAX_BRANCH) {
             throw invalid("floor identifier");
         }
         if (parsedMapBytes != bytes) {
@@ -498,7 +566,13 @@ final class NativeMirror {
     }
 
     private void applyMap(MapData map, boolean custom) throws JSONException, IOException {
-        System.arraycopy(map.terrain, 0, level.map, 0, map.cells);
+        int[] render = MirrorTerrain.get(level);
+        if (render == null) MirrorTerrain.install(level, map.terrain.clone());
+        else System.arraycopy(map.terrain, 0, render, 0, map.cells);
+        for (int i = 0; i < map.cells; i++) {
+            // Native simulation helpers expect Terrain.flags to be indexable and unseen cells to be solid.
+            level.map[i] = map.terrain[i] == MirrorTerrain.UNKNOWN ? Terrain.WALL : map.terrain[i];
+        }
         System.arraycopy(map.visited, 0, level.visited, 0, map.cells);
         System.arraycopy(map.mapped, 0, level.mapped, 0, map.cells);
         System.arraycopy(map.fov, 0, level.heroFOV, 0, map.cells);
@@ -556,6 +630,7 @@ final class NativeMirror {
         Dungeon.gold = self.gold;
         Dungeon.energy = self.energy;
         NativePlay.ghostQuestCompleted(self.ghostQuestCompleted);
+        boolean changedArt = NativePlay.localHeroArt(self.sheet, self.portrait);
 
         // Reuse exact same server item across hero-only frames without running additive item restores again.
         // A reused bag covers its entire subtree, which is itself checked against the transmitted item IDs.
@@ -652,7 +727,7 @@ final class NativeMirror {
                 sprite.turnTo(oldPos, hero.pos);
                 sprite.place(hero.pos);
             }
-            if (sprite instanceof HeroSprite && (oldTier != hero.tier() || oldClass != hero.heroClass)) {
+            if (sprite instanceof HeroSprite && (oldTier != hero.tier() || oldClass != hero.heroClass || changedArt)) {
                 ((HeroSprite) sprite).disguise(hero.heroClass);
                 GameScene.updateAvatar();
             } else if (alive && !hero.isAlive()) {
@@ -670,21 +745,18 @@ final class NativeMirror {
         }
     }
 
-    private void applyEntities(EntityData data, NativePlay.SceneAccess scene, NativeEffects effects)
-            throws JSONException, IOException {
+    private void applyEntities(EntityData data, NativePlay.SceneAccess scene, NativeEffects effects,
+                               boolean featuresStaged, boolean blobsStaged) throws JSONException, IOException {
         Map<Integer, Saved<Mob>> nextMobs = records(data.mobs, "id", Mob.class, mobs);
         Map<Integer, Saved<Heap>> nextHeaps = records(data.heaps, "pos", Heap.class, heaps);
-        boolean changedPlants = changedRecords(lastEntities, data.raw, "plants");
-        boolean changedTraps = changedRecords(lastEntities, data.raw, "traps");
+        boolean changedPlants = featuresStaged || changedRecords(lastEntities, data.raw, "plants");
+        boolean changedTraps = featuresStaged || changedRecords(lastEntities, data.raw, "traps");
         boolean changedTargets = changedRecords(lastEntities, data.raw, "targeted_cells");
-        boolean changedBlobs = changedRecords(lastEntities, data.raw, "blobs");
+        boolean changedBlobs = blobsStaged || changedRecords(lastEntities, data.raw, "blobs");
 
         level.mobs.clear();
         for (Saved<Mob> saved : nextMobs.values()) level.mobs.add(saved.object);
-        level.heaps.clear();
-        for (Saved<Heap> saved : nextHeaps.values()) {
-            if (!saved.object.isEmpty()) level.heaps.put(saved.object.pos, saved.object);
-        }
+        applyHeaps(nextHeaps, scene);
         if (changedPlants) {
             int[] previous = level.plants.keyArray();
             level.plants.clear();
@@ -736,40 +808,9 @@ final class NativeMirror {
                 Mob mob = saved.object;
                 if (mob.sprite == null) scene.addMob(mob);
             }
-            for (Map.Entry<Integer, Saved<Heap>> entry : heaps.entrySet()) {
-                Heap old = entry.getValue().object;
-                Saved<Heap> replacement = nextHeaps.get(entry.getKey());
-                if (old.sprite == null || replacement != null && replacement.object == old) continue;
-                if (replacement != null && !replacement.object.isEmpty()) {
-                    replacement.object.sprite = old.sprite;
-                    old.sprite = null;
-                    replacement.object.sprite.link(replacement.object);
-                } else {
-                    remove(old.sprite);
-                }
-            }
-            for (Heap heap : level.heaps.valueList()) if (heap.sprite == null) scene.addHeap(heap);
         }
         mobs = nextMobs;
-        heaps = nextHeaps;
-
-        if (changedBlobs) {
-            Map<Class<? extends Blob>, Blob> oldBlobs = new HashMap<>(level.blobs);
-            level.blobs.clear();
-            for (BlobData record : data.blobs) {
-                Blob blob = oldBlobs.remove(record.type);
-                if (blob == null) blob = Reflection.newInstance(record.type);
-                if (blob == null) throw invalid("could not create native blob");
-                blob.cur = record.density;
-                blob.volume = record.volume;
-                blob.area.setEmpty();
-                level.blobs.put(record.type, blob);
-                if (scene != null && blob.emitter == null) scene.addBlob(blob);
-            }
-            for (Blob old : oldBlobs.values()) remove(old.emitter);
-            // Certain blobs override LOS and solidity. Only rebuild flags when density changes.
-            if (scene != null) level.buildFlagMaps();
-        }
+        if (changedBlobs) applyBlobs(data.blobs, scene);
 
         if (changedTargets) {
             if (scene != null) for (TargetedCell old : TargetedCell.cells.valueList()) remove(old);
@@ -786,13 +827,115 @@ final class NativeMirror {
         bossBleeding = data.bossBleeding;
     }
 
+    private void applyHeaps(Map<Integer, Saved<Heap>> next, NativePlay.SceneAccess scene) {
+        level.heaps.clear();
+        for (Saved<Heap> saved : next.values()) {
+            if (!saved.object.isEmpty()) level.heaps.put(saved.object.pos, saved.object);
+        }
+        if (scene != null) {
+            for (Map.Entry<Integer, Saved<Heap>> entry : heaps.entrySet()) {
+                Heap old = entry.getValue().object;
+                Saved<Heap> replacement = next.get(entry.getKey());
+                if (old.sprite == null || replacement != null && replacement.object == old) continue;
+                if (replacement != null && !replacement.object.isEmpty()) {
+                    replacement.object.sprite = old.sprite;
+                    old.sprite = null;
+                    replacement.object.sprite.link(replacement.object);
+                } else {
+                    remove(old.sprite);
+                }
+            }
+            for (Heap heap : level.heaps.valueList()) if (heap.sprite == null) scene.addHeap(heap);
+        }
+        heaps = next;
+    }
+
+    private static <T extends Bundlable> void revealFeatures(SparseArray<T> layer, JSONArray records, BitSet cells,
+            Class<T> type) throws JSONException, IOException {
+        for (int cell = cells.nextSetBit(0); cell >= 0; cell = cells.nextSetBit(cell + 1)) {
+            if (layer.get(cell) != null) {
+                layer.remove(cell);
+                GameScene.updateMap(cell);
+            }
+        }
+        for (int i = 0; i < records.length(); i++) {
+            JSONObject record = records.getJSONObject(i);
+            int cell = record.getInt("pos");
+            if (cells.get(cell)) {
+                layer.put(cell, load(record, type));
+                GameScene.updateMap(cell);
+            }
+        }
+    }
+
+    private boolean stageBlobs(List<BlobData> reveal, BitSet cells, boolean[] fov, NativePlay.SceneAccess scene)
+            throws IOException {
+        if (reveal.isEmpty() && level.blobs.values().isEmpty()) return false;
+        Map<Object, BlobData> next = new LinkedHashMap<>();
+        boolean changed = false;
+        for (Blob blob : level.blobs.values()) {
+            RegisteredBlob.RoomArt art = blob instanceof RegisteredBlob ? ((RegisteredBlob) blob).roomArt() : null;
+            BlobData data = new BlobData(blob.getClass(), art, fov.length);
+            for (int i = 0; i < fov.length; i++) {
+                int density = blob.cur[i];
+                if (fov[i] && (cells == null || !cells.get(i))) {
+                    data.density[i] = density;
+                    data.volume += density;
+                } else if (density != 0) changed = true;
+            }
+            next.put(data.key(), data);
+        }
+        for (BlobData blob : reveal) {
+            for (int cell = cells.nextSetBit(0); cell >= 0; cell = cells.nextSetBit(cell + 1)) {
+                if (blob.density[cell] == 0) continue;
+                BlobData data = next.computeIfAbsent(blob.key(), key -> new BlobData(blob.type, blob.art, fov.length));
+                data.density[cell] = blob.density[cell];
+                data.volume += blob.density[cell];
+                changed = true;
+            }
+        }
+        if (changed) {
+            List<BlobData> retained = new ArrayList<>(next.values());
+            retained.removeIf(blob -> blob.volume == 0);
+            applyBlobs(retained, scene);
+        }
+        return changed;
+    }
+
+    private void applyBlobs(List<BlobData> records, NativePlay.SceneAccess scene) throws IOException {
+        Map<Object, Blob> oldBlobs = new HashMap<>();
+        for (Blob old : level.blobs.values()) {
+            oldBlobs.put(old instanceof RegisteredBlob ? ((RegisteredBlob) old).contentId() : old.getClass(), old);
+        }
+        level.blobs.clear();
+        for (BlobData record : records) {
+            Blob blob = oldBlobs.remove(record.key());
+            if (record.art != null) {
+                if (blob == null || !((RegisteredBlob) blob).matchesRoomArt(record.art)) {
+                    if (blob != null) remove(blob.emitter);
+                    blob = RegisteredBlob.mirror(record.art);
+                }
+            } else if (blob == null) blob = Reflection.newInstance(record.type);
+            if (blob == null) throw invalid("could not create native blob");
+            blob.cur = record.density;
+            blob.volume = record.volume;
+            blob.area.setEmpty();
+            LevelFeatures.restoreBlob(level, blob);
+            if (scene != null && blob.emitter == null) scene.addBlob(blob);
+        }
+        for (Blob old : oldBlobs.values()) remove(old.emitter);
+        // Certain blobs override LOS and solidity. Only rebuild flags when density changes.
+        if (scene != null) level.buildFlagMaps();
+    }
+
     private void syncAllies(NativePlay.SceneAccess scene) {
         Set<Integer> retained = new HashSet<>();
         for (AllyData data : allyData) {
             retained.add(data.id);
             Ally ally = allies.get(data.id);
             // Keep the same sprite if this ally was introduced during motion playback.
-            if (ally == null || ally.hero.heroClass != data.heroClass || ally.tier != data.tier) {
+            if (ally == null || ally.hero.heroClass != data.heroClass || ally.tier != data.tier
+                    || !Objects.equals(ally.sheet, data.sheet)) {
                 if (ally != null) remove(ally.sprite);
                 ally = addAlly(data, data.pos, data.hp, scene);
             }
@@ -917,9 +1060,16 @@ final class NativeMirror {
     private static final class Ally {
         final Hero hero;
         final HeroSprite sprite;
-        final int tier;
+        final int tier, seat;
+        final String sheet;
         int spriteStates;
-        Ally(Hero hero, HeroSprite sprite, int tier) { this.hero = hero; this.sprite = sprite; this.tier = tier; }
+        Ally(Hero hero, HeroSprite sprite, int tier, int seat, String sheet) {
+            this.hero = hero;
+            this.sprite = sprite;
+            this.tier = tier;
+            this.seat = seat;
+            this.sheet = sheet;
+        }
     }
     private static String archetype(JSONObject hero) throws IOException {
         String key = HeroArchetypes.SAVE_ID;
@@ -929,10 +1079,15 @@ final class NativeMirror {
         return id;
     }
 
+    private static String heroArt(JSONObject data, String key, String owner) throws IOException {
+        if (owner == null && data.has(key)) throw invalid("room hero art without an archetype");
+        return textureReference(data, key, owner);
+    }
+
     static final class AllyData {
         final int seat, id, pos, tier, hp, ht, spriteStates;
         final HeroClass heroClass;
-        final String name;
+        final String name, sheet, portrait;
         AllyData(int seat, JSONObject data, int cells) throws IOException {
             this.seat = seat;
             id = integer(data, "actorId", 1, Integer.MAX_VALUE);
@@ -941,7 +1096,10 @@ final class NativeMirror {
             hp = integer(data, "hp", 0, MAX_COUNTER);
             ht = integer(data, "ht", 1, MAX_COUNTER);
             spriteStates = integer(data, "spriteStates", 0, RoomVisuals.BUFF_STATE_MASK);
-            heroClass = HeroArchetypes.restoreClass(enumValue(data, "class", HeroClass.class), archetype(data));
+            String owner = archetype(data);
+            heroClass = HeroArchetypes.restoreClass(enumValue(data, "class", HeroClass.class), null);
+            sheet = heroArt(data, HeroArchetypes.ROOM_SHEET, owner);
+            portrait = heroArt(data, HeroArchetypes.ROOM_AVATAR, owner);
             name = string(data, "name", 128);
         }
     }
@@ -950,6 +1108,8 @@ final class NativeMirror {
         private static final int[] NO_VAULT_LOCKS = new int[0];
         final JSONObject raw;
         final String type;
+        final FloorSpec.Theme theme;
+        final String tiles, water;
         final int width, height, cells, version, distance;
         final long variance;
         final boolean locked;
@@ -961,7 +1121,15 @@ final class NativeMirror {
         MapData(JSONObject raw) throws IOException {
             this.raw = raw;
             type = string(raw, "levelClass", 160);
-            if (!LEVELS.containsKey(type)) throw invalid("unsupported level type");
+            if (type.equals(RegisteredLevel.class.getName())) {
+                theme = enumValue(raw, MirrorMapArt.THEME, FloorSpec.Theme.class);
+                tiles = textureReference(raw, MirrorMapArt.TILES, null);
+                water = textureReference(raw, MirrorMapArt.WATER, null);
+            } else {
+                if (!LEVELS.containsKey(type)) throw invalid("unsupported level type");
+                theme = null;
+                tiles = water = null;
+            }
             version = integer(raw, "version", Game.versionCode, Game.versionCode);
             width = integer(raw, "width", 3, MAX_SIDE);
             height = integer(raw, "height", 3, MAX_SIDE);
@@ -974,10 +1142,17 @@ final class NativeMirror {
             music = enumValue(raw, "music", RoomMusic.class);
             JSONArray tiles = array(raw, "map", cells, cells);
             terrain = new int[cells];
-            for (int i = 0; i < cells; i++) terrain[i] = integer(tiles.opt(i), 0, Terrain.CUSTOM_DECO_WTR, "terrain");
             fov = booleans(raw, "fov", cells);
             visited = booleans(raw, "visited", cells);
             mapped = booleans(raw, "mapped", cells);
+            for (int i = 0; i < cells; i++) {
+                int tile = integer(tiles.opt(i), 0, MirrorTerrain.UNKNOWN, "terrain");
+                if (tile != MirrorTerrain.UNKNOWN && (tile > Terrain.CUSTOM_DECO_WTR
+                        || !fov[i] && !visited[i] && !mapped[i]) || tile == MirrorTerrain.UNKNOWN && fov[i]) {
+                    throw invalid("terrain outside map knowledge");
+                }
+                terrain[i] = tile;
+            }
             if (!raw.has("vaultLocks")) {
                 vaultLocks = NO_VAULT_LOCKS;
             } else {
@@ -996,10 +1171,18 @@ final class NativeMirror {
         }
     }
 
+    private static String textureReference(JSONObject data, String key, String owner) throws IOException {
+        if (!data.has(key)) return null;
+        String value = string(data, key, 384);
+        if (!MirrorMapArt.validReference(value, owner)) throw invalid("room texture reference");
+        return value;
+    }
+
     private static final class HeroData {
         final JSONObject raw;
         final int gold, energy, actor, actionBuff;
         final boolean ghostQuestCompleted, resting;
+        final String sheet, portrait;
         final List<JSONObject> items = new ArrayList<>();
         int[] ids;
         HeroData(JSONObject raw, JSONObject hero) throws IOException {
@@ -1010,18 +1193,35 @@ final class NativeMirror {
             actionBuff = integer(raw, "actionBuff", 0, Integer.MAX_VALUE);
             ghostQuestCompleted = bool(raw.opt("ghostQuestCompleted"), "ghost quest completion");
             resting = bool(raw.opt("resting"), "hero resting");
+            String owner = archetype(hero);
+            sheet = heroArt(raw, HeroArchetypes.ROOM_SHEET, owner);
+            portrait = heroArt(raw, HeroArchetypes.ROOM_AVATAR, owner);
         }
     }
 
     private static final class BlobData {
         final Class<? extends Blob> type;
+        final RegisteredBlob.RoomArt art;
         final int[] density;
         int volume;
 
-        BlobData(Class<? extends Blob> type, int cells) {
+        BlobData(Class<? extends Blob> type, RegisteredBlob.RoomArt art, int cells) {
             this.type = type;
+            this.art = art;
             density = new int[cells];
         }
+
+        Object key() { return art == null ? type : art.id; }
+    }
+
+    private static final class RevealData {
+        final BitSet cells = new BitSet();
+        final Set<Integer> actorIds = new HashSet<>();
+        final List<BlobData> blobs = new ArrayList<>();
+        JSONArray mobs, heaps, plants, traps;
+        int actor, from, to;
+
+        boolean matches(RoomEffects.Event cue) { return actor == cue.actor && from == cue.from && to == cue.to; }
     }
 
     private static final class EntityData {
@@ -1032,6 +1232,7 @@ final class NativeMirror {
         final List<BlobData> blobs = new ArrayList<>();
         final int bossId;
         final boolean bossBleeding;
+        RevealData reveal;
         EntityData(JSONObject raw, int cells) throws IOException {
             this.raw = raw;
             mobs = array(raw, "mobs", 0, Math.min(MAX_MOBS, cells));
@@ -1039,6 +1240,11 @@ final class NativeMirror {
             bossId = integer(raw, "bossId", 0, Integer.MAX_VALUE);
             bossBleeding = bool(raw.opt("bossBleeding"), "bossBleeding");
             if (bossId == 0 && bossBleeding) throw invalid("missing bleeding boss");
+        }
+
+        boolean hasAlly(int id) {
+            for (AllyData ally : allies) if (ally.id == id) return true;
+            return false;
         }
     }
 
@@ -1063,8 +1269,9 @@ final class NativeMirror {
                 int center = integer(data, "center", 0, map.cells - 1);
                 int x = center % map.width, y = center / map.width;
                 if (x < left || x > right || y < top || y > bottom) throw invalid("transition bounds");
-                integer(data, "dest_depth", 0, 30);
-                integer(data, "dest_branch", 0, 1);
+                if (!knownRectangle(left, top, right + 1, bottom + 1)) throw invalid("hidden transition bounds");
+                integer(data, "dest_depth", 0, FloorSpec.MAX_DEPTH);
+                integer(data, "dest_branch", 0, FloorSpec.MAX_BRANCH);
                 enumValue(data, "type", LevelTransition.Type.class);
                 if (data.has("dest_type")) enumValue(data, "dest_type", LevelTransition.Type.class);
             }
@@ -1074,6 +1281,7 @@ final class NativeMirror {
                 int w = integer(data, "tileW", 1, map.width + 4);
                 int h = integer(data, "tileH", 1, map.height + 4);
                 if (w * h > MAX_CELLS || x + w <= 0 || y + h <= 0) throw invalid("custom tile bounds");
+                if (!knownRectangle(x, y, x + w, y + h)) throw invalid("hidden custom tiles");
                 if (types.get(data).getEnclosingClass() == CityBossLevel.class
                         && (x != 0 || y != 0 || w != map.width || h != map.height || h < 22)) {
                     throw invalid("city boss tile bounds");
@@ -1087,6 +1295,15 @@ final class NativeMirror {
                     }
                 }
             });
+        }
+
+        private boolean knownRectangle(int left, int top, int right, int bottom) {
+            for (int y = Math.max(0, top); y < Math.min(map.height, bottom); y++) {
+                for (int x = Math.max(0, left); x < Math.min(map.width, right); x++) {
+                    if (map.terrain[x + y * map.width] == MirrorTerrain.UNKNOWN) return false;
+                }
+            }
+            return true;
         }
 
         HeroData hero(JSONObject raw) throws IOException {
@@ -1150,42 +1367,15 @@ final class NativeMirror {
         EntityData entities(JSONObject raw) throws IOException {
             tree(raw, 0);
             EntityData result = new EntityData(raw, map.cells);
-            each(result.mobs, Mob.class, data -> {
-                charData(data, true);
-                addUnique(result.actorIds, integer(data, "id", 1, Integer.MAX_VALUE), "actor ID");
-                if (types.get(data).getSimpleName().equals("CrystalSpire") && data.optInt("pos") < 2 * map.width) {
-                    throw invalid("crystal spire position");
-                }
-            });
+            mobs(result.mobs, result.actorIds, cell -> map.fov[cell]);
             if (result.bossId != 0 && !result.actorIds.contains(result.bossId)) throw invalid("boss outside visibility");
-            positions(result.heaps, Heap.class, data -> {
-                enumValue(data, "type", Heap.Type.class);
-                each(array(data, "items", 1, MAX_ITEMS), Item.class, ignored -> {});
-            });
-            positions(array(raw, "plants", 0, Math.min(1024, map.cells)), Plant.class, ignored -> {});
-            positions(array(raw, "traps", 0, Math.min(1024, map.cells)), Trap.class, data -> {
-                if (!bool(data.opt("visible"), "trap visibility")) throw invalid("hidden trap");
-                bool(data.opt("active"), "trap state");
-            });
+            java.util.function.IntPredicate seen = cell -> map.terrain[cell] != MirrorTerrain.UNKNOWN
+                    && (map.visited[cell] || map.fov[cell]);
+            staticEntities(raw, result.heaps, seen);
             positions(array(raw, "targeted_cells", 0, Math.min(1024, map.cells)), TargetedCell.class,
-                    data -> finite(data.opt("time"), "time"));
-            Set<Class<?>> blobTypes = new HashSet<>();
-            each(array(raw, "blobs", 0, MAX_BLOBS), Blob.class, data -> {
-                if (!blobTypes.add(types.get(data))) throw invalid("duplicate blob class");
-                addUnique(result.actorIds, integer(data, "id", 1, Integer.MAX_VALUE), "actor ID");
-                integer(data, "length", map.cells, map.cells);
-                int start = integer(data, "start", 0, map.cells - 1);
-                JSONArray cur = array(data, "cur", 1, map.cells - start);
-                BlobData blob = new BlobData(types.get(data).asSubclass(Blob.class), map.cells);
-                for (int i = 0; i < cur.length(); i++) {
-                    int volume = integer(cur.opt(i), 0, 65_535, "blob volume");
-                    if (volume == 0 && (i == 0 || i == cur.length() - 1)) throw invalid("uncropped blob");
-                    if (volume != 0 && !map.fov[start + i]) throw invalid("blob outside visibility");
-                    blob.density[start + i] = volume;
-                    blob.volume += volume;
-                }
-                result.blobs.add(blob);
-            });
+                    cell -> map.fov[cell], data -> finite(data.opt("time"), "time"));
+            blobs(raw, result.blobs, result.actorIds, cell -> map.fov[cell]);
+            if (raw.has("reveal")) result.reveal = reveal(object(raw.opt("reveal"), "motion reveal"));
             Set<Integer> seats = new HashSet<>();
             for (Iterator<String> keys = raw.keys(); keys.hasNext();) {
                 String key = keys.next();
@@ -1207,8 +1397,98 @@ final class NativeMirror {
             return result;
         }
 
+        private RevealData reveal(JSONObject raw) throws IOException {
+            RevealData result = new RevealData();
+            result.actor = integer(raw, "actor", 1, Integer.MAX_VALUE);
+            result.from = integer(raw, "from", 0, map.cells - 1);
+            result.to = integer(raw, "to", 0, map.cells - 1);
+            if (result.from == result.to) throw invalid("invalid reveal movement");
+            JSONArray cells = array(raw, "cells", 1, map.cells);
+            for (int i = 0; i < cells.length(); i++) {
+                int cell = integer(cells.opt(i), 0, map.cells - 1, "reveal cell");
+                if (!map.fov[cell] || result.cells.get(cell)) throw invalid("hidden or duplicate motion reveal cell");
+                result.cells.set(cell);
+            }
+            result.mobs = array(raw, "mobs", 0, Math.min(MAX_MOBS, map.cells));
+            result.heaps = array(raw, "heaps", 0, map.cells);
+            result.plants = array(raw, "plants", 0, Math.min(1024, map.cells));
+            result.traps = array(raw, "traps", 0, Math.min(1024, map.cells));
+            mobs(result.mobs, result.actorIds, result.cells::get);
+            staticEntities(raw, result.heaps, result.cells::get);
+            blobs(raw, result.blobs, result.actorIds, result.cells::get);
+            return result;
+        }
+
+        private void mobs(JSONArray records, Set<Integer> ids, java.util.function.IntPredicate allowed) throws IOException {
+            each(records, Mob.class, data -> {
+                charData(data, true);
+                int cell = integer(data, "pos", 0, map.cells - 1);
+                if (!allowed.test(cell)) throw invalid("mob outside reveal");
+                addUnique(ids, integer(data, "id", 1, Integer.MAX_VALUE), "actor ID");
+                if (types.get(data).getSimpleName().equals("CrystalSpire") && cell < 2 * map.width) {
+                    throw invalid("crystal spire position");
+                }
+            });
+        }
+
+        private void staticEntities(JSONObject raw, JSONArray heaps, java.util.function.IntPredicate allowed) throws IOException {
+            positions(heaps, Heap.class, allowed, data -> {
+                enumValue(data, "type", Heap.Type.class);
+                if (!bool(data.opt("seen"), "heap visibility")) throw invalid("unseen heap");
+                each(array(data, "items", 1, MAX_ITEMS), Item.class, ignored -> {});
+            });
+            positions(array(raw, "plants", 0, Math.min(1024, map.cells)), Plant.class, allowed, data -> {
+                if (types.get(data) == RegisteredPlant.class) featureArt(data, 15);
+            });
+            positions(array(raw, "traps", 0, Math.min(1024, map.cells)), Trap.class, allowed, data -> {
+                if (!bool(data.opt("visible"), "trap visibility")) throw invalid("hidden trap");
+                bool(data.opt("active"), "trap state");
+                if (types.get(data) == RegisteredTrap.class) {
+                    featureArt(data, 8);
+                    integer(data, MirrorMapArt.SHAPE, 0, 6);
+                }
+            });
+        }
+
+        private void featureArt(JSONObject data, int maxFrame) throws IOException {
+            integer(data, MirrorMapArt.FRAME, 0, maxFrame);
+            textureReference(data, MirrorMapArt.FEATURE, string(data, ContentBundles.ID, Wire.MAX_CONTENT_ID));
+        }
+
+        private void blobs(JSONObject raw, List<BlobData> blobs, Set<Integer> ids,
+                           java.util.function.IntPredicate allowed) throws IOException {
+            Set<Object> blobTypes = new HashSet<>();
+            each(array(raw, "blobs", 0, MAX_BLOBS), Blob.class, data -> {
+                addUnique(ids, integer(data, "id", 1, Integer.MAX_VALUE), "actor ID");
+                integer(data, "length", map.cells, map.cells);
+                int start = integer(data, "start", 0, map.cells - 1);
+                JSONArray cur = array(data, "cur", 1, map.cells - start);
+                Class<? extends Blob> type = types.get(data).asSubclass(Blob.class);
+                RegisteredBlob.RoomArt art = null;
+                if (type == RegisteredBlob.class) {
+                    String style = string(data, RegisteredBlob.ROOM_STYLE, 5);
+                    if (!style.equals("mist") && !style.equals("smoke") && !style.equals("spark")) throw invalid("blob style");
+                    art = new RegisteredBlob.RoomArt(string(data, ContentBundles.ID, Wire.MAX_CONTENT_ID),
+                            string(data, ContentBundles.ROOM_NAME, ContentBundles.MAX_ROOM_NAME),
+                            string(data, ContentBundles.ROOM_DESCRIPTION, ContentBundles.MAX_ROOM_DESCRIPTION),
+                            integer(data, RegisteredBlob.ROOM_COLOR, 0, 0xFFFFFF), style);
+                }
+                BlobData blob = new BlobData(type, art, map.cells);
+                if (!blobTypes.add(blob.key())) throw invalid("duplicate blob");
+                for (int i = 0; i < cur.length(); i++) {
+                    int volume = integer(cur.opt(i), 0, 65_535, "blob volume");
+                    if (volume == 0 && (i == 0 || i == cur.length() - 1)) throw invalid("uncropped blob");
+                    if (volume != 0 && !allowed.test(start + i)) throw invalid("blob outside visibility");
+                    blob.density[start + i] = volume;
+                    blob.volume += volume;
+                }
+                blobs.add(blob);
+            });
+        }
+
         void seat(HeroData self, EntityData actors) throws IOException {
-            if (self != null && actors != null && actors.actorIds.contains(self.actor)) throw invalid("duplicate seat actor ID");
+            if (self != null && actors != null && (actors.actorIds.contains(self.actor)
+                    || actors.reveal != null && actors.reveal.actorIds.contains(self.actor))) throw invalid("duplicate seat actor ID");
         }
 
         private void charData(JSONObject data, boolean visible) throws IOException {
@@ -1219,11 +1499,12 @@ final class NativeMirror {
             each(array(data, "buffs", 0, 256), Buff.class, ignored -> {});
         }
 
-        private void positions(JSONArray list, Class<?> type, RecordCheck check) throws IOException {
+        private void positions(JSONArray list, Class<?> type, java.util.function.IntPredicate allowed,
+                               RecordCheck check) throws IOException {
             Set<Integer> cells = new HashSet<>();
             each(list, type, data -> {
                 int pos = integer(data, "pos", 0, map.cells - 1);
-                if (!map.fov[pos]) throw invalid("entity outside visibility");
+                if (!allowed.test(pos)) throw invalid("entity outside visibility");
                 addUnique(cells, pos, "entity position");
                 check.validate(data);
             });
@@ -1236,18 +1517,14 @@ final class NativeMirror {
                 if (data.length() > 512) throw invalid("unsupported native record");
                 Class<?> owner = null;
                 if (data.has(ContentBundles.ID) || data.has(ContentBundles.KIND)) {
-                    String id = string(data, ContentBundles.ID, Wire.MAX_CONTENT_ID);
-                    owner = ContentBundles.proxyType(string(data, ContentBundles.KIND, 6));
-                    if (!Names.isQualifiedId(id) || owner == null || !owner.getName().equals(data.opt(TYPE))) {
-                        throw invalid("invalid registered content type or ID");
-                    }
-                    string(data, ContentBundles.ROOM_NAME, ContentBundles.MAX_ROOM_NAME);
-                    string(data, ContentBundles.ROOM_DESCRIPTION, ContentBundles.MAX_ROOM_DESCRIPTION);
-                    if (owner == RegisteredWeapon.class) integer(data, ContentBundles.ROOM_TIER, 1, 5);
-                    if ("buff".equals(data.opt(ContentBundles.KIND))) bool(data.opt(ContentBundles.ROOM_BUFF_VISIBLE), "buff icon");
+                    owner = registeredRecord(data);
                 } else if (data.has(TYPE)) {
                     owner = vanillaType(string(data, TYPE, 200));
                     if (!allowedObject(owner)) throw invalid("unsupported native record type");
+                }
+                if ((data.has(MirrorBundles.ROOM_SPRITE) || data.has(MirrorBundles.ROOM_BUFF_ART))
+                        && !(data.has(ContentBundles.ID) && data.has(ContentBundles.KIND))) {
+                    throw invalid("presentation without registered owner");
                 }
                 if (owner != null) types.put(data, owner);
                 if (owner == SentryRoom.Sentry.class) sentryRoom(data);
@@ -1308,6 +1585,98 @@ final class NativeMirror {
                 finite(value, "numeric value");
             } else if (!(value instanceof Boolean) && value != JSONObject.NULL) {
                 throw invalid("invalid JSON value");
+            }
+        }
+
+        private Class<?> registeredRecord(JSONObject data) throws IOException {
+            String id = string(data, ContentBundles.ID, Wire.MAX_CONTENT_ID);
+            String kind = string(data, ContentBundles.KIND, 16);
+            // Floors have their own shape; generation rooms never occur as registered records here.
+            switch (kind) {
+                case "weapon": case "missile": case "armor": case "potion": case "scroll":
+                case "artifact": case "wand": case "ring": case "food": case "runestone":
+                case "spell": case "trinket": case "item": case "enchantment": case "glyph":
+                case "mob": case "npc": case "buff": case "trap": case "plant": case "seed": case "blob":
+                    break;
+                default: throw invalid("unsupported registered content kind");
+            }
+            Class<?> owner = ContentBundles.proxyType(kind);
+            if (!Names.isQualifiedId(id) || owner == null || !owner.getName().equals(data.opt(TYPE))) {
+                throw invalid("invalid registered content type or ID");
+            }
+            if (!kind.equals("blob") || data.has(ContentBundles.ROOM_NAME) || data.has(ContentBundles.ROOM_DESCRIPTION)) {
+                string(data, ContentBundles.ROOM_NAME, ContentBundles.MAX_ROOM_NAME);
+                string(data, ContentBundles.ROOM_DESCRIPTION, ContentBundles.MAX_ROOM_DESCRIPTION);
+            }
+            if (owner == RegisteredWeapon.class || kind.equals("armor") || kind.equals("missile")) {
+                integer(data, ContentBundles.ROOM_TIER, 1, 5);
+            }
+            if (kind.equals("seed") && !RoomEffects.vanillaItemImage(integer(data, MirrorMapArt.FRAME, 0, 511))) {
+                throw invalid("seed frame");
+            }
+            boolean actorSprite = kind.equals("mob") || kind.equals("npc");
+            boolean buff = kind.equals("buff");
+            try {
+                if (data.has(MirrorBundles.ROOM_SPRITE)) {
+                    if (!actorSprite) throw invalid("sprite on non-mob record");
+                    MirrorBundles.sprite(data.opt(MirrorBundles.ROOM_SPRITE));
+                }
+                if (buff) MirrorBundles.buffArt(data.opt(MirrorBundles.ROOM_BUFF_ART));
+                else if (data.has(MirrorBundles.ROOM_BUFF_ART)) throw invalid("icon on non-buff record");
+            } catch (IllegalArgumentException e) {
+                throw invalid("registered presentation descriptor");
+            }
+            if (actorSprite || buff) actorProxyFields(data, buff);
+            return owner;
+        }
+
+        private void actorProxyFields(JSONObject data, boolean buff) throws IOException {
+            for (Iterator<String> it = data.keys(); it.hasNext();) {
+                String key = it.next();
+                switch (key) {
+                    case TYPE: case ContentBundles.ID: case ContentBundles.KIND:
+                    case ContentBundles.ROOM_NAME: case ContentBundles.ROOM_DESCRIPTION:
+                    case "time": case "id":
+                        continue;
+                    case MirrorBundles.ROOM_BUFF_ART:
+                        if (buff) continue;
+                        break;
+                    case "mnemonic_extended":
+                        if (buff) { bool(data.opt(key), key); continue; }
+                        break;
+                    case MirrorBundles.ROOM_SPRITE: case "pos": case "HP": case "HT": case "buffs":
+                        if (!buff) continue;
+                        break;
+                    case "state":
+                        if (!buff) {
+                            switch (string(data, key, 16)) {
+                                case "SLEEPING": case "WANDERING": case "HUNTING":
+                                case "INVESTIGATING": case "FLEEING": case "PASSIVE":
+                                    continue;
+                                default: throw invalid("registered mob state");
+                            }
+                        }
+                        break;
+                    case "seen": case "using_stealth":
+                        if (!buff) { bool(data.opt(key), key); continue; }
+                        break;
+                    case "prev_pos": case "target": case "max_lvl": case "enemy_id":
+                    case "invest_turns": case "wander_pos_idx":
+                        if (!buff) { integer(data, key, Integer.MIN_VALUE, Integer.MAX_VALUE); continue; }
+                        break;
+                    case "swarm_time":
+                        if (!buff) { finite(data.opt(key), key); continue; }
+                        break;
+                    case "wander_positions":
+                        if (!buff) {
+                            JSONArray cells = array(data, key, 0, MAX_CELLS);
+                            for (int i = 0; i < cells.length(); i++) integer(cells.opt(i), Integer.MIN_VALUE, Integer.MAX_VALUE, key);
+                            continue;
+                        }
+                        break;
+                    default: break;
+                }
+                throw invalid("unexpected registered actor field");
             }
         }
 
@@ -1386,8 +1755,8 @@ final class NativeMirror {
             if (!(value instanceof String)) throw invalid("class reference");
             String name = ((String) value).replace("class ", "");
             if (name.isEmpty() || name.equals("null")) return;
-            Class<?> type = RegisteredWeapon.class.getName().equals(name) && expected.isAssignableFrom(RegisteredWeapon.class)
-                    ? RegisteredWeapon.class : vanillaType(name);
+            Class<?> type = ContentBundles.proxyReference(name);
+            if (type == null) type = vanillaType(name);
             if (!expected.isAssignableFrom(type)) throw invalid("incompatible class reference");
             references.computeIfAbsent(data, ignored -> new HashMap<>()).put(name, type);
         }

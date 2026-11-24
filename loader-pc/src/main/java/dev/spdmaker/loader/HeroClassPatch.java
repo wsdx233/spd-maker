@@ -7,6 +7,7 @@ import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.IntFunction;
 
 import net.fabricmc.loader.impl.game.patch.GamePatch;
 import net.fabricmc.loader.impl.game.patch.GameTransformer;
@@ -37,15 +38,26 @@ final class HeroClassPatch extends GamePatch implements Opcodes {
     private static final String BASE_DESC = "(" + HERO_DESC + ")" + HERO_DESC;
     private static final String VALUES_DESC = "()[" + HERO_DESC;
     private static final String SLOT = "SPD_MODDED";
+    private static final int TALENT_SLOTS = 64;
+    private static final int NO_SUBCLASS_ICON = 127; // HeroIcon.NONE in the pinned game
 
     private final Set<String> patched = new LinkedHashSet<>();
 
     @Override
     public void process(FabricLauncher launcher, Function<String, ClassNode> source, Consumer<ClassNode> emit) {
         patch(source, emit, "actors/hero/HeroClass", node -> {
-            extendEnum(node);
+            extendEnum(node, 6, 1, slot -> SLOT, "(Ljava/lang/String;I[" + HERO_SUBCLASS_DESC + ")V", 8,
+                    args -> {
+                        args.add(new InsnNode(ICONST_2));
+                        args.add(new TypeInsnNode(ANEWARRAY, HERO_SUBCLASS));
+                        appendSubclass(args, ICONST_0, "BERSERKER");
+                        appendSubclass(args, ICONST_1, "GLADIATOR");
+                    });
             mapSwitches(node, "masteryBadge");
         });
+        patch(source, emit, "actors/hero/HeroSubClass", node ->
+                extendEnum(node, 13, 1, slot -> SLOT, "(Ljava/lang/String;II)V", 5,
+                        args -> args.add(pushInt(NO_SUBCLASS_ICON))));
 
         // The real, shared desktop/mobile scene and both random-selection routes.
         patch(source, emit, "scenes/HeroSelectScene", node -> {
@@ -77,7 +89,14 @@ final class HeroClassPatch extends GamePatch implements Opcodes {
 
         // Preserve the actual seventh enum on Hero. Only normalize individual Warrior-rule reads.
         patch(source, emit, "actors/hero/Hero", node -> mapHeroReads(node, "rest", true, 1));
-        patch(source, emit, "actors/hero/Talent", node -> mapHeroReads(node, "onTalentUpgraded", true, 1));
+        patch(source, emit, "actors/hero/Talent", node -> {
+            extendEnum(node, 160, TALENT_SLOTS, slot -> "SPD_MOD_TALENT_" + slot, "(Ljava/lang/String;III)V", 6,
+                    args -> {
+                        args.add(new InsnNode(ICONST_0)); // Valid fallback icon until bound.
+                        args.add(new InsnNode(ICONST_0)); // Unbound slots cannot be upgraded.
+                    });
+            mapHeroReads(node, "onTalentUpgraded", true, 1);
+        });
         patch(source, emit, "actors/buffs/HoldFast", node -> mapHeroReads(node, "armorBonus", true, 1));
         patch(source, emit, "items/BrokenSeal$WarriorShield", node -> mapHeroReads(node, "maxShield", true, 1));
         patch(source, emit, "items/armor/Armor", node -> mapHeroReads(node, null, true, 2));
@@ -108,44 +127,54 @@ final class HeroClassPatch extends GamePatch implements Opcodes {
         patched.add(node.name);
     }
 
-    private static void extendEnum(ClassNode node) {
-        check(node.name, "built-in enum count", (int) node.fields.stream().filter(f -> (f.access & ACC_ENUM) != 0).count(), 6);
-        node.fields.add(new FieldNode(ACC_PUBLIC | ACC_STATIC | ACC_FINAL | ACC_ENUM, SLOT, HERO_DESC, null, null));
+    private static void extendEnum(ClassNode node, int builtins, int slots, IntFunction<String> slotName,
+            String constructorDesc, int constructorStack, Consumer<InsnList> arguments) {
+        check(node.name, "built-in enum count", (int) node.fields.stream().filter(f -> (f.access & ACC_ENUM) != 0).count(), builtins);
+        String enumDesc = "L" + node.name + ";";
+        String valuesDesc = "()[" + enumDesc;
+        method(node, "<init>", constructorDesc);
         MethodNode init = method(node, "<clinit>", "()V");
+        MethodNode values = method(node, "$values", valuesDesc);
+        InsnList constructors = new InsnList();
+        InsnList append = new InsnList();
+        // Leave the original constants and array entries intact; ordinal equals the appended index.
+        for (int slot = 0; slot < slots; slot++) {
+            String name = slotName.apply(slot);
+            int ordinal = builtins + slot;
+            node.fields.add(new FieldNode(ACC_PUBLIC | ACC_STATIC | ACC_FINAL | ACC_ENUM, name, enumDesc, null, null));
+            constructors.add(new TypeInsnNode(NEW, node.name));
+            constructors.add(new InsnNode(DUP));
+            constructors.add(new LdcInsnNode(name));
+            constructors.add(pushInt(ordinal));
+            arguments.accept(constructors);
+            constructors.add(new MethodInsnNode(INVOKESPECIAL, node.name, "<init>", constructorDesc, false));
+            constructors.add(new FieldInsnNode(PUTSTATIC, node.name, name, enumDesc));
+
+            append.add(new InsnNode(DUP));
+            append.add(pushInt(ordinal));
+            append.add(new FieldInsnNode(GETSTATIC, node.name, name, enumDesc));
+            append.add(new InsnNode(AASTORE));
+        }
+
         int factories = 0;
         for (AbstractInsnNode insn : init.instructions.toArray()) {
-            if (!call(insn, INVOKESTATIC, HERO_CLASS, "$values", VALUES_DESC)) continue;
-            InsnList constructor = new InsnList();
-            constructor.add(new TypeInsnNode(NEW, HERO_CLASS));
-            constructor.add(new InsnNode(DUP));
-            constructor.add(new LdcInsnNode(SLOT));
-            constructor.add(new IntInsnNode(BIPUSH, 6));
-            constructor.add(new InsnNode(ICONST_2));
-            constructor.add(new TypeInsnNode(ANEWARRAY, HERO_SUBCLASS));
-            appendSubclass(constructor, ICONST_0, "BERSERKER");
-            appendSubclass(constructor, ICONST_1, "GLADIATOR");
-            constructor.add(new MethodInsnNode(INVOKESPECIAL, HERO_CLASS, "<init>",
-                    "(Ljava/lang/String;I[" + HERO_SUBCLASS_DESC + ")V", false));
-            constructor.add(new FieldInsnNode(PUTSTATIC, HERO_CLASS, SLOT, HERO_DESC));
-            init.instructions.insertBefore(insn, constructor);
+            if (!call(insn, INVOKESTATIC, node.name, "$values", valuesDesc)) continue;
+            init.instructions.insertBefore(insn, constructors);
             factories++;
         }
         check(node.name, "enum factory", factories, 1);
-        init.maxStack = Math.max(init.maxStack, 8);
+        init.maxStack = Math.max(init.maxStack, constructorStack);
 
-        MethodNode values = method(node, "$values", VALUES_DESC);
         int capacities = 0;
         int returns = 0;
         for (AbstractInsnNode insn : values.instructions.toArray()) {
-            if (insn instanceof IntInsnNode && insn.getOpcode() == BIPUSH && ((IntInsnNode) insn).operand == 6) {
-                ((IntInsnNode) insn).operand = 7;
+            AbstractInsnNode next = nextInstruction(insn);
+            if ((insn.getOpcode() == BIPUSH || insn.getOpcode() == SIPUSH) && ((IntInsnNode) insn).operand == builtins
+                    && next instanceof TypeInsnNode
+                    && next.getOpcode() == ANEWARRAY && ((TypeInsnNode) next).desc.equals(node.name)) {
+                values.instructions.set(insn, pushInt(builtins + slots));
                 capacities++;
             } else if (insn.getOpcode() == ARETURN) {
-                InsnList append = new InsnList();
-                append.add(new InsnNode(DUP));
-                append.add(new IntInsnNode(BIPUSH, 6));
-                append.add(new FieldInsnNode(GETSTATIC, HERO_CLASS, SLOT, HERO_DESC));
-                append.add(new InsnNode(AASTORE));
                 values.instructions.insertBefore(insn, append);
                 returns++;
             }
@@ -153,6 +182,13 @@ final class HeroClassPatch extends GamePatch implements Opcodes {
         check(node.name, "enum values capacity", capacities, 1);
         check(node.name, "enum values return", returns, 1);
         values.maxStack = Math.max(values.maxStack, 4);
+    }
+
+    private static AbstractInsnNode pushInt(int value) {
+        if (value >= -1 && value <= 5) return new InsnNode(ICONST_0 + value);
+        if (value >= Byte.MIN_VALUE && value <= Byte.MAX_VALUE) return new IntInsnNode(BIPUSH, value);
+        if (value >= Short.MIN_VALUE && value <= Short.MAX_VALUE) return new IntInsnNode(SIPUSH, value);
+        return new LdcInsnNode(value);
     }
 
     private static void appendSubclass(InsnList constructor, int index, String name) {

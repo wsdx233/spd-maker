@@ -20,19 +20,32 @@ import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.*;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.npcs.NPC;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.npcs.Shopkeeper;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.quest.vault.VaultBossElemental;
+import com.shatteredpixel.shatteredpixeldungeon.items.Generator;
 import com.shatteredpixel.shatteredpixeldungeon.items.Heap;
+import com.shatteredpixel.shatteredpixeldungeon.items.Honeypot;
 import com.shatteredpixel.shatteredpixeldungeon.items.Item;
 import com.shatteredpixel.shatteredpixeldungeon.items.Stylus;
+import com.shatteredpixel.shatteredpixeldungeon.items.armor.Armor;
+import com.shatteredpixel.shatteredpixeldungeon.items.armor.PlateArmor;
+import com.shatteredpixel.shatteredpixeldungeon.items.armor.curses.Bulk;
+import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.Artifact;
 import com.shatteredpixel.shatteredpixeldungeon.items.food.Food;
 import com.shatteredpixel.shatteredpixeldungeon.items.journal.DocumentPage;
 import com.shatteredpixel.shatteredpixeldungeon.items.journal.Guidebook;
 import com.shatteredpixel.shatteredpixeldungeon.items.keys.Key;
 import com.shatteredpixel.shatteredpixeldungeon.items.potions.PotionOfStrength;
+import com.shatteredpixel.shatteredpixeldungeon.items.rings.Ring;
+import com.shatteredpixel.shatteredpixeldungeon.items.rings.RingOfForce;
 import com.shatteredpixel.shatteredpixeldungeon.items.scrolls.ScrollOfUpgrade;
 import com.shatteredpixel.shatteredpixeldungeon.items.stones.StoneOfEnchantment;
 import com.shatteredpixel.shatteredpixeldungeon.items.stones.StoneOfIntuition;
 import com.shatteredpixel.shatteredpixeldungeon.items.trinkets.TrinketCatalyst;
+import com.shatteredpixel.shatteredpixeldungeon.items.wands.Wand;
+import com.shatteredpixel.shatteredpixeldungeon.items.wands.WandOfMagicMissile;
+import com.shatteredpixel.shatteredpixeldungeon.items.weapon.Weapon;
+import com.shatteredpixel.shatteredpixeldungeon.items.weapon.enchantments.Blooming;
 import com.shatteredpixel.shatteredpixeldungeon.items.weapon.melee.BattleAxe;
+import com.shatteredpixel.shatteredpixeldungeon.items.weapon.melee.MeleeWeapon;
 import com.shatteredpixel.shatteredpixeldungeon.journal.Document;
 import com.shatteredpixel.shatteredpixeldungeon.levels.*;
 import com.shatteredpixel.shatteredpixeldungeon.levels.features.LevelTransition;
@@ -47,6 +60,7 @@ import com.watabou.utils.GameSettings;
 import com.watabou.utils.Random;
 import dev.spdmaker.api.ModRuntime;
 import dev.spdmaker.bridge.Authority;
+import dev.spdmaker.bridge.PartyBalance;
 import dev.spdmaker.mp.protocol.Wire;
 import net.fabricmc.api.ModInitializer;
 
@@ -82,6 +96,8 @@ public final class PartyBalanceProbe implements ModInitializer {
             new HeadlessApplication(new ApplicationAdapter() {
                 @Override public void create() {
                     try {
+                        checkIndependentRewards();
+                        checkArtifactRewards();
                         sweep();
                         for (int n : new int[]{1, 3}) {
                             checkRespawnAndReturn(n);
@@ -94,7 +110,8 @@ public final class PartyBalanceProbe implements ModInitializer {
                 }
             }, new HeadlessApplicationConfiguration());
             result.get(90, TimeUnit.SECONDS);
-            System.out.println("PASS party balance: solo, n=1 and n=3, supply, puzzles, loot, respawn, re-entry, bundles and boss phases");
+            System.out.println("PASS party balance: solo, n=1 and n=3, reward quality, RNG isolation, artifact uniqueness,"
+                    + " supply, puzzles, loot, respawn, re-entry, bundles and boss phases");
             System.exit(0);
         } catch (Throwable failure) {
             failure.printStackTrace();
@@ -125,11 +142,11 @@ public final class PartyBalanceProbe implements ModInitializer {
                         if (depth <= 5) total[i] += coop.supply[i];
                     }
                     check(solo.keys.equals(coop.keys), "seed " + seed + " floor " + depth + " cloned or lost an access key");
-                    for (Map.Entry<String, Map<Class<?>, Integer>> entry : solo.prizes.entrySet()) {
-                        Map<Class<?>, Integer> desired = new HashMap<>();
+                    for (Map.Entry<String, Map<String, Integer>> entry : solo.prizes.entrySet()) {
+                        Map<String, Integer> desired = new HashMap<>();
                         entry.getValue().forEach((type, count) -> desired.put(type, count * 3));
-                        check(desired.equals(coop.prizes.get(entry.getKey())), "puzzle rewards did not triple: " + entry.getKey()
-                                + " seed " + seed + " floor " + depth);
+                        check(desired.equals(coop.prizes.get(entry.getKey())), "puzzle reward quantity or quality: " + entry.getKey()
+                                + " seed " + seed + " floor " + depth + ", expected " + desired + ", got " + coop.prizes.get(entry.getKey()));
                         rewarded.add(solo.roomTypes.get(entry.getKey()));
                     }
                     check(solo.mobs.equals(coop.mobs), "initial hostile health: seed " + seed + " floor " + depth
@@ -185,7 +202,7 @@ public final class PartyBalanceProbe implements ModInitializer {
             FloorLoot expected = vanilla.get(i);
             FloorLoot actual = one.read(one.floor(i + 1, 0), () -> snapshot(1));
             check(Arrays.equals(expected.supply, actual.supply) && expected.keys.equals(actual.keys)
-                    && expected.prizes.equals(actual.prizes) && expected.ground == actual.ground,
+                    && expected.exactItems.equals(actual.exactItems),
                     "n=1 changed vanilla floor rewards: seed " + seed + " floor " + (i + 1));
             check(expected.mobs.equals(actual.mobs), "n=1 changed vanilla initial monsters: seed " + seed + " floor " + (i + 1));
         }
@@ -221,12 +238,12 @@ public final class PartyBalanceProbe implements ModInitializer {
     private static final class FloorLoot {
         final int[] supply = new int[SUPPLY.length];
         final Map<Class<?>, Integer> keys = new HashMap<>();
-        final Map<String, Map<Class<?>, Integer>> prizes = new HashMap<>();
+        final Map<String, Map<String, Integer>> prizes = new HashMap<>();
         final Map<String, Class<?>> roomTypes = new HashMap<>();
         final List<String> mobs = new ArrayList<>();
+        final Map<String, Integer> exactItems = new HashMap<>();
         final Map<String, Integer> groundSlots = new HashMap<>();
         final List<String> supplySources = new ArrayList<>();
-        int ground;
 
         void supply(Item item, int factor) {
             for (int i = 0; i < SUPPLY.length; i++) if (SUPPLY[i].isInstance(item)) supply[i] += item.quantity() * factor;
@@ -239,22 +256,203 @@ public final class PartyBalanceProbe implements ModInitializer {
                 supplySources.add(item.getClass().getSimpleName() + " x" + item.quantity() + " in " + room);
             }
             if (item instanceof Key) keys.merge(item.getClass(), item.quantity(), Integer::sum);
-            if (item.unique || item instanceof Key || item instanceof Guidebook || item instanceof DocumentPage) return;
+            exactItems.merge(rewardSignature(item) + "@" + cell, item.quantity(), Integer::sum);
+            if ((item.unique && !(item instanceof Artifact)) || item instanceof Key || item instanceof Guidebook
+                    || item instanceof DocumentPage || item instanceof Honeypot.ShatteredPot) return;
             for (Room room : rooms) {
                 if (!(room instanceof SpecialRoom) || room instanceof ShopRoom || !room.inside(Dungeon.level.cellToPoint(cell))) continue;
                 if (!(room instanceof SentryRoom || room instanceof PoolRoom || room instanceof TrapsRoom || room instanceof TreasuryRoom
                         || room instanceof StorageRoom || room instanceof ToxicGasRoom || room instanceof SecretRoom)) return;
-                if (item instanceof com.shatteredpixel.shatteredpixeldungeon.items.Honeypot.ShatteredPot) return;
                 String id = room.getClass().getSimpleName() + "@" + room.left + "," + room.top;
-                prizes.computeIfAbsent(id, ignored -> new HashMap<>()).merge(item.getClass(), item.quantity(), Integer::sum);
+                prizes.computeIfAbsent(id, ignored -> new HashMap<>()).merge(quality(item), item.quantity(), Integer::sum);
                 roomTypes.put(id, room instanceof SecretRoom ? SecretRoom.class : room.getClass());
                 return;
             }
-            ground += item.quantity();
             if (Arrays.stream(SUPPLY).noneMatch(type -> type.isInstance(item))) {
-                groundSlots.merge(item.getClass().getName() + "@" + cell, item.quantity(), Integer::sum);
+                groundSlots.merge(quality(item) + "@" + cell, item.quantity(), Integer::sum);
             }
         }
+    }
+
+    private static String quality(Item item) {
+        Object affix = rewardAffix(item);
+        boolean cursedAffix = affix instanceof Weapon.Enchantment ? ((Weapon.Enchantment) affix).curse()
+                : affix instanceof Armor.Glyph && ((Armor.Glyph) affix).curse();
+        String grade = affix == null ? "plain" : cursedAffix ? "curse" : "beneficial";
+        String category;
+        if (item instanceof MeleeWeapon) category = "weapon:" + ((MeleeWeapon) item).tier;
+        else if (item instanceof Armor) category = "armor:" + ((Armor) item).tier;
+        else if (item instanceof Wand) category = "wand";
+        else if (item instanceof Ring || item instanceof Artifact) category = "accessory";
+        else category = item.getClass().getSimpleName();
+        return category + ":" + item.trueLevel() + ":" + item.cursed + ":" + grade;
+    }
+
+    private static Object rewardAffix(Item item) {
+        if (item instanceof Weapon) return ((Weapon) item).enchantment;
+        return item instanceof Armor ? ((Armor) item).glyph : null;
+    }
+
+    private static String rewardSignature(Item item) {
+        Object affix = rewardAffix(item);
+        return item.getClass().getName() + ":" + quality(item) + ":" + (affix == null ? "" : affix.getClass().getName());
+    }
+
+    private static void checkIndependentRewards() throws Exception {
+        check(rewardSequence(false).equals(rewardSequence(true)),
+                "ambient RNG or a payout at another cell perturbed the reward substreams");
+    }
+
+    private static List<String> rewardSequence(boolean reverseNoise) throws Exception {
+        try (Fixture fixture = new Fixture(0xC0FFEE, 3)) {
+            LevelWorldContext floor = fixture.floor(1, 0);
+            int cell = fixture.read(floor, () -> vacant(Dungeon.level));
+            int other = fixture.read(floor, () -> vacant(Dungeon.level, cell));
+            List<String> sequence = new ArrayList<>();
+            Set<Class<?>> weapons = new HashSet<>();
+            for (int batch = 0; batch < 8; batch++) {
+                final int ordinal = batch;
+                // Mount again each time: repeat rewards at this cell must not replay the first substream.
+                fixture.read(floor, () -> {
+                    Level level = Dungeon.level;
+                    long seed = 1024L + ordinal;
+                    Random.pushGenerator(seed);
+                    long expectedFirst;
+                    long expectedSecond;
+                    try {
+                        if (reverseNoise) Random.Long();
+                        expectedFirst = Random.Long();
+                        expectedSecond = Random.Long();
+                    } finally { Random.popGenerator(); }
+                    Random.pushGenerator(seed);
+                    try {
+                        if (reverseNoise) Random.Long();
+                        String deck = generatorState(false);
+                        if (reverseNoise) PartyBalance.dropReward(level, qualityWeapon(), other);
+                        Item base = qualityWeapon();
+                        Heap heap;
+                        if (ordinal == 0) {
+                            try (Authority.Scope balance = fixture.authority.generateFloorBalance()) {
+                                heap = level.drop(PartyBalance.allot(base), cell);
+                            }
+                        } else {
+                            heap = PartyBalance.dropReward(level, base, cell);
+                        }
+                        check(heap.items.size() == 3 * (ordinal + 1) && heap.peek() == base, "wrong weapon batch size/order");
+                        expectQuality(base, heap.items.subList(0, 3));
+                        for (Item reward : heap.items.subList(1, 3)) {
+                            weapons.add(reward.getClass());
+                            sequence.add(rewardSignature(reward));
+                        }
+                        if (!reverseNoise) PartyBalance.dropReward(level, qualityWeapon(), other);
+                        check(Random.Long() == expectedFirst && Random.Long() == expectedSecond, "reward roll advanced the native RNG");
+                        check(deck.equals(generatorState(false)), "reward roll changed a native item deck");
+                    } finally { Random.popGenerator(); }
+                    return null;
+                });
+            }
+            check(weapons.size() > 1 && sequence.stream().distinct().count() > 2,
+                    "same-tier weapon rewards did not vary across copy ordinals");
+            fixture.read(floor, () -> {
+                Level level = Dungeon.level;
+                Item armor = new PlateArmor().inscribe(new Bulk()).level(2);
+                armor.cursed = armor.cursedKnown = true;
+                expectQuality(armor, PartyBalance.dropReward(level, armor, vacant(level)).items);
+                Item wand = new WandOfMagicMissile().level(2).identify(false);
+                expectQuality(wand, PartyBalance.dropReward(level, wand, vacant(level)).items);
+                Item ring = new RingOfForce().level(1);
+                expectQuality(ring, PartyBalance.dropReward(level, ring, vacant(level)).items);
+                try (Authority.Scope balance = fixture.authority.generateFloorBalance()) {
+                    Item stack = new PotionOfStrength().quantity(2);
+                    Heap heap = level.drop(PartyBalance.allot(stack), vacant(level));
+                    check(heap.items.size() == 1 && heap.peek() == stack && stack.quantity() == 6, "stack was rerolled or miscounted");
+                    Item base = qualityWeapon();
+                    Mimic mimic = Mimic.spawnAt(vacant(level), PartyBalance.allot(base));
+                    check(mimic.items.size() == 4 && mimic.items.get(0) == base, "mimic lost its native bonus or party payout");
+                    expectQuality(base, List.of(base, mimic.items.get(2), mimic.items.get(3)));
+                }
+                return null;
+            });
+            return sequence;
+        }
+    }
+
+    private static Item qualityWeapon() {
+        Item weapon = new BattleAxe().enchant(new Blooming()).level(3);
+        weapon.levelKnown = weapon.cursedKnown = true;
+        return weapon;
+    }
+
+    private static void expectQuality(Item base, List<Item> rewards) {
+        check(rewards.size() == 3 && new HashSet<>(rewards).size() == 3, "expected three separate rewards for " + base);
+        for (Item item : rewards) {
+            check(quality(base).equals(quality(item)) && base.quantity() == item.quantity()
+                            && base.cursedKnown == item.cursedKnown && base.levelKnown == item.levelKnown,
+                    "reward quality differs: " + rewardSignature(base) + " vs " + rewardSignature(item));
+            if (base instanceof Wand) {
+                check(item instanceof Wand && ((Wand) item).curChargeKnown == ((Wand) base).curChargeKnown,
+                        "wand roll lost charge knowledge");
+            } else if (base instanceof Ring) {
+                check(item instanceof Ring, "ring reward changed categories");
+            }
+        }
+    }
+
+    private static String generatorState(boolean ignoreArtifactAvailability) {
+        Bundle deck = new Bundle();
+        Generator.storeInBundle(deck);
+        if (ignoreArtifactAvailability) deck.remove("artifact_probs");
+        return deck.toString();
+    }
+
+    private static void checkArtifactRewards() throws Exception {
+        try (Fixture fixture = new Fixture(0xA471FAC7L, 3)) {
+            LevelWorldContext first = fixture.floor(1, 0);
+            LevelWorldContext second = fixture.floor(2, 0);
+            Artifact later = fixture.read(first, () -> {
+                Artifact base = Generator.randomArtifact();
+                Artifact deferred = Generator.randomArtifact();
+                check(base != null && deferred != null && base.getClass() != deferred.getClass(), "fixture needs two native artifacts");
+                Generator.Category artifacts = Generator.Category.ARTIFACT;
+                Class<?> last = null;
+                for (int i = 0; i < artifacts.probs.length; i++) {
+                    if (artifacts.probs[i] > 0) last = artifacts.classes[i];
+                }
+                check(last != null, "fixture needs a supplemental artifact");
+                for (Class<?> type : artifacts.classes) {
+                    if (type != last) Generator.removeArtifact(type.asSubclass(Artifact.class));
+                }
+                String decks = generatorState(true);
+                Random.pushGenerator(57L);
+                long expected;
+                try { expected = Random.Long(); } finally { Random.popGenerator(); }
+                Random.pushGenerator(57L);
+                try {
+                    Heap heap = PartyBalance.dropReward(Dungeon.level, base, vacant(Dungeon.level));
+                    expectQuality(base, heap.items);
+                    check(heap.items.get(1).getClass() == last && heap.items.get(2) instanceof Ring,
+                            "unused artifact was not awarded before the ring fallback");
+                    check(Random.Long() == expected && decks.equals(generatorState(true)),
+                            "artifact roll changed more than run-wide artifact availability");
+                } finally { Random.popGenerator(); }
+                return deferred;
+            });
+            fixture.read(second, () -> {
+                Heap heap = PartyBalance.dropReward(Dungeon.level, later, vacant(Dungeon.level));
+                expectQuality(later, heap.items);
+                check(heap.items.get(1) instanceof Ring && heap.items.get(2) instanceof Ring && Generator.randomArtifact() == null,
+                        "artifact reservation did not survive a floor switch or was invisible to vanilla");
+                return null;
+            });
+        }
+    }
+
+    private static int vacant(Level level, int excluded) {
+        for (int pos = 0; pos < level.length(); pos++) {
+            if (pos != excluded && level.passable[pos] && !level.pit[pos]
+                    && Actor.findChar(pos) == null && level.heaps.get(pos) == null) return pos;
+        }
+        throw new AssertionError("no cell for test fixture");
     }
 
     private static final class LootMob extends Mob {
@@ -452,17 +650,15 @@ public final class PartyBalanceProbe implements ModInitializer {
                 victim.pos = cell;
                 fire.sacrifice(victim);
                 Heap reward = Dungeon.level.heaps.get(cell);
-                check(reward != null && reward.items.size() == n && reward.items.stream().allMatch(i -> i.getClass() == BattleAxe.class)
+                check(reward != null && reward.peek() == prize && reward.items.size() == n
+                        && reward.items.stream().allMatch(i -> quality(i).equals(quality(prize)))
                         && new HashSet<>(reward.items).size() == n, "scripted prize was not paid out once per seat");
             });
         }
     }
 
     private static int vacant(Level level) {
-        for (int pos = 0; pos < level.length(); pos++) {
-            if (level.passable[pos] && !level.pit[pos] && Actor.findChar(pos) == null && level.heaps.get(pos) == null) return pos;
-        }
-        throw new AssertionError("no cell for test fixture");
+        return vacant(level, -1);
     }
 
     private static <T extends Mob> T mob(Class<T> type) {

@@ -6,6 +6,7 @@ import com.shatteredpixel.shatteredpixeldungeon.ShatteredPixelDungeon;
 import com.shatteredpixel.shatteredpixeldungeon.actors.Char;
 import com.shatteredpixel.shatteredpixeldungeon.actors.blobs.Blob;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Hero;
+import com.shatteredpixel.shatteredpixeldungeon.actors.hero.HeroClass;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Mob;
 import com.shatteredpixel.shatteredpixeldungeon.effects.TargetedCell;
 import com.shatteredpixel.shatteredpixeldungeon.items.Heap;
@@ -32,6 +33,7 @@ import com.watabou.noosa.Game;
 import com.watabou.noosa.Image;
 import com.watabou.noosa.Scene;
 import com.watabou.utils.PointF;
+import dev.spdmaker.api.Names;
 
 import java.util.HashMap;
 import java.util.HashSet;
@@ -48,6 +50,7 @@ public final class NativePlay {
     private static int interlevelDepth;
     private static Hero spriteHero;
     private static int spriteTier;
+    private static String allySheet, localSheet, localPortrait;
     private static long varianceSeed;
     private static boolean ghostQuestCompleted;
     private static Thread renderThread;
@@ -75,6 +78,7 @@ public final class NativePlay {
         void talent(String name);
         void activateSkill(int buffId);
         SmartTexture weaponTexture(String id);
+        SmartTexture assetTexture(String qualifiedPath);
         void releaseAssets();
         int addPauseControls(WndGame window, int width, int height);
     }
@@ -227,6 +231,7 @@ public final class NativePlay {
             finishInterlevel = null;
             controller = null;
             renderThread = null;
+            localSheet = localPortrait = null;
             InventoryPane.lastTarget = soloInventoryTarget;
             TargetHealthIndicator.instance = soloTargetHealth;
             soloInventoryTarget = null;
@@ -250,6 +255,22 @@ public final class NativePlay {
 
     public static Controller controller() { return Authority.active() ? null : controller; }
     public static boolean active() { return controller() != null; }
+
+    /** Whether the string names an owner-qualified PNG, not a content ID or a local file. */
+    public static boolean isAssetPath(String qualifiedPath) {
+        if (qualifiedPath == null || qualifiedPath.length() > 305 || !qualifiedPath.endsWith(".png")) return false;
+        int separator = qualifiedPath.indexOf(':');
+        return separator > 0 && separator <= 64 && qualifiedPath.length() - separator - 1 <= 240
+                && Names.isModId(qualifiedPath.substring(0, separator))
+                && Names.isResourcePath(qualifiedPath.substring(separator + 1));
+    }
+
+    /** On the render thread, resolve a room PNG by {@code owner:relative/path.png}; null if unavailable. */
+    public static SmartTexture assetTexture(String qualifiedPath) {
+        Controller owner = controller();
+        // The controller's asset table contains only paths validated at pack admission.
+        return owner == null ? null : owner.assetTexture(qualifiedPath);
+    }
 
     public static boolean roomRender() {
         return Thread.currentThread() == renderThread && active() && MirrorBundles.active() == null;
@@ -381,11 +402,36 @@ public final class NativePlay {
     public static Hero spriteHero() { return spriteHero == null ? Dungeon.hero : spriteHero; }
     public static int spriteTier(Hero hero) { return spriteHero == hero ? spriteTier : hero.tier(); }
 
-    public static HeroSprite allySprite(Hero ally, int tier) {
+    public static boolean localHeroArt(String sheet, String portrait) {
+        if (!active()) return false;
+        boolean changed = !java.util.Objects.equals(sheet, localSheet) || !java.util.Objects.equals(portrait, localPortrait);
+        localSheet = sheet;
+        localPortrait = portrait;
+        return changed;
+    }
+
+    public static String heroSpriteSheet(HeroClass type) {
+        if (!active()) return type.spritesheet();
+        HeroClass base = HeroArchetypes.base(type);
+        String asset = spriteHero != null ? allySheet : Dungeon.hero != null && type == Dungeon.hero.heroClass ? localSheet : null;
+        return MirrorMapArt.textureKey(asset, base.spritesheet(), true);
+    }
+
+    public static Image roomPortrait(HeroClass type, int tier, String portrait) {
+        SmartTexture texture = assetTexture(portrait);
+        return texture == null ? HeroSprite.avatar(HeroArchetypes.base(type), tier) : new Image(texture);
+    }
+
+    public static Image localHeroPortrait(Hero hero) {
+        return active() && hero == Dungeon.hero ? roomPortrait(hero.heroClass, hero.tier(), localPortrait) : null;
+    }
+
+    public static HeroSprite allySprite(Hero ally, int tier, String sheet) {
         if (spriteHero != null || !active()) throw new IllegalStateException("Unexpected remote hero sprite construction");
         spriteHero = ally;
         spriteTier = tier;
+        allySheet = sheet;
         try { return new HeroSprite(); }
-        finally { spriteHero = null; }
+        finally { spriteHero = null; allySheet = null; }
     }
 }

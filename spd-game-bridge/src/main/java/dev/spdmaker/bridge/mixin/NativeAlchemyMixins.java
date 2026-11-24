@@ -20,6 +20,7 @@ import com.shatteredpixel.shatteredpixeldungeon.windows.WndJournal;
 import com.watabou.noosa.Game;
 import com.watabou.noosa.Image;
 import com.watabou.noosa.ui.Component;
+import dev.spdmaker.bridge.ModJournal;
 import dev.spdmaker.bridge.NativePlay;
 import dev.spdmaker.bridge.RoomAlchemy;
 import org.spongepowered.asm.mixin.Mixin;
@@ -263,16 +264,38 @@ abstract class NativeAlchemyEnergyMixin {
 
 @Mixin(targets = "com.shatteredpixel.shatteredpixeldungeon.windows.WndJournal$AlchemyTab", remap = false)
 abstract class NativeAlchemyGuideMixin {
+    @Shadow public static int currentPageIdx;
+
+    @Inject(method = "updateList", at = @At("HEAD"))
+    private void spdBridge$openModGuide(CallbackInfo ci) {
+        if (ModJournal.recipeOnlyPage(ModJournal.RECIPE_GUIDE_PAGE)
+                && (currentPageIdx < 0 || !Document.ALCHEMY_GUIDE.isPageFound(currentPageIdx))) {
+            currentPageIdx = ModJournal.RECIPE_GUIDE_PAGE;
+        }
+    }
+
+    @Redirect(method = "updateList", at = @At(value = "INVOKE", target =
+            "Lcom/shatteredpixel/shatteredpixeldungeon/journal/Document;pageTitle(I)Ljava/lang/String;"))
+    private String spdBridge$modGuideTitle(Document document, int page) {
+        return ModJournal.recipeOnlyPage(page) ? "Mod recipes" : document.pageTitle(page);
+    }
+
+    @Redirect(method = "updateList", at = @At(value = "INVOKE", target =
+            "Lcom/shatteredpixel/shatteredpixeldungeon/journal/Document;pageBody(I)Ljava/lang/String;"))
+    private String spdBridge$modGuideBody(Document document, int page) {
+        return ModJournal.recipeOnlyPage(page) ? "" : document.pageBody(page);
+    }
+
     @Redirect(method = {"createChildren", "updateList"}, at = @At(value = "INVOKE", target =
             "Lcom/shatteredpixel/shatteredpixeldungeon/journal/Document;isPageFound(I)Z"))
     private boolean spdBridge$showRoomGuide(Document document, int page) {
         // Rooms don't read or progress the solo journal; the reference guide is available in full.
-        return NativePlay.alchemyActive() || document.isPageFound(page);
+        return NativePlay.alchemyActive() || document.isPageFound(page) || ModJournal.hasRecipeGuide(page);
     }
 
     @Redirect(method = "updateList", at = @At(value = "INVOKE", target =
             "Lcom/shatteredpixel/shatteredpixeldungeon/journal/Document;readPage(I)Z"))
     private boolean spdBridge$skipReadMarker(Document document, int page) {
-        return !NativePlay.alchemyActive() && document.readPage(page);
+        return !NativePlay.alchemyActive() && !ModJournal.recipeOnlyPage(page) && document.readPage(page);
     }
 }

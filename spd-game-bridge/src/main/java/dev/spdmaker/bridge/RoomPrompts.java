@@ -582,7 +582,7 @@ public final class RoomPrompts {
         if (heap == null || heap.type != Heap.Type.FOR_SALE || heap.size() != 1) return true;
         Item stock = heap.peek();
         int price = Shopkeeper.sellPrice(stock);
-        boolean affordable = price > 0 && price <= Dungeon.gold;
+        boolean affordable = price >= 0 && price <= Dungeon.gold;
         MasterThievesArmband.Thievery thievery = hero.buff(MasterThievesArmband.Thievery.class);
         int charges = thievery == null || thievery.isCursed() ? 0 : thievery.chargesToUse(stock);
         float chance = charges > 0 ? thievery.stealChance(stock) : 0f;
@@ -594,9 +594,15 @@ public final class RoomPrompts {
                     Authority.requirePresentation("That price or your gold balance has changed");
                     return;
                 }
+                int finalPrice = GameEvents.buy(hero, stock, price);
+                if (finalPrice < 0 || !requireStock(hero, cell, heap, stock)) return;
+                if (finalPrice > Dungeon.gold) {
+                    Authority.requirePresentation("Not enough gold at the adjusted price");
+                    return;
+                }
                 Item bought = heap.pickUp();
-                Dungeon.gold -= price;
-                Catalog.countUses(Gold.class, price);
+                Dungeon.gold -= finalPrice;
+                Catalog.countUses(Gold.class, finalPrice);
                 deliver(hero, cell, bought);
             } else if (charges > 0) {
                 Runnable attempt = () -> steal(hero, cell, heap, stock, thievery, charges, chance);

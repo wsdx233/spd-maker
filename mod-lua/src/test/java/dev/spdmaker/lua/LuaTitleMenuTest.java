@@ -69,8 +69,7 @@ public class LuaTitleMenuTest {
         assertEquals(Set.of("notes.png", "en.properties", "zh.properties"), initial.requiredResources());
 
         ResourceSource assets = assets("Notes", "笔记");
-        ModRuntime.load("menu_test", initial::register, assets);
-        ModRuntime.freeze();
+        LuaTestRegistry.install("menu_test", initial::register, assets);
 
         Dialogs dialogs = new Dialogs();
         TitleMenu.installDialogs(dialogs);

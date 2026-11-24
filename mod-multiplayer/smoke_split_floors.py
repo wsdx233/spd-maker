@@ -10,7 +10,7 @@ import socket
 import struct
 from time import monotonic
 
-PROTOCOL = 25
+PROTOCOL = 27
 MOVE, ATTACK, WAIT, DESCEND, ASCEND, NATIVE_CELL = 0, 1, 2, 6, 8, 10
 WALKABLE = {1, 2, 3, 5, 6, 7, 8, 9, 11, 14, 15, 19, 20, 22, 29, 30, 32, 37}
 MARK_CELL, MAP_MARK, PING, PONG = 20, 21, 12, 13
@@ -146,9 +146,12 @@ class Mirror:
         assert (level['width'], level['height']) == (view.width, view.height)
         assert self_data['hero']['pos'] == view.hero(seat)[3]
         assert self_data['itemIds'] == [item[0] for item in view.inventory]
-        assert all(tile == 4 for legacy, tile in zip(view.tiles, level['map']) if legacy == 255), "Native map leaks fog"
-        for key in ('mobs', 'heaps', 'plants', 'traps', 'targeted_cells'):
+        assert all((tile == 255) == (legacy == 255) for legacy, tile in zip(view.tiles, level['map'])), "Native map leaks fog"
+        for key in ('mobs', 'targeted_cells'):
             assert all(level['fov'][obj['pos']] for obj in entities[key]), f"{key} outside native FOV"
+        for key in ('heaps', 'plants', 'traps'):
+            assert all(level['map'][obj['pos']] != 255 and (level['fov'][obj['pos']] or level['visited'][obj['pos']])
+                       for obj in entities[key]), f"{key} outside observed terrain"
         for key, ally in entities.items():
             if key.startswith('ally'):
                 assert level['fov'][ally['pos']] and 'inventory' not in ally

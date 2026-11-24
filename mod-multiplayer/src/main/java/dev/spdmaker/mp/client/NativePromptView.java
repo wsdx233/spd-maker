@@ -50,6 +50,7 @@ import dev.spdmaker.bridge.NativeUpgradePrompt;
 import dev.spdmaker.bridge.RoomPrompts;
 import dev.spdmaker.mp.protocol.Wire;
 import dev.spdmaker.bridge.NativePlay;
+import dev.spdmaker.bridge.RegisteredRecipe;
 import dev.spdmaker.bridge.RoomAlchemy;
 import com.watabou.noosa.Game;
 import com.watabou.noosa.Scene;
@@ -374,11 +375,10 @@ final class NativePromptView {
         List<Integer> selection = new ArrayList<>(3);
         for (Item wanted : ingredients) {
             int needed = wanted.quantity();
-            for (Item item : Dungeon.hero.belongings.getAllSimilar(wanted)) {
+            for (Item item : RegisteredRecipe.similarItems(Dungeon.hero.belongings, wanted)) {
                 int index = eligible.indexOf(mirror.itemId(item)) + 1;
                 if (index == 0 || (item.getClass() == wanted.getClass() && !item.isIdentified())) continue;
-                boolean whole = item instanceof com.shatteredpixel.shatteredpixeldungeon.items.LiquidMetal
-                        || item instanceof com.shatteredpixel.shatteredpixeldungeon.items.weapon.missiles.MissileWeapon;
+                boolean whole = RegisteredRecipe.wholeStack(item);
                 int reserved = 0;
                 for (int existing : selection) if (existing == index) reserved++;
                 int units = whole ? reserved == 0 ? 1 : 0 : Math.min(needed, item.quantity() - reserved);

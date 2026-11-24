@@ -1,5 +1,6 @@
 package dev.spdmaker.mp.client;
 
+import com.badlogic.gdx.graphics.Pixmap;
 import com.shatteredpixel.shatteredpixeldungeon.Dungeon;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.HeroClass;
 import com.shatteredpixel.shatteredpixeldungeon.scenes.PixelScene;
@@ -15,13 +16,24 @@ import com.watabou.noosa.NinePatch;
 import static dev.spdmaker.mp.client.HudText.text;
 import com.watabou.noosa.Camera;
 import com.watabou.noosa.ColorBlock;
+import com.watabou.gltextures.SmartTexture;
+import com.watabou.gltextures.TextureCache;
+import com.watabou.glwrap.Matrix;
+import com.watabou.glwrap.Quad;
+import com.watabou.glwrap.Vertexbuffer;
 import com.watabou.noosa.Game;
 import com.watabou.noosa.Group;
 import com.watabou.noosa.Image;
+import com.watabou.noosa.NoosaScript;
+import com.watabou.noosa.Visual;
+import com.watabou.utils.PointF;
 import com.watabou.utils.RectF;
 import dev.spdmaker.bridge.HeroArchetypes;
+import dev.spdmaker.bridge.RoomEffects;
 import dev.spdmaker.mp.protocol.Wire;
 
+import java.nio.Buffer;
+import java.nio.FloatBuffer;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -225,7 +237,10 @@ final class NativePartyOverlay {
     static final class MapMarks extends Group {
         private static final int TILE = DungeonTilemap.SIZE;
         private final RoomClient client;
-        private final Group lines = new Group(), symbols = new Group();
+        private final NativeRoom room;
+        private final NativeMirror mirror;
+        private final Group routes = new Group(), boxes = new Group(), symbols = new Group();
+        private final RouteArrow[] arrows = new RouteArrow[Wire.MAX_PLAYERS];
         private final List<ColorBlock> pixels = new ArrayList<>();
         private final ColorBlock rejected = new ColorBlock(TILE, TILE, 0xFFD62E36);
         private float rejectedAt = Float.NEGATIVE_INFINITY;
@@ -234,12 +249,14 @@ final class NativePartyOverlay {
         private final Image[] marks = new Image[Wire.MAX_PLAYERS];
         private int used;
         private Wire.Snapshot last;
-        private boolean joined;
 
-        MapMarks(RoomClient client) {
+        MapMarks(RoomClient client, NativeRoom room, NativeMirror mirror) {
             this.client = client;
+            this.room = room;
+            this.mirror = mirror;
             camera = Camera.main;
-            add(lines);
+            add(routes);
+            add(boxes);
             add(symbols);
             rejected.visible = false;
             add(rejected);
@@ -252,13 +269,14 @@ final class NativePartyOverlay {
         }
 
         @Override public void draw() {
-            Wire.Snapshot view = client.snapshot();
-            if (last != view || joined != client.joined()) {
+            Wire.Snapshot view = client.joined() && client.playing() && room.showsPartyMap() ? client.snapshot() : null;
+            if (view != null && (Dungeon.level == null || view.depth != Dungeon.depth || view.branch != Dungeon.branch
+                    || view.width != Dungeon.level.width() || view.height != Dungeon.level.height())) view = null;
+            if (last != view) {
                 last = view;
-                joined = client.joined();
                 used = 0;
                 for (Image[] slot : icons) for (Image icon : slot) if (icon != null) icon.visible = false;
-                if (joined && view != null && view.depth == Dungeon.depth && view.branch == Dungeon.branch) {
+                if (view != null) {
                     for (Wire.Member member : view.members) {
                         if (member.intent != null) {
                             drawIntent(view, member);
@@ -273,11 +291,51 @@ final class NativePartyOverlay {
                 }
                 for (int i = used; i < pixels.size(); i++) pixels.get(i).visible = false;
             }
+            updateRoutes(view);
             updateMarks(view);
             float opacity = 1f - (Game.timeTotal - rejectedAt) / .55f;
-            rejected.visible = joined && opacity > 0f;
+            if (view == null) rejectedAt = Float.NEGATIVE_INFINITY;
+            rejected.visible = view != null && opacity > 0f;
             if (rejected.visible) rejected.alpha(.58f * opacity);
             super.draw();
+        }
+
+        private void updateRoutes(Wire.Snapshot view) {
+            for (RouteArrow arrow : arrows) if (arrow != null) {
+                arrow.visible = false;
+                if (view == null) arrow.previous = null;
+            }
+            if (view == null) return;
+            boolean pending = room.partyPlaybackPending();
+            for (Wire.Member member : view.members) {
+                RouteArrow arrow = arrows[member.color];
+                if (member.hp <= 0 || member.depth != view.depth || member.branch != view.branch || member.cell < 0) {
+                    if (arrow != null) arrow.previous = null;
+                    continue;
+                }
+                HeroSprite sprite = member.id == client.playerId() && Dungeon.hero.sprite instanceof HeroSprite
+                        ? (HeroSprite) Dungeon.hero.sprite : mirror.partySprite(member.id);
+                RoomEffects.Event motion = sprite == null ? null : room.partyMotion(sprite);
+                if (arrow == null) {
+                    if (!hasRoute(member) && (motion == null || motion.kind != RoomEffects.Kind.MOVE)) continue;
+                    arrow = arrows[member.color] = new RouteArrow(color(member));
+                    routes.add(arrow);
+                }
+                arrow.place(view, member, sprite, motion, pending);
+            }
+        }
+
+        private static boolean hasRoute(Wire.Member member) {
+            return member.intent != null && !member.intent.route.isEmpty();
+        }
+
+        private static boolean known(Wire.Snapshot view, int cell) {
+            return cell >= 0 && cell < view.tiles.length && (view.visible[cell] != 0 || (view.tiles[cell] & 255) != 255)
+                    && (Dungeon.level.heroFOV[cell] || Dungeon.level.visited[cell] || Dungeon.level.mapped[cell]);
+        }
+
+        private static boolean neighbor(int a, int b, int width) {
+            return a != b && Math.abs(a % width - b % width) <= 1 && Math.abs(a / width - b / width) <= 1;
         }
 
         private void updateMarks(Wire.Snapshot view) {
@@ -303,21 +361,8 @@ final class NativePartyOverlay {
 
         private void drawIntent(Wire.Snapshot view, Wire.Member member) {
             Wire.Intent intent = member.intent;
+            if (hasRoute(member)) return; // The route's single arrowhead already marks the destination.
             int rgb = color(member);
-            int prior = member.cell, previous = -1;
-            for (int step : intent.route) {
-                if (prior < 0 || Math.abs(prior % view.width - step % view.width) > 1
-                        || Math.abs(prior / view.width - step / view.width) > 1) break;
-                line(x(prior, view), y(prior, view), x(step, view), y(step, view), rgb);
-                previous = prior;
-                prior = step;
-            }
-            if (previous >= 0) {
-                float x = x(prior, view), y = y(prior, view);
-                float angle = (float) Math.atan2(y - y(previous, view), x - x(previous, view));
-                arrowWing(x, y, angle + .68f, rgb);
-                arrowWing(x, y, angle - .68f, rgb);
-            }
             if (intent.cell < 0) {
                 if (member.cell >= 0 && view.visible[member.cell] != 0) {
                     drawIcon(view, member, member.cell, intent.kind.ordinal(), icon(intent.kind));
@@ -328,10 +373,10 @@ final class NativePartyOverlay {
             float y = y(intent.cell, view) - TILE / 2f;
             int inset = member.color;
             int side = TILE - 2 * inset;
-            rect(x + inset, y + inset, side, 1, rgb, .94f, 0);
-            rect(x + inset, y + TILE - inset - 1, side, 1, rgb, .94f, 0);
-            rect(x + inset, y + inset + 1, 1, side - 2, rgb, .94f, 0);
-            rect(x + TILE - inset - 1, y + inset + 1, 1, side - 2, rgb, .94f, 0);
+            rect(x + inset, y + inset, side, 1, rgb, .94f);
+            rect(x + inset, y + TILE - inset - 1, side, 1, rgb, .94f);
+            rect(x + inset, y + inset + 1, 1, side - 2, rgb, .94f);
+            rect(x + TILE - inset - 1, y + inset + 1, 1, side - 2, rgb, .94f);
             drawIcon(view, member, intent.cell, intent.kind.ordinal(), icon(intent.kind));
         }
 
@@ -364,25 +409,11 @@ final class NativePartyOverlay {
             }
         }
 
-        private void arrowWing(float x, float y, float angle, int color) {
-            line(x, y, x - 5 * (float) Math.cos(angle), y - 5 * (float) Math.sin(angle), color);
-        }
-
-        private void line(float x, float y, float endX, float endY, int color) {
-            float dx = endX - x, dy = endY - y;
-            float length = (float) Math.sqrt(dx * dx + dy * dy);
-            if (length == 0) return;
-            float angle = (float) Math.toDegrees(Math.atan2(dy, dx));
-            float nx = dy / length, ny = -dx / length;
-            rect(x + 2.25f * nx, y + 2.25f * ny, length, 4.5f, color >> 2 & 0x3F3F3F, .55f, angle);
-            rect(x + 1.15f * nx, y + 1.15f * ny, length, 2.3f, color, .73f, angle);
-        }
-
-        private void rect(float x, float y, float width, float height, int color, float alpha, float angle) {
+        private void rect(float x, float y, float width, float height, int color, float alpha) {
             if (used == pixels.size()) {
                 ColorBlock pixel = new ColorBlock(0, 0, 0xFFFFFFFF);
                 pixels.add(pixel);
-                lines.add(pixel);
+                boxes.add(pixel);
             }
             ColorBlock pixel = pixels.get(used++);
             pixel.x = x;
@@ -390,8 +421,274 @@ final class NativePartyOverlay {
             pixel.size(width, height);
             pixel.hardlight(color);
             pixel.alpha(alpha);
-            pixel.angle = angle;
             pixel.visible = true;
+        }
+
+        private static final int MAX_POINTS = 2 * Wire.MAX_PREVIEW_STEPS + 2;
+        private static final float OUTER = 2.25f, INNER = 1.15f, BORDER = OUTER - INNER;
+        private static final float OPACITY = .82f, MIN_LENGTH = .04f;
+        private static final float HEAD_HALF_BASE = 4.5f, HEAD_HALF_TEXTURE = 5.5f;
+        private static final float ROOT_3 = (float) Math.sqrt(3), HEAD_LENGTH = HEAD_HALF_BASE * ROOT_3;
+
+        private static final class RouteArrow extends Group {
+            private final RouteStroke stroke;
+            private final Image head = new Image();
+            private final int rgb, dark;
+            private Object headKey;
+            private final float[] xs = new float[MAX_POINTS], ys = new float[MAX_POINTS];
+            private int count, tailCell, previousTailCell;
+            private Wire.Member previous;
+            private HeroSprite lastSprite;
+            private int lastAnchor = -1;
+            private float lastZoom, lastWidth, lastHeight;
+            private PointF anchorPosition;
+
+            RouteArrow(int rgb) {
+                this.rgb = rgb;
+                dark = rgb >> 2 & 0x3F3F3F;
+                add(stroke = new RouteStroke(rgb, dark));
+                add(head);
+            }
+
+            void place(Wire.Snapshot view, Wire.Member member, HeroSprite sprite, RoomEffects.Event motion, boolean pending) {
+                if (previous != null && previous.id != member.id) previous = null;
+                Wire.Member earlier = previous;
+                if (!pending || earlier == null) previous = hasRoute(member) ? member : null;
+                if (sprite == null || sprite.ch == null || !sprite.ch.isAlive() || sprite.parent == null
+                        || !sprite.visible || (sprite.ch != Dungeon.hero && sprite.ch.invisible > 0)
+                        || motion != null && motion.kind != RoomEffects.Kind.MOVE) return;
+
+                int from = motion == null ? sprite.ch.pos : motion.from;
+                int anchor = motion == null ? from : motion.to;
+                if (!known(view, anchor) || motion != null && !neighbor(from, anchor, view.width)) return;
+                if (sprite != lastSprite || anchor != lastAnchor || Camera.main.zoom != lastZoom
+                        || sprite.width() != lastWidth || sprite.height() != lastHeight) {
+                    lastSprite = sprite;
+                    lastAnchor = anchor;
+                    lastZoom = Camera.main.zoom;
+                    lastWidth = sprite.width();
+                    lastHeight = sprite.height();
+                    anchorPosition = sprite.worldToCamera(anchor);
+                }
+                // Remove the sprite's perspective/centering offset, but keep its actual sub-tile tween displacement.
+                xs[0] = x(anchor, view) + (sprite.x - anchorPosition.x);
+                ys[0] = y(anchor, view) + (sprite.y - anchorPosition.y);
+                int col = (int) Math.floor(xs[0] / TILE), row = (int) Math.floor(ys[0] / TILE);
+                int startCell = col + row * view.width;
+                if (col < 0 || col >= view.width || row < 0 || row >= view.height || !known(view, startCell)
+                        || sprite.ch != Dungeon.hero && !Dungeon.level.heroFOV[startCell]) return;
+
+                count = 1;
+                tailCell = from;
+                previousTailCell = -1;
+                if (motion != null && !append(view, anchor)) return;
+
+                int next = after(member, anchor);
+                if (next >= 0) {
+                    previous = member;
+                    append(view, member.intent.route, next, member.intent.route.size());
+                } else if (anchor == member.cell) {
+                    previous = null;
+                } else if (pending) {
+                    // Stitch only a previously disclosed prefix to the new authoritative position.
+                    // Never extend an old goal after an interruption, or infer a shortcut across a missing step.
+                    int start = after(earlier, anchor), end = after(earlier, member.cell);
+                    if (start >= 0 && end > start && append(view, earlier.intent.route, start, end) && hasRoute(member)) {
+                        append(view, member.intent.route, 0, member.intent.route.size());
+                    }
+                }
+                if (count < 2) return;
+
+                int last = count - 1;
+                float tipX = xs[last], tipY = ys[last];
+                float dx = tipX - xs[last - 1], dy = tipY - ys[last - 1];
+                float length = length(dx, dy);
+                dx /= length;
+                dy /= length;
+                float headSize = Math.min(1f, length / (HEAD_LENGTH + 1.25f));
+                // Cut the shaft on the very same plane used by the triangle's image origin.
+                xs[last] = tipX - dx * HEAD_LENGTH * headSize;
+                ys[last] = tipY - dy * HEAD_LENGTH * headSize;
+                float alpha = OPACITY * Math.min(1f, length / 3);
+                stroke.place(xs, ys, count, alpha, headSize);
+                if (headKey == null) {
+                    Pixmap pixmap = triangle(rgb, dark);
+                    headKey = pixmap;
+                    SmartTexture texture = TextureCache.get(pixmap);
+                    texture.filter(SmartTexture.LINEAR, SmartTexture.LINEAR);
+                    head.texture(texture);
+                    head.origin.set(0, head.height / 2f);
+                }
+                head.scale.set(HEAD_LENGTH * headSize / head.width, 2 * HEAD_HALF_TEXTURE * headSize / head.height);
+                head.x = xs[last];
+                head.y = ys[last] - head.origin.y;
+                head.angle = (float) Math.toDegrees(Math.atan2(dy, dx));
+                head.alpha(alpha);
+                visible = true;
+            }
+
+            /** Index of the first remaining route cell when standing at cell, or -1 if not on the route. */
+            private static int after(Wire.Member plan, int cell) {
+                if (plan == null || !hasRoute(plan)) return -1;
+                if (plan.cell == cell) return 0;
+                List<Integer> steps = plan.intent.route;
+                for (int i = 0; i < steps.size(); i++) if (steps.get(i) == cell) return i + 1;
+                return -1;
+            }
+
+            private boolean append(Wire.Snapshot view, List<Integer> cells, int start, int end) {
+                for (int i = start; i < end; i++) if (!append(view, cells.get(i))) return false;
+                return true;
+            }
+
+            private boolean append(Wire.Snapshot view, int cell) {
+                // Don't double back over the segment that is still being played.
+                if (cell == previousTailCell || !known(view, cell) || !neighbor(tailCell, cell, view.width)) return false;
+                float nextX = x(cell, view), nextY = y(cell, view);
+                int last = count - 1;
+                if (length(nextX - xs[last], nextY - ys[last]) >= MIN_LENGTH) {
+                    xs[count] = nextX;
+                    ys[count++] = nextY;
+                }
+                previousTailCell = tailCell;
+                tailCell = cell;
+                return true;
+            }
+
+            @Override public synchronized void destroy() {
+                super.destroy();
+                if (headKey != null) TextureCache.remove(headKey);
+            }
+        }
+
+        /** The base is clipped by x=0 on the quad, with no transparent padding behind the butt. */
+        private static Pixmap triangle(int rgb, int dark) {
+            int width = Math.round(HEAD_LENGTH * 8), height = Math.round(2 * HEAD_HALF_TEXTURE * 8);
+            Pixmap pixmap = new Pixmap(width, height, Pixmap.Format.RGBA8888);
+            pixmap.setBlending(Pixmap.Blending.None);
+            float sample = .125f;
+            for (int y = 0; y < height; y++) {
+                float across = Math.abs((y + .5f) * 2 * HEAD_HALF_TEXTURE / height - HEAD_HALF_TEXTURE);
+                for (int x = 0; x < width; x++) {
+                    float along = (x + .5f) * HEAD_LENGTH / width;
+                    float side = (HEAD_HALF_BASE - along / ROOT_3 - across) * ROOT_3 / 2;
+                    int color = Math.min(along, side) < BORDER ? dark : rgb;
+                    int coverage = Math.round(255 * Math.max(0, Math.min(1, side / sample + .5f)));
+                    pixmap.drawPixel(x, y, color << 8 | coverage);
+                }
+            }
+            return pixmap;
+        }
+
+        private static float length(float x, float y) { return (float) Math.sqrt(x * x + y * y); }
+
+        /** Tessellate one joined outline ring, then one fill, without alpha overlap at bends or caps. */
+        private static final class RouteStroke extends Visual {
+            private final int rgb, dark;
+            private final SmartTexture white = TextureCache.createSolid(0xFFFFFFFF);
+            private final FloatBuffer vertices = Quad.createSet(3 * MAX_POINTS + 1);
+            private Vertexbuffer buffer;
+            private int outlineQuads, fillQuads, size;
+            private float tipScale;
+            private final float[] pathX = new float[MAX_POINTS], pathY = new float[MAX_POINTS];
+            private final float[] nx = new float[MAX_POINTS], ny = new float[MAX_POINTS];
+
+            RouteStroke(int rgb, int dark) {
+                super(0, 0, 0, 0);
+                this.rgb = rgb;
+                this.dark = dark;
+                Matrix.setIdentity(matrix);
+            }
+
+            void place(float[] xs, float[] ys, int count, float alpha, float tipScale) {
+                alpha(alpha);
+                boolean changed = size != count || this.tipScale != tipScale;
+                for (int i = 0; i < count; i++) changed |= pathX[i] != xs[i] || pathY[i] != ys[i];
+                if (!changed) return;
+                size = count;
+                this.tipScale = tipScale;
+                System.arraycopy(xs, 0, pathX, 0, count);
+                System.arraycopy(ys, 0, pathY, 0, count);
+
+                float dx = xs[1] - xs[0], dy = ys[1] - ys[0], len = length(dx, dy);
+                float cap = Math.min(BORDER, len * .45f);
+                nx[0] = -dy / len;
+                ny[0] = dx / len;
+                float capX = xs[0] + cap * dx / len, capY = ys[0] + cap * dy / len;
+                float prevX = nx[0], prevY = ny[0], prevLen = len - cap;
+                for (int i = 1; i < count - 1; i++) {
+                    dx = xs[i + 1] - xs[i];
+                    dy = ys[i + 1] - ys[i];
+                    len = length(dx, dy);
+                    float curX = -dy / len, curY = dx / len;
+                    float bisector = 1 + prevX * curX + prevY * curY;
+                    float mx = (prevX + curX) / Math.max(.001f, bisector);
+                    float my = (prevY + curY) / Math.max(.001f, bisector);
+                    // Shortening the live first/last segment must not fold its neighboring quads over themselves.
+                    float extension = OUTER * Math.abs(mx * prevY - my * prevX);
+                    float limit = .45f * Math.min(prevLen, len);
+                    float clip = extension > limit ? limit / extension : 1;
+                    nx[i] = mx * clip;
+                    ny[i] = my * clip;
+                    prevX = curX;
+                    prevY = curY;
+                    prevLen = len;
+                }
+                nx[count - 1] = prevX * tipScale;
+                ny[count - 1] = prevY * tipScale;
+                if (count == 2) {
+                    nx[0] *= tipScale;
+                    ny[0] *= tipScale;
+                }
+
+                ((Buffer) vertices).clear();
+                quad(xs[0], ys[0], 0, capX, capY, 0, OUTER, -OUTER);
+                for (int i = 1; i < count; i++) {
+                    float ax = i == 1 ? capX : xs[i - 1], ay = i == 1 ? capY : ys[i - 1];
+                    quad(ax, ay, i - 1, xs[i], ys[i], i, OUTER, INNER);
+                    quad(ax, ay, i - 1, xs[i], ys[i], i, -INNER, -OUTER);
+                }
+                outlineQuads = 2 * (count - 1) + 1;
+                for (int i = 1; i < count; i++) {
+                    float ax = i == 1 ? capX : xs[i - 1], ay = i == 1 ? capY : ys[i - 1];
+                    quad(ax, ay, i - 1, xs[i], ys[i], i, INNER, -INNER);
+                }
+                fillQuads = count - 1;
+                if (buffer == null) buffer = new Vertexbuffer(vertices);
+                else buffer.updateVertices(vertices, 0, vertices.position());
+            }
+
+            private void quad(float ax, float ay, int a, float bx, float by, int b, float outer, float inner) {
+                vertex(ax + nx[a] * outer, ay + ny[a] * outer);
+                vertex(bx + nx[b] * outer, by + ny[b] * outer);
+                vertex(bx + nx[b] * inner, by + ny[b] * inner);
+                vertex(ax + nx[a] * inner, ay + ny[a] * inner);
+            }
+
+            private void vertex(float x, float y) { vertices.put(x).put(y).put(.5f).put(.5f); }
+
+            // World-space vertices, not Visual's zero-sized screen-culling bounds.
+            @Override public boolean isVisible() { return visible; }
+
+            @Override public void draw() {
+                if (buffer == null) return;
+                white.bind();
+                NoosaScript script = NoosaScript.get();
+                script.camera(camera());
+                script.uModel.valueM4(matrix);
+                drawPass(script, dark, outlineQuads, 0);
+                drawPass(script, rgb, fillQuads, outlineQuads);
+            }
+
+            private void drawPass(NoosaScript script, int color, int count, int offset) {
+                script.lighting((color >> 16 & 255) / 255f, (color >> 8 & 255) / 255f, (color & 255) / 255f, am, 0, 0, 0, 0);
+                script.drawQuadSet(buffer, count, offset);
+            }
+
+            @Override public void destroy() {
+                super.destroy();
+                if (buffer != null) buffer.delete();
+            }
         }
 
         private static float x(int cell, Wire.Snapshot view) { return (cell % view.width + .5f) * TILE; }

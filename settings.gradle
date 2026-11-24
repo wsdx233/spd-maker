@@ -3,6 +3,8 @@ include 'vanilla'
 include ':loader-pc', ':loader-pc:instance-mod', ':example-mods:pc-demo', ':loader-pc:smoke-mod'
 include ':spd-api', ':spd-game-bridge', ':loader-pc:api-host', ':loader-android-aot', ':example-mods:api-demo'
 include ':example-mods:hero-demo'
+include ':example-mods:milestone3-java'
+include ':example-mods:content-showcase:java'
 include ':mod-lua'
 include ':mp-protocol', ':mp-transport', ':mod-multiplayer'
 

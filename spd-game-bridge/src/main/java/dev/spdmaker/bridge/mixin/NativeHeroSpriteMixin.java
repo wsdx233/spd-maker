@@ -2,6 +2,7 @@ package dev.spdmaker.bridge.mixin;
 
 import com.shatteredpixel.shatteredpixeldungeon.Dungeon;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Hero;
+import com.shatteredpixel.shatteredpixeldungeon.actors.hero.HeroClass;
 import com.shatteredpixel.shatteredpixeldungeon.sprites.CharSprite;
 import com.shatteredpixel.shatteredpixeldungeon.sprites.HeroSprite;
 import com.watabou.noosa.Camera;
@@ -28,6 +29,10 @@ abstract class NativeHeroSpriteMixin extends CharSprite implements RoomEffects.H
 
     @Redirect(method = "updateArmor()V", at = @At(value = "INVOKE", target = "Lcom/shatteredpixel/shatteredpixeldungeon/actors/hero/Hero;tier()I"))
     private int spdBridge$equipmentTier(Hero hero) { return NativePlay.spriteTier(hero); }
+
+    @Redirect(method = {"<init>()V", "disguise"}, at = @At(value = "INVOKE",
+            target = "Lcom/shatteredpixel/shatteredpixeldungeon/actors/hero/HeroClass;spritesheet()Ljava/lang/String;"))
+    private String spdBridge$roomHeroSheet(HeroClass type) { return NativePlay.heroSpriteSheet(type); }
 
     @Redirect(method = {"move(II)V", "place(I)V", "jump(IIFFLcom/watabou/utils/Callback;)V"}, at = @At(value = "INVOKE", target = "Lcom/watabou/noosa/Camera;panFollow(Lcom/watabou/noosa/Visual;F)V"))
     private void spdBridge$keepLocalCamera(Camera camera, Visual target, float intensity) {

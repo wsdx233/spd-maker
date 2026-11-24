@@ -12,6 +12,7 @@ import com.shatteredpixel.shatteredpixeldungeon.items.weapon.missiles.MissileWea
 import com.shatteredpixel.shatteredpixeldungeon.items.weapon.missiles.darts.HolyDart;
 import com.watabou.noosa.Game;
 import com.watabou.utils.Callback;
+import com.watabou.utils.PathFinder;
 import dev.spdmaker.bridge.Authority;
 import dev.spdmaker.bridge.RoomPrompts;
 import org.spongepowered.asm.mixin.Mixin;
@@ -34,6 +35,8 @@ abstract class AuthorityHeroMixin extends Char implements Authority.HeroAccess {
     @Unique private boolean spdBridge$continuing;
 
     @Override public int authorityInterrupts() { return spdBridge$interrupts; }
+
+    @Override public PathFinder.Path authorityPath() { return path; }
 
     @Override public void authorityContinueAction() {
         spdBridge$continuing = true;

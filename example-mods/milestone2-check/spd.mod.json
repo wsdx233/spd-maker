@@ -1,0 +1,9 @@
+{
+  "$schema": "../../schemas/spd.mod.schema.json",
+  "id": "m2_validation",
+  "version": "1.0.0",
+  "environment": "client",
+  "platform": "universal",
+  "depends": { "spd_lua": "=1.0.0" },
+  "lua_entry": "main.lua"
+}

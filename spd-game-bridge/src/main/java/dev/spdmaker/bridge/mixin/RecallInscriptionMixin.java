@@ -1,0 +1,66 @@
+package dev.spdmaker.bridge.mixin;
+
+import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Hero;
+import com.shatteredpixel.shatteredpixeldungeon.actors.hero.spells.RecallInscription;
+import com.shatteredpixel.shatteredpixeldungeon.items.Item;
+import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.HolyTome;
+import com.watabou.utils.Bundle;
+import com.watabou.utils.Bundlable;
+import com.watabou.utils.Reflection;
+import dev.spdmaker.bridge.MirrorBundles;
+import dev.spdmaker.bridge.RegisteredInscription;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Redirect;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+@Mixin(value = RecallInscription.class, remap = false)
+abstract class RecallInscriptionMixin {
+    @Inject(method = "onCast", at = @At("HEAD"), cancellable = true)
+    private void spdBridge$registeredRecall(HolyTome tome, Hero hero, CallbackInfo ci) {
+        if (RegisteredInscription.cast((RecallInscription) (Object) this, tome, hero)) ci.cancel();
+    }
+
+    @Inject(method = "canCast", at = @At("RETURN"), cancellable = true)
+    private void spdBridge$knownInscription(Hero hero, CallbackInfoReturnable<Boolean> cir) {
+        if (!cir.getReturnValue()) return;
+        Item item = RegisteredInscription.remembered(hero.buff(RecallInscription.UsedItemTracker.class));
+        if (item != null && !RegisteredInscription.available(item)) cir.setReturnValue(false);
+    }
+}
+
+@Mixin(value = RecallInscription.UsedItemTracker.class, remap = false)
+abstract class RecallItemTrackerMixin implements RegisteredInscription.Tracker {
+    @Unique private static final String SPD_BRIDGE_ITEM = "spd_bridge.inscription_item";
+    @Unique private Item spdBridge$inscription;
+    @Shadow public Class<? extends Item> item;
+
+    @Override public void spdBridge$remember(Item item) { spdBridge$inscription = item; }
+    @Override public Item spdBridge$remembered() {
+        // Native uses can replace the class tracker without setting our payload.
+        return spdBridge$inscription != null && spdBridge$inscription.getClass() == item ? spdBridge$inscription : null;
+    }
+
+    @Inject(method = "storeInBundle", at = @At("RETURN"))
+    private void spdBridge$storeInscription(Bundle bundle, CallbackInfo ci) {
+        if (!MirrorBundles.capturing()) bundle.put(SPD_BRIDGE_ITEM, spdBridge$remembered());
+    }
+
+    @Inject(method = "restoreFromBundle", at = @At("RETURN"))
+    private void spdBridge$restoreInscription(Bundle bundle, CallbackInfo ci) {
+        Bundlable restored = MirrorBundles.active() == null && bundle.contains(SPD_BRIDGE_ITEM)
+                ? bundle.get(SPD_BRIDGE_ITEM) : null;
+        spdBridge$inscription = restored instanceof Item ? (Item) restored : null;
+    }
+
+    @Redirect(method = "desc", at = @At(value = "INVOKE", target =
+            "Lcom/watabou/utils/Reflection;newInstance(Ljava/lang/Class;)Ljava/lang/Object;"))
+    private Object spdBridge$inscriptionName(Class<?> type) {
+        Item remembered = spdBridge$remembered();
+        return remembered == null ? Reflection.newInstance(type) : remembered;
+    }
+}

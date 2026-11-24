@@ -13,7 +13,7 @@ public final class LauncherLua {
         if (manifest == null || !manifest.hooks.isEmpty()) {
             throw new IOException("Expected an Android-compatible Lua pack without bytecode hooks.");
         }
-        ScriptRuntime.Program program = ScriptRuntime.compile(manifest.id, pack.bytes(manifest.entry));
+        ScriptRuntime.Program program = ScriptRuntime.compile(pack);
         if (!program.hookIds().isEmpty()) throw new IOException("Android does not support Lua bytecode hooks.");
         pack.validate(program.requiredResources());
         return manifest.id;

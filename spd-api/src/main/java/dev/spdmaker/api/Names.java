@@ -11,7 +11,7 @@ public final class Names {
         return id != null && MOD.matcher(id).matches();
     }
 
-    static boolean isContentKey(String id) {
+    public static boolean isContentKey(String id) {
         return id != null && ENTRY.matcher(id).matches();
     }
 

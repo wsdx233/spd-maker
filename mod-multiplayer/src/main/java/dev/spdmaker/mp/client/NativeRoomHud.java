@@ -28,6 +28,7 @@ final class NativeRoomHud extends Group {
     private final NativePlay.SceneAccess access;
     private final GameScene scene;
     private final NativePartyOverlay.Roster roster;
+    private static final int ROOM_TINT = 0x9ABFC7, WAIT_TINT = 0xC4AD76, WAIT_ACTIVE_TINT = 0xEBC674;
     private final RoomTag roomTag, waitTag;
     private final List<RectF> occupied = new ArrayList<>();
     private final RectF safe = new RectF(), leftLane = new RectF(), rightLane = new RectF(), waitLane = new RectF();
@@ -41,8 +42,8 @@ final class NativeRoomHud extends Group {
         access = (NativePlay.SceneAccess) scene;
         camera = PixelScene.uiCamera;
         add(roster = new NativePartyOverlay.Roster(room, client));
-        add(roomTag = new RoomTag(0x53676B, Icons.INFO, room::openQuickMenu, room::chat));
-        add(waitTag = new RoomTag(0x776A49, Icons.BUSY, () -> room.waitMe(false), () -> room.waitMe(true)));
+        add(roomTag = new RoomTag(ROOM_TINT, Icons.INFO, room::openQuickMenu, room::chat));
+        add(waitTag = new RoomTag(WAIT_TINT, Icons.BUSY, () -> room.waitMe(false), () -> room.waitMe(true)));
         KeyEvent.addKeyListener(key);
         layoutHud();
     }
@@ -106,7 +107,7 @@ final class NativeRoomHud extends Group {
             waitTag.place(Math.min(edge - 1, x + (int) ((1 - waitProgress) * 12)), rightLane.top,
                     Tag.SIZE - (int) ((1 - waitProgress) * 12));
             boolean waiting = self != null && (self.waitRounds > 0 || self.decision == Wire.Decision.WAIT_ME);
-            waitTag.tint(waiting ? 0xA38A4E : 0x776A49);
+            waitTag.tint(waiting ? WAIT_ACTIVE_TINT : WAIT_TINT);
             waitTag.status(self != null && self.waitRounds > 0 ? Integer.toString(self.waitRounds) : "", Icons.BUSY, waitProgress);
             waitTag.hint = text("wait_hint");
         }

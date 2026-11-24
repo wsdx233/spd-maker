@@ -341,9 +341,11 @@ public final class RoomEffects {
 
     /** Null rejects unsupported items; an empty key selects the native atlas. */
     private static String itemId(Item item) {
-        if (item instanceof RegisteredWeapon) {
-            String id = ((RegisteredWeapon) item).contentId();
-            return validItemId(id) ? id : null;
+        if (item instanceof ContentBundles.Content) {
+            String id = ContentBundles.id(item);
+            if (!validItemId(id)) return null;
+            if (item instanceof ItemArtVisibility && !((ItemArtVisibility) item).showRegisteredArt()) return "";
+            return vanillaItemImage(item.image()) && item.image() != ItemSpriteSheet.SOMETHING ? "" : id;
         }
         return item != null && item.getClass().getName().startsWith("com.shatteredpixel.shatteredpixeldungeon.") ? "" : null;
     }
@@ -361,7 +363,7 @@ public final class RoomEffects {
                 : e.value == ItemSpriteSheet.SOMETHING && validItemId(e.text);
     }
 
-    private static boolean vanillaItemImage(int image) {
+    public static boolean vanillaItemImage(int image) {
         return image >= 0 && image < VANILLA_ITEM_FRAMES && ItemSpriteSheet.film.get(image) != null;
     }
 

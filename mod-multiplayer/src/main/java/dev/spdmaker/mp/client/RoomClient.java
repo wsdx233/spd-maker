@@ -37,10 +37,12 @@ public final class RoomClient implements AutoCloseable {
     private final String archetypeId;
     private final ArrayDeque<Wire.Message> chat = new ArrayDeque<>();
     private final Set<String> packIds = new HashSet<>();
-    private final Map<String, byte[]> loadingWeapons = new LinkedHashMap<>();
+    private final Map<String, byte[]> loadingTextures = new LinkedHashMap<>();
+    private final Map<String, byte[]> loadingAssets = new LinkedHashMap<>();
     private final Wire.MarkCell[] marks = new Wire.MarkCell[Wire.MAX_PLAYERS];
     private final long[] markExpires = new long[Wire.MAX_PLAYERS];
-    private Map<String, byte[]> weapons = Collections.emptyMap();
+    private Map<String, byte[]> textures = Collections.emptyMap();
+    private Map<String, byte[]> assets = Collections.emptyMap();
     private Attempt attempt;
     private NettyTransport.Peer peer;
     private String token = "";
@@ -123,7 +125,8 @@ public final class RoomClient implements AutoCloseable {
     URI endpoint() { return uri; }
     int sharedLuaCount() { return packIds.size() - (packIds.contains(LuaRoomPacks.WEAPON_TEXTURES) ? 1 : 0); }
     public List<Wire.Message> messages() { return Collections.unmodifiableList(new ArrayList<>(chat)); }
-    byte[] weapon(String contentId) { return weapons.get(contentId); }
+    byte[] itemTexture(String contentId) { return textures.get(contentId); }
+    byte[] assetTexture(String qualifiedPath) { return assets.get(qualifiedPath); }
 
     Wire.MarkCell mapMark(int color, long now) {
         return joined && now - markExpires[color] < 0 ? marks[color] : null;
@@ -201,8 +204,10 @@ public final class RoomClient implements AutoCloseable {
             } else if (packet instanceof Wire.PackData && download != null && !download.validating) {
                 receive((Wire.PackData) packet);
             } else if (packet instanceof Wire.PacksDone && download == null) {
-                weapons = Collections.unmodifiableMap(new LinkedHashMap<>(loadingWeapons));
-                loadingWeapons.clear();
+                textures = Collections.unmodifiableMap(new LinkedHashMap<>(loadingTextures));
+                loadingTextures.clear();
+                assets = Collections.unmodifiableMap(new LinkedHashMap<>(loadingAssets));
+                loadingAssets.clear();
                 ready = true;
                 deadline = now + RoomRules.IDLE_NANOS;
                 send(new Wire.Ready());
@@ -287,9 +292,11 @@ public final class RoomClient implements AutoCloseable {
     private void finishDownload() throws IOException {
         Download pack = download;
         if (pack.failure != null) throw pack.failure;
-        for (Map.Entry<String, byte[]> weapon : pack.weapons.entrySet()) {
-            if (loadingWeapons.putIfAbsent(weapon.getKey(), weapon.getValue()) != null) {
-                throw new IOException("Duplicate room weapon texture");
+        for (Map.Entry<String, byte[]> texture : pack.textures.entrySet()) {
+            String path = LuaRoomPacks.assetPath(texture.getKey());
+            Map<String, byte[]> destination = path == null ? loadingTextures : loadingAssets;
+            if (destination.putIfAbsent(path == null ? texture.getKey() : path, texture.getValue()) != null) {
+                throw new IOException("Duplicate room texture: " + texture.getKey());
             }
         }
         download = null;
@@ -426,7 +433,8 @@ public final class RoomClient implements AutoCloseable {
         clearRunView();
         transferBytes = 0;
         packIds.clear();
-        loadingWeapons.clear();
+        loadingTextures.clear();
+        loadingAssets.clear();
     }
 
     private void clearRunView() {
@@ -446,7 +454,8 @@ public final class RoomClient implements AutoCloseable {
         stopped = true;
         resetConnection();
         token = "";
-        weapons = Collections.emptyMap();
+        textures = Collections.emptyMap();
+        assets = Collections.emptyMap();
         snapshot = null;
         roomState = null;
         chat.clear();
@@ -512,7 +521,7 @@ public final class RoomClient implements AutoCloseable {
         boolean validating;
         volatile boolean done;
         IOException failure;
-        Map<String, byte[]> weapons;
+        Map<String, byte[]> textures;
 
         Download(Wire.PackStart start) {
             id = start.id;
@@ -523,7 +532,7 @@ public final class RoomClient implements AutoCloseable {
         void validate() {
             try {
                 if (!MessageDigest.isEqual(hash, RoomRules.sha256(bytes))) throw new IOException("Room archive checksum mismatch");
-                weapons = LuaRoomPacks.receive(id, bytes);
+                textures = LuaRoomPacks.receive(id, bytes);
             } catch (IOException | RuntimeException e) {
                 failure = new IOException("Room rejected invalid Lua or resources", e);
             } finally {

@@ -1,20 +1,29 @@
 package dev.spdmaker.bridge;
 
+import com.badlogic.gdx.utils.IntIntMap;
+import com.shatteredpixel.shatteredpixeldungeon.Dungeon;
 import com.shatteredpixel.shatteredpixeldungeon.actors.Char;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.abilities.Ratmogrify.TransmogRat;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Mimic;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Mob;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Pylon;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.npcs.NPC;
+import com.shatteredpixel.shatteredpixeldungeon.items.Generator;
 import com.shatteredpixel.shatteredpixeldungeon.items.Heap;
-import com.shatteredpixel.shatteredpixeldungeon.items.Item;
 import com.shatteredpixel.shatteredpixeldungeon.items.Honeypot;
+import com.shatteredpixel.shatteredpixeldungeon.items.Item;
+import com.shatteredpixel.shatteredpixeldungeon.items.armor.Armor;
 import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.Artifact;
 import com.shatteredpixel.shatteredpixeldungeon.items.keys.Key;
 import com.shatteredpixel.shatteredpixeldungeon.items.potions.PotionOfStrength;
+import com.shatteredpixel.shatteredpixeldungeon.items.rings.Ring;
 import com.shatteredpixel.shatteredpixeldungeon.items.scrolls.ScrollOfUpgrade;
 import com.shatteredpixel.shatteredpixeldungeon.items.stones.StoneOfEnchantment;
 import com.shatteredpixel.shatteredpixeldungeon.items.trinkets.TrinketCatalyst;
+import com.shatteredpixel.shatteredpixeldungeon.items.wands.Wand;
+import com.shatteredpixel.shatteredpixeldungeon.items.weapon.Weapon;
+import com.shatteredpixel.shatteredpixeldungeon.items.weapon.melee.MeleeWeapon;
+import com.shatteredpixel.shatteredpixeldungeon.items.weapon.missiles.MissileWeapon;
 import com.shatteredpixel.shatteredpixeldungeon.levels.Level;
 import com.shatteredpixel.shatteredpixeldungeon.levels.Terrain;
 import com.shatteredpixel.shatteredpixeldungeon.levels.rooms.Room;
@@ -26,9 +35,11 @@ import com.shatteredpixel.shatteredpixeldungeon.levels.rooms.standard.Suspicious
 import com.shatteredpixel.shatteredpixeldungeon.levels.rooms.special.ShopRoom;
 import com.shatteredpixel.shatteredpixeldungeon.levels.rooms.special.SpecialRoom;
 import com.watabou.utils.Random;
+import com.watabou.utils.Reflection;
 
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
+import java.util.ListIterator;
 
 /** Server-only balance rules; a floor's residents and loot retain their state between mounts. */
 public final class PartyBalance {
@@ -71,6 +82,20 @@ public final class PartyBalance {
         Generation(int size) { this.size = size; }
     }
 
+    /** One ordinal per extra nonstackable reward, shared by creation and later payouts on this floor. */
+    static final class RewardStreams {
+        private final long seed;
+        private final IntIntMap ordinals = new IntIntMap();
+
+        RewardStreams(long seed) { this.seed = seed; }
+
+        long nextSeed(int cell) {
+            int ordinal = ordinals.getAndIncrement(cell, 1, 1);
+            // Vanilla's pushGenerator scrambles the seed. Pack the cell and ordinal into disjoint bits.
+            return seed ^ 0xD1B54A32D192ED03L ^ ((long) cell << 32) ^ Integer.toUnsignedLong(ordinal);
+        }
+    }
+
     /** Register a vanilla allocation without adding more candidates to findPrizeItem(). */
     public static Item allot(Item item) {
         Generation generation = Authority.balanceGeneration();
@@ -95,18 +120,14 @@ public final class PartyBalance {
 
     public static void place(Level level, Heap heap, Item item) {
         Generation generation = Authority.balanceGeneration();
-        if (generation != null && (generation.paintingRewards || generation.allotment.containsKey(item))
-                && shareable(item) && level.map[heap.pos] != Terrain.CHASM) {
-            if (item.stackable) {
-                item.quantity(item.quantity() * generation.size);
-                heap.drop(item);
-            } else {
-                heap.drop(item);
-                for (int i = 1; i < generation.size; i++) heap.drop(copy(item));
-            }
-        } else {
+        if (generation != null && allocated(generation, item) && shareable(item)
+                && level.map[heap.pos] != Terrain.CHASM && (Dungeon.level == null || !level.pit[heap.pos])) {
+            if (item.stackable) item.quantity(item.quantity() * generation.size);
             heap.drop(item);
+            if (!item.stackable) addHeapRewards(heap, item, generation.size);
+            return;
         }
+        heap.drop(item);
     }
 
     public static void stockMimic(Mimic mimic) {
@@ -116,25 +137,28 @@ public final class PartyBalance {
         int original = contents.size();
         for (int i = 0; i < original; i++) {
             Item item = contents.get(i);
-            if ((generation.paintingRewards || generation.allotment.containsKey(item)) && shareable(item)) {
+            if (allocated(generation, item) && shareable(item)) {
                 if (item.stackable) item.quantity(item.quantity() * generation.size);
-                else for (int j = 1; j < generation.size; j++) contents.add(copy(item));
+                else addRewards(item, mimic.pos, contents.listIterator(contents.size()), generation.size);
             }
         }
+    }
+
+    private static boolean allocated(Generation generation, Item item) {
+        return generation.allotment.remove(item) != null || generation.paintingRewards;
     }
 
     /** Rewards granted after generation (sacrificial fire and armed room guardians). */
     public static Heap dropReward(Level level, Item item, int cell) {
         int size = Authority.partySize();
         if (size == 1 || !shareable(item)) return level.drop(item, cell);
+        if (Authority.balanceGeneration() != null) return level.drop(allot(item), cell);
         if (item.stackable) {
             item.quantity(item.quantity() * size);
             return level.drop(item, cell);
         }
         Heap heap = level.drop(item, cell);
-        if (level.heaps.get(heap.pos) == heap) {
-            for (int i = 1; i < size; i++) heap.drop(copy(item));
-        }
+        if (level.heaps.get(heap.pos) == heap) addHeapRewards(heap, item, size);
         return heap;
     }
 
@@ -145,15 +169,86 @@ public final class PartyBalance {
                     || item instanceof StoneOfEnchantment || item instanceof TrinketCatalyst || item instanceof Artifact);
     }
 
-    private static Item copy(Item item) {
-        // Restoring gear can consume randomness. Do not advance the floor's native random stream.
-        Random.pushGenerator(0L);
-        try {
-            Item copy = item.duplicate();
-            if (copy == null) throw new IllegalStateException("Cannot duplicate prize " + item.getClass().getName());
-            return copy;
-        } finally {
-            Random.popGenerator();
+    private static void addHeapRewards(Heap heap, Item original, int size) {
+        int index = heap.items.indexOf(original);
+        // Keep the native item at the front of its batch (for heap type, sprite and haunting checks).
+        if (index >= 0) addRewards(original, heap.pos, heap.items.listIterator(index + 1), size);
+    }
+
+    private static void addRewards(Item original, int cell, ListIterator<Item> additions, int size) {
+        RewardStreams streams = Authority.rewardStreams();
+        if (original instanceof Artifact) Generator.removeArtifact(((Artifact) original).getClass());
+        for (int i = 1; i < size; i++) {
+            Random.pushGenerator(streams.nextSeed(cell));
+            try {
+                additions.add(roll(original));
+            } finally {
+                Random.popGenerator();
+            }
         }
+    }
+
+    private static Item roll(Item original) {
+        Item reward;
+        if (original instanceof Artifact) {
+            reward = rollArtifact();
+        } else if (original instanceof MeleeWeapon) {
+            reward = rollTier(Generator.wepTiers, ((MeleeWeapon) original).tier, original);
+        } else if (original instanceof MissileWeapon) {
+            reward = rollTier(Generator.misTiers, ((MissileWeapon) original).tier, original);
+            if (reward.stackable) reward = fresh(original.getClass());
+        } else if (original instanceof Wand) {
+            reward = rollClass(Generator.Category.WAND);
+        } else if (original instanceof Ring) {
+            reward = rollClass(Generator.Category.RING);
+        } else {
+            // Vanilla has only one base armor type per tier. Fixed-type rewards also stay the same type.
+            reward = fresh(original.getClass());
+            if (!(reward instanceof Armor)) reward = reward.random();
+        }
+
+        reward.quantity(original.quantity());
+        reward.cursed = original.cursed;
+        reward.level(original.trueLevel());
+        reward.levelKnown = original.levelKnown;
+        reward.cursedKnown = original.cursedKnown;
+        if (original instanceof Weapon && reward instanceof Weapon) {
+            Weapon.Enchantment affix = ((Weapon) original).enchantment;
+            if (affix != null) ((Weapon) reward).enchant(affix.curse()
+                    ? Weapon.Enchantment.randomCurse() : Weapon.Enchantment.random());
+        } else if (original instanceof Armor) {
+            Armor.Glyph affix = ((Armor) original).glyph;
+            if (affix != null) ((Armor) reward).inscribe(affix.curse() ? Armor.Glyph.randomCurse() : Armor.Glyph.random());
+        } else if (reward instanceof Wand) {
+            Wand wand = (Wand) reward;
+            wand.curCharges = wand.maxCharges;
+            wand.curChargeKnown = ((Wand) original).curChargeKnown;
+        }
+        return reward;
+    }
+
+    private static Item rollTier(Generator.Category[] tiers, int tier, Item original) {
+        return tier > 0 && tier <= tiers.length ? rollClass(tiers[tier - 1]) : fresh(original.getClass());
+    }
+
+    private static Item rollClass(Generator.Category category) {
+        return fresh(category.classes[Random.chances(category.defaultProbs)]);
+    }
+
+    private static Item rollArtifact() {
+        Generator.Category category = Generator.Category.ARTIFACT;
+        int index = Random.chances(category.probs);
+        if (index == -1) return rollClass(Generator.Category.RING);
+        Artifact artifact = (Artifact) fresh(category.classes[index]);
+        // The mounted vanilla deck is run-wide. Reserve only the class, without ticking its native RNG cursor.
+        Generator.removeArtifact(artifact.getClass());
+        return artifact;
+    }
+
+    private static Item fresh(Class<?> type) {
+        Item item = (Item) Reflection.newInstance(type);
+        if (item == null) throw new IllegalStateException("Cannot roll prize " + type.getName());
+        return item;
+
     }
 }

@@ -11,6 +11,8 @@ import dev.spdmaker.bridge.Authority;
 import dev.spdmaker.bridge.GameEvents;
 import dev.spdmaker.bridge.GamePools;
 import dev.spdmaker.bridge.ModDataComponent;
+import dev.spdmaker.bridge.NpcPopulation;
+import dev.spdmaker.bridge.RoomGeneration;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -47,10 +49,18 @@ abstract class LevelMixin implements ModDataComponent.Holder {
         return GamePools.mob(vanillaType);
     }
 
+    @Inject(method = "create()V", at = @At(value = "INVOKE", target =
+            "Lcom/shatteredpixel/shatteredpixeldungeon/levels/Level;buildFlagMaps()V"))
+    private void spdBridge$commitGeneratedRooms(CallbackInfo ci) {
+        RoomGeneration.commit((Level) (Object) this);
+    }
+
     @Redirect(method = "create()V", at = @At(value = "INVOKE", target = "Lcom/watabou/utils/Random;popGenerator()V"))
     private void spdBridge$created() {
         try {
-            GameEvents.levelReady((Level) (Object) this, false);
+            Level level = (Level) (Object) this;
+            NpcPopulation.populate(level);
+            GameEvents.levelReady(level, false);
         } finally {
             Random.popGenerator();
         }

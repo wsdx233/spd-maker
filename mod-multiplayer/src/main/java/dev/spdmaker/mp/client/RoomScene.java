@@ -59,7 +59,7 @@ public final class RoomScene extends PixelScene {
     private static final int PORT = 8766;
     private static final int GAP = 3;
     private static final int LOBBY_HEADER = 33;
-    private static final int SLOT_HEIGHT = 26;
+    private static final int SLOT_HEIGHT = 29;
 
     // Resizing recreates PixelScene. Only views are scene-owned; the session is render-thread-owned.
     private static Session session;
@@ -91,7 +91,7 @@ public final class RoomScene extends PixelScene {
         context.messages("zh", BUNDLE + "_zh_CN.properties");
         context.titleMenu().add(TitleMenuItemSpec.builder("multiplayer", () -> openSetup(null))
                 .label(() -> t("title"))
-                .icon(TitleMenuItemSpec.Icon.vanilla("SHPX"))
+                .icon(TitleMenuItemSpec.Icon.vanilla("CONTROLLER"))
                 .section(TitleMenuItemSpec.Section.PRIMARY)
                 .after("vanilla:play")
                 .build());

@@ -58,12 +58,17 @@ import com.shatteredpixel.shatteredpixeldungeon.windows.WndBag;
 import com.watabou.utils.PathFinder;
 import com.watabou.utils.Point;
 import com.watabou.utils.Random;
+import dev.spdmaker.api.Events;
+import dev.spdmaker.api.ModRuntime;
 import dev.spdmaker.bridge.Authority;
 import dev.spdmaker.bridge.ContentBundles;
+import dev.spdmaker.bridge.FloorRoutes;
+import dev.spdmaker.bridge.FloorTransition;
 import dev.spdmaker.bridge.GameEvents;
 import dev.spdmaker.bridge.HeroArchetypes;
 import dev.spdmaker.bridge.ItemRoomConfirmations;
 import dev.spdmaker.bridge.ModDataComponent;
+import dev.spdmaker.bridge.RegisteredLevel;
 import dev.spdmaker.bridge.RoomActionIndicator;
 import dev.spdmaker.bridge.RoomAscension;
 import dev.spdmaker.bridge.RoomAlchemy;
@@ -114,6 +119,7 @@ public final class DungeonWorld implements AutoCloseable {
     private static final class Fog {
         final boolean[] fov, direct, visited, mapped;
         final byte[] remembered;
+        final WorldMirror.Statics statics = new WorldMirror.Statics();
 
         Fog(Level level) {
             fov = new boolean[level.length()];
@@ -182,7 +188,7 @@ public final class DungeonWorld implements AutoCloseable {
         final Grave grave;
         int turnsLeft;
         long nextStepAt;
-        int interrupts, pos;
+        int interrupts, pos, hp;
 
         AutoAction(HeroAction cellAction, int target, Heap heap, int terrain) {
             this.cellAction = cellAction;
@@ -194,16 +200,18 @@ public final class DungeonWorld implements AutoCloseable {
             this.grave = null;
         }
 
-        AutoAction(Grave grave) {
+        AutoAction(Grave grave, boolean approach) {
             this.cellAction = null;
-            this.target = grave.owner.seat.id;
+            this.target = approach ? grave.cell : grave.owner.seat.id;
             this.heap = null;
             this.heapType = null;
             this.heapItem = null;
             this.terrain = 0;
             this.grave = grave;
-            this.turnsLeft = REVIVAL_TURNS;
+            this.turnsLeft = approach ? -1 : REVIVAL_TURNS;
         }
+
+        boolean approachingGrave() { return grave != null && turnsLeft < 0; }
     }
 
     private static final class PendingPrompt {
@@ -248,15 +256,16 @@ public final class DungeonWorld implements AutoCloseable {
         final Player lead;
         final List<Player> travelers;
         final Authority.Travel kind;
-        final int depth, branch;
+        final int depth, branch, cell;
         final boolean intoPit;
 
-        PartyTravel(Player lead, List<Player> travelers, Authority.Travel kind, int depth, int branch, boolean intoPit) {
+        PartyTravel(Player lead, List<Player> travelers, Authority.Travel kind, int depth, int branch, int cell, boolean intoPit) {
             this.lead = lead;
             this.travelers = travelers;
             this.kind = kind;
             this.depth = depth;
             this.branch = branch;
+            this.cell = cell;
             this.intoPit = intoPit;
         }
     }
@@ -336,7 +345,7 @@ public final class DungeonWorld implements AutoCloseable {
                     Authority.bind(player.hero);
                     player.hero.live();
                     HeroArchetypes.roomClass(player.seat.heroClass).initHero(player.hero);
-                    GameEvents.dungeonReady(false, new ModDataComponent());
+                    GameEvents.dungeonReady(false, ModDataComponent.dungeon());
                 }
             }
             startFloor(first, 1);
@@ -502,7 +511,8 @@ public final class DungeonWorld implements AutoCloseable {
         Hero hero = player.hero;
         return player.alive() && interrupts(hero) == automatic.interrupts && hero.pos == automatic.pos
                 && !hero.rooted && !incapacitated(player) && player.prompt == null
-                && (automatic.grave != null ? canRevive(player, automatic.grave)
+                && (automatic.grave != null ? hero.HP >= automatic.hp && visibleGrave(player, automatic.grave)
+                        && (automatic.approachingGrave() || atGrave(player, automatic.grave))
                         : automatic.cellAction != null || hero.resting);
     }
 
@@ -519,7 +529,8 @@ public final class DungeonWorld implements AutoCloseable {
             return null;
         }
         if (now - automatic.nextStepAt < 0) return null;
-        Wire.Command command = automatic.grave != null ? Wire.Command.REVIVE
+        Wire.Command command = automatic.approachingGrave() ? Wire.Command.NATIVE_CELL
+                : automatic.grave != null ? Wire.Command.REVIVE
                 : automatic.cellAction == null ? Wire.Command.REST : Wire.Command.NATIVE_CELL;
         return player.queuedStep = new Wire.Action(round, depth, branch, command, automatic.target);
     }
@@ -529,6 +540,7 @@ public final class DungeonWorld implements AutoCloseable {
         automatic.nextStepAt = System.nanoTime() + AUTO_STEP_INTERVAL;
         automatic.interrupts = beforeInterrupts;
         automatic.pos = player.hero.pos;
+        automatic.hp = player.hero.HP;
         if (canContinue(player, automatic)) player.automatic = automatic;
     }
 
@@ -763,6 +775,8 @@ public final class DungeonWorld implements AutoCloseable {
         }
         if (promptId(player.seat.id) != 0 && action.command != Wire.Command.WAIT) return "Answer or cancel the current prompt";
         if (hero.paralysed > 0 && action.command != Wire.Command.WAIT) return "You are paralysed";
+        if (hero.rooted && (action.command == Wire.Command.REVIVE
+                || action.command == Wire.Command.NATIVE_CELL && graveAt(player, target) != null)) return "You are rooted";
         switch (action.command) {
             case WAIT:
                 return target == 0 ? null : "Invalid wait";
@@ -776,7 +790,9 @@ public final class DungeonWorld implements AutoCloseable {
             case OFFER_GIFT:
                 return canOfferGift(player, players.get(target)) ? null : "That teammate cannot receive a gift here";
             case REVIVE:
-                return canRevive(player, grave(target)) ? null : "That tombstone is no longer visible";
+                Grave grave = grave(target);
+                if (!visibleGrave(player, grave)) return "That tombstone is no longer visible";
+                return atGrave(player, grave) ? null : "Move next to the tombstone to revive your teammate";
             case ACTIVATE_SKILL:
                 return target > 0 && RoomActionIndicator.offeredBuffId() == target ? null : "That action is no longer available";
             case REST:
@@ -963,8 +979,7 @@ public final class DungeonWorld implements AutoCloseable {
     private Hero traveler(Hero requester, LevelTransition transition) {
         if (mode == Wire.Mode.SPLIT) return requester;
         Hero first = null;
-        boolean mine = transition.type == LevelTransition.Type.BRANCH_ENTRANCE
-                || transition.type == LevelTransition.Type.BRANCH_EXIT;
+        boolean mine = Dungeon.level instanceof MiningLevel || mineEntrance(Dungeon.level, transition);
         for (Player player : floorMembers()) {
             // A gathered bearer must lead the ascent even when a teammate is standing
             // on the actual stair cell. Otherwise a Group vote could bypass the curse.
@@ -990,13 +1005,13 @@ public final class DungeonWorld implements AutoCloseable {
             return hasAmulet(hero) && hero.buff(AscensionChallenge.class) != null
                     ? null : "Only the ascending Amulet bearer can leave for the surface";
         }
-        if (transition.destDepth < 1 || transition.destBranch < 0 || transition.destType == null
+        if (!FloorRoutes.canTravel(transition.destDepth, transition.destBranch) || transition.destType == null
                 || transition.destDepth == Dungeon.depth && transition.destBranch == Dungeon.branch) {
             return "The stairs have no destination";
         }
         if (level instanceof VaultLevel) return "Use the escape crystal to leave the vault";
         if (vaultEntrance(level, transition)) return vaultEntryError(hero);
-        if (transition.type == LevelTransition.Type.BRANCH_EXIT) {
+        if (mineEntrance(level, transition)) {
             if (!Blacksmith.Quest.given() || Blacksmith.Quest.completed()) return "The blacksmith has not opened the mine";
             if (!Blacksmith.Quest.started() && hero.belongings.getItem(Pickaxe.class) == null) return "Bring the quest pickaxe";
         }
@@ -1010,7 +1025,13 @@ public final class DungeonWorld implements AutoCloseable {
     }
 
     private static boolean vaultEntrance(Level level, LevelTransition stairs) {
-        return level instanceof CityLevel && !(level instanceof VaultLevel) && stairs.type == LevelTransition.Type.BRANCH_EXIT;
+        return level instanceof CityLevel && stairs.type == LevelTransition.Type.BRANCH_EXIT
+                && stairs.destBranch == 1 && !(stairs instanceof FloorTransition);
+    }
+
+    private static boolean mineEntrance(Level level, LevelTransition stairs) {
+        return level instanceof CavesLevel && stairs.type == LevelTransition.Type.BRANCH_EXIT
+                && stairs.destBranch == 1 && !(stairs instanceof FloorTransition);
     }
 
     private String vaultEntryError(Hero lead) {
@@ -1110,6 +1131,7 @@ public final class DungeonWorld implements AutoCloseable {
         if (closed || partyLost || partyWon) return;
         try (Authority.Scope world = authority.enter(); Authority.Scope mounted = mount(floor);
              Authority.Scope travel = authority.travelWith(this::requestTravel);
+             Authority.Scope transit = authority.transitWith(this::requestTransit);
              Authority.Scope escape = RoomVault.captureEscape(this::requestVaultEscape)) {
             List<Player> pending = new ArrayList<>();
             List<Player> forced = new ArrayList<>();
@@ -1194,7 +1216,10 @@ public final class DungeonWorld implements AutoCloseable {
                     }
                 }
                 if (!canContinue(player, automatic)) stopAutomaticAction(player);
-                else if (automatic.grave != null && automatic.turnsLeft == 0) {
+                else if (automatic.approachingGrave() && atGrave(player, automatic.grave)) {
+                    stopAutomaticAction(player);
+                    confirmRevival(player, automatic.grave);
+                } else if (automatic.grave != null && automatic.turnsLeft == 0) {
                     stopAutomaticAction(player);
                     revive(player, automatic.grave);
                 }
@@ -1244,6 +1269,7 @@ public final class DungeonWorld implements AutoCloseable {
     }
 
     private LevelTransition reachableGroupStairs(Player player, int cell) {
+        if (graveAt(player, cell) != null) return null;
         Level level = Dungeon.level;
         LevelTransition stairs = level.getTransition(cell);
         return stairs != null && player.fov()[cell] && !level.plants.containsKey(cell) && teamAtTransition(stairs)
@@ -1320,6 +1346,7 @@ public final class DungeonWorld implements AutoCloseable {
             int pos = hero.pos;
             Item owned = action.command == Wire.Command.ITEM_ACTION ? item(player, action.target) : null;
             boolean travelPrompt = action.command == Wire.Command.NATIVE_CELL && Dungeon.level.pit[action.target]
+                        && graveAt(player, action.target) == null
                     || mode == Wire.Mode.GROUP && owned instanceof EscapeCrystal
                     || action.command == Wire.Command.PROMPT_RESPONSE && player.prompt.collectiveTravel;
             access.authorityBegin();
@@ -1330,7 +1357,10 @@ public final class DungeonWorld implements AutoCloseable {
                 hero.resting = continuation != null && continuation.grave == null && continuation.cellAction == null;
                 switch (action.command) {
                     case NATIVE_CELL:
-                        nativeCell(player, action.target, continuation);
+                        Grave grave = continuation == null ? graveAt(player, action.target) : continuation.grave;
+                        if (grave == null) nativeCell(player, action.target, continuation);
+                        else if (atGrave(player, grave)) confirmRevival(player, grave);
+                        else approachGrave(player, continuation == null ? new AutoAction(grave, true) : continuation);
                         break;
                     case ITEM_ACTION:
                         String token = offeredAction(player, action, owned);
@@ -1388,10 +1418,59 @@ public final class DungeonWorld implements AutoCloseable {
         return player == null ? null : player.grave;
     }
 
-    private boolean canRevive(Player player, Grave grave) {
-        return grave != null && player.alive() && !player.hero.rooted && players.get(grave.owner.seat.id) == grave.owner
+    private boolean visibleGrave(Player player, Grave grave) {
+        return grave != null && player.alive() && players.get(grave.owner.seat.id) == grave.owner
                 && grave.owner.grave == grave && !grave.owner.alive() && grave.owner.floor == player.floor
                 && seesCell(player.seat.id, player.floor, grave.cell);
+    }
+
+    private Grave graveAt(Player player, int cell) {
+        for (Player member : player.floor.members) {
+            Grave grave = member.grave;
+            if (grave != null && grave.cell == cell && visibleGrave(player, grave)) return grave;
+        }
+        return null;
+    }
+
+    private static boolean atGrave(Player player, Grave grave) {
+        return player.floor.level.adjacent(player.hero.pos, grave.cell);
+    }
+
+    private PathFinder.Path gravePath(Player player, Grave grave) {
+        Level level = Dungeon.level;
+        boolean[] passable = routeTerrain(player, false);
+        passable[grave.cell] = false;
+        PathFinder.buildDistanceMap(player.hero.pos, passable);
+        int best = -1, distance = Integer.MAX_VALUE;
+        for (int offset : PathFinder.NEIGHBOURS8) {
+            int cell = grave.cell + offset;
+            if (level.insideMap(cell) && level.adjacent(grave.cell, cell) && passable[cell]
+                    && PathFinder.distance[cell] < distance) {
+                best = cell;
+                distance = PathFinder.distance[cell];
+            }
+        }
+        return best < 0 ? null : PathFinder.find(player.hero.pos, best, passable);
+    }
+
+    private void approachGrave(Player player, AutoAction approach) {
+        if (!visibleGrave(player, approach.grave)) return;
+        PathFinder.Path path = gravePath(player, approach.grave);
+        if (path == null) {
+            rejectedActions.put(player.seat.id, "There is no path to the tombstone");
+            return;
+        }
+        Hero hero = player.hero;
+        if (approach.nextStepAt == 0) hero.checkVisibleMobs();
+        int interruptsBefore = interrupts(hero), hpBefore = hero.HP;
+        int step = path.getFirst();
+        hero.curAction = new HeroAction.Move(step);
+        ((Authority.HeroAccess) hero).authorityContinueAction();
+        if (hero.pos == step && hero.HP >= hpBefore) continueAfterStep(player, approach, interruptsBefore);
+    }
+
+    private boolean canRevive(Player player, Grave grave) {
+        return !player.hero.rooted && visibleGrave(player, grave) && atGrave(player, grave);
     }
 
     private void confirmRevival(Player player, Grave grave) {
@@ -1400,7 +1479,7 @@ public final class DungeonWorld implements AutoCloseable {
                 "Reviving this teammate takes " + REVIVAL_TURNS + " turns.",
                 new String[]{"Revive", "Cancel"}, choice -> {
                     if (choice != null && choice == 0 && canRevive(player, grave)) {
-                        spendRevivalTurn(player, new AutoAction(grave));
+                        spendRevivalTurn(player, new AutoAction(grave, false));
                     }
                 });
         player.prompt = new PendingPrompt(++nextPrompt, player.floor, request, () -> canRevive(player, grave));
@@ -1686,6 +1765,7 @@ public final class DungeonWorld implements AutoCloseable {
         hero.viewDistance = hero.buff(Light.class) == null ? level.viewDistance : Math.max(Light.DISTANCE, level.viewDistance);
         try (Authority.Scope member = authority.route(player)) {
             Actor.add(hero); // Actor.add offsets the hero's and their buffs' relative delay by this floor's clock.
+            if (level instanceof RegisteredLevel) ((RegisteredLevel) level).entered(hero);
         }
     }
 
@@ -1713,8 +1793,10 @@ public final class DungeonWorld implements AutoCloseable {
         if (passage && (!Dungeon.interfloorTeleportAllowed() || hero.buff(AscensionChallenge.class) != null)) {
             return "Passage cannot be used on this floor";
         }
-        int depth = passage ? Math.max(1, source.depth - 1 - (source.depth - 2) % 5) : source.depth + 1;
+        int depth = passage ? Math.max(1, source.depth - 1 - (source.depth - 2) % 5)
+                : FloorRoutes.fallDepth(source.depth, source.branch);
         int branch = passage ? 0 : source.branch;
+        if (depth == source.depth && !passage) return "There is no floor beneath the chasm";
         LevelWorldContext destination = floors.get(((long) branch << 32) | (depth & 0xffffffffL));
         if (passage && destination != null && destination.level != null && destination.level.locked) {
             return "The Passage destination is sealed";
@@ -1733,7 +1815,32 @@ public final class DungeonWorld implements AutoCloseable {
             travelers.add(teammate);
         }
         boolean intoPit = !passage && level instanceof RegularLevel && ((RegularLevel) level).room(cell) instanceof WeakFloorRoom;
-        partyTravel.put(source, new PartyTravel(lead, travelers, kind, depth, branch, intoPit));
+        partyTravel.put(source, new PartyTravel(lead, travelers, kind, depth, branch, -1, intoPit));
+        return null;
+    }
+
+    private String requestTransit(Hero hero, int depth, int branch, int cell) {
+        LevelWorldContext source = activeFloor;
+        Player lead = hero == null || source == null ? null : player(hero);
+        if (lead == null || !lead.alive() || lead.floor != source) return "You cannot travel";
+        if (partyTravel.containsKey(source)) return "The party is already leaving this floor";
+        if (!FloorRoutes.canTravel(depth, branch) || cell < -1) return "Unknown transit destination";
+        if (!Dungeon.interfloorTeleportAllowed() || hero.buff(AscensionChallenge.class) != null) {
+            return "Transit cannot be used on this floor";
+        }
+        List<Player> travelers = new ArrayList<>();
+        travelers.add(lead);
+        if (mode == Wire.Mode.GROUP) {
+            for (Player teammate : source.members) {
+                if (teammate == lead || !teammate.alive()) continue;
+                if (source.level.distance(hero.pos, teammate.hero.pos) > 1) return "Gather your teammates before traveling";
+                if (hasAmulet(teammate.hero) || teammate.hero.buff(AscensionChallenge.class) != null) {
+                    return "Transit cannot carry an ascending hero or Amulet bearer";
+                }
+                travelers.add(teammate);
+            }
+        }
+        partyTravel.put(source, new PartyTravel(lead, travelers, Authority.Travel.SCRIPTED, depth, branch, cell, false));
         return null;
     }
 
@@ -1743,18 +1850,47 @@ public final class DungeonWorld implements AutoCloseable {
         if (travelers.isEmpty()) return;
         Player lead = travelers.get(0);
         boolean passage = travel.kind == Authority.Travel.PASSAGE;
+        boolean scripted = travel.kind == Authority.Travel.SCRIPTED;
+        boolean controlled = passage || scripted;
         if (travel.kind != Authority.Travel.FALL && lead != travel.lead) return;
 
-        LevelWorldContext destination = floor(travel.depth, travel.branch);
+        int depth = travel.depth, branch = travel.branch;
+        int requestedCell = travel.cell;
+        if (ModRuntime.events().hasListeners(Events.LevelTransition.class)) {
+            try (Authority.Scope mounted = mount(source); Authority.Scope member = authority.route(lead)) {
+                Events.LevelTransition event = GameEvents.levelTransition(lead.hero, depth, branch);
+                if (event != null) {
+                    if (event.cancelled()) {
+                        rejectTravel(lead, "Travel was cancelled");
+                        return;
+                    }
+                    if (depth != event.toDepth() || branch != event.toBranch()) requestedCell = -1;
+                    depth = event.toDepth();
+                    branch = event.toBranch();
+                    if (!FloorRoutes.canTravel(depth, branch)) {
+                        rejectTravel(lead, "Unknown transit destination");
+                        return;
+                    }
+                }
+            }
+        }
+        LevelWorldContext destination = floor(depth, branch);
         generateFloor(destination, lead);
         int[] cells;
         try (Authority.Scope mounted = mount(destination)) {
             Level level = destination.level;
-            if (passage && level.locked) {
-                rejectTravel(lead, "The Passage destination is sealed");
+            if (controlled && level.locked) {
+                rejectTravel(lead, passage ? "The Passage destination is sealed" : "The transit destination is sealed");
                 return;
             }
-            cells = passage ? arrivalCells(level, level.entrance(), travelers.size(),
+            int target = scripted && requestedCell >= 0 ? requestedCell : level.entrance();
+            if (scripted && (target < 0 || target >= level.length() || !level.passable[target] || level.pit[target]
+                    || level.invalidHeroPos(target) || level.traps.get(target) != null
+                    || !canClaim(Actor.findChar(target), source == destination ? travelers : null))) {
+                rejectTravel(lead, "The transit destination cell is not available");
+                return;
+            }
+            cells = controlled ? arrivalCells(level, target, travelers.size(),
                     source == destination ? travelers : null, true) : fallArrivalCells(level, travel.intoPit, travelers.size());
             if (cells == null) {
                 rejectTravel(lead, "There is no free space for the party to land");
@@ -1781,9 +1917,9 @@ public final class DungeonWorld implements AutoCloseable {
             for (int i = 0; i < travelers.size(); i++) {
                 Player player = travelers.get(i);
                 arrive(player, destination, cells[i]);
-                player.arrival = passage ? "RETURN" : "FALL";
+                player.arrival = controlled ? "RETURN" : "FALL";
             }
-            if (!passage) {
+            if (!controlled) {
                 for (Player player : travelers) {
                     if (!player.alive()) continue;
                     try (Authority.Scope member = authority.route(player)) {
@@ -1796,7 +1932,7 @@ public final class DungeonWorld implements AutoCloseable {
             updateNotices();
         }
         notices.add(passage ? "The party used Passage to reach floor " + destination.depth + "."
-                : "The party fell to floor " + destination.depth + ".");
+                : scripted ? "Arrived on floor " + destination.depth + "." : "The party fell to floor " + destination.depth + ".");
     }
 
     private static int[] fallArrivalCells(Level level, boolean intoPit, int count) {
@@ -1902,6 +2038,17 @@ public final class DungeonWorld implements AutoCloseable {
                     }
                 }
             }
+            LevelTransition resolved = GameEvents.transition(hero, source.level, stairs);
+            if (resolved == null) {
+                rejectTravel(lead, "Travel was cancelled");
+                return;
+            }
+            if (!FloorRoutes.canTravel(resolved.destDepth, resolved.destBranch)
+                    || resolved.destDepth == source.depth && resolved.destBranch == source.branch) {
+                rejectTravel(lead, "Unknown transit destination");
+                return;
+            }
+            stairs = resolved;
             Dungeon.updateLevelExplored();
         }
 
@@ -1937,7 +2084,7 @@ public final class DungeonWorld implements AutoCloseable {
                 notices.add(lead.seat.name + " began the Amulet's Ascension challenge.");
             }
             try (Authority.Scope member = authority.route(lead)) {
-                if (source.level instanceof CavesLevel && stairs.type == LevelTransition.Type.BRANCH_EXIT) Blacksmith.Quest.start();
+                if (mineEntrance(source.level, stairs)) Blacksmith.Quest.start();
                 if (source.level instanceof MiningLevel && !Blacksmith.Quest.completed()) Blacksmith.Quest.complete();
             }
             if (vaultEntry || escape != null) {
@@ -2030,6 +2177,7 @@ public final class DungeonWorld implements AutoCloseable {
     private void depart(Player player) {
         Hero hero = player.hero;
         try (Authority.Scope member = authority.route(player)) {
+            if (Dungeon.level instanceof RegisteredLevel) ((RegisteredLevel) Dungeon.level).exited(hero);
             Level.beforeTransition();
             hero.interrupt();
             hero.curAction = hero.lastAction = null;
@@ -2134,12 +2282,15 @@ public final class DungeonWorld implements AutoCloseable {
             System.arraycopy(shared, 0, fog.fov, 0, shared.length);
             for (int i = 0; i < shared.length; i++) {
                 if (shared[i]) fog.visited[i] = true;
-                if (shared[i] || fog.mapped[i] || (fog.visited[i] && fog.remembered[i] == (byte) 255)) {
+                if (shared[i] || (fog.mapped[i] || fog.visited[i]) && fog.remembered[i] == (byte) 255) {
                     int tile = level.map[i];
                     if (tile == Terrain.SECRET_DOOR) tile = Terrain.WALL;
                     if (tile == Terrain.SECRET_TRAP) tile = Terrain.EMPTY;
                     fog.remembered[i] = (byte) tile;
                 }
+            }
+            try (Authority.Scope member = authority.route(player)) {
+                fog.statics.observe(player, level);
             }
         }
     }
@@ -2149,7 +2300,7 @@ public final class DungeonWorld implements AutoCloseable {
         if (closed || player == null) throw new IllegalArgumentException("Unknown seat");
         try (Authority.Scope world = authority.enter(); Authority.Scope mounted = mount(player.floor);
              Authority.Scope member = authority.route(player)) {
-            return WorldMirror.capture(player, floorMembers(), player.fog.remembered);
+            return WorldMirror.capture(player, floorMembers(), player.fog.remembered, player.fog.statics);
         }
     }
 
@@ -2235,6 +2386,7 @@ public final class DungeonWorld implements AutoCloseable {
         if (action == null) {
             AutoAction ongoing = owner.automatic;
             if (ongoing != null && canContinue(owner, ongoing)) {
+                if (ongoing.approachingGrave()) return graveIntent(viewer, owner, ongoing.grave);
                 if (ongoing.grave != null) {
                     int cell = ongoing.grave.cell;
                     if (!viewer.fov()[cell]) return null;
@@ -2246,8 +2398,14 @@ public final class DungeonWorld implements AutoCloseable {
                             "", 0, List.of());
                 }
                 int destination = ongoing.target;
-                return new Wire.Intent(ongoing.cellAction instanceof HeroAction.Move
-                        ? Wire.IntentKind.MOVE : Wire.IntentKind.INTERACT,
+                PathFinder.Path path = ((Authority.HeroAccess) owner.hero).authorityPath();
+                if (path == null || path.isEmpty() || path.getLast() != destination
+                        || !Dungeon.level.adjacent(owner.hero.pos, path.getFirst())) path = null;
+                if (ongoing.cellAction instanceof HeroAction.Move) {
+                    return moveIntent(viewer, owner, destination, path != null ? path : movePath(owner, destination));
+                }
+                if (path != null) return moveIntent(viewer, owner, destination, path);
+                return new Wire.Intent(Wire.IntentKind.INTERACT,
                         known(viewer, destination) ? destination : -1, "", 0, List.of());
             }
             if (owner.prompt != null) {
@@ -2261,12 +2419,15 @@ public final class DungeonWorld implements AutoCloseable {
         Wire.IntentKind kind;
         int destination = hero.pos, turns = 1;
         String detail = "";
-        List<Integer> route = java.util.Collections.emptyList();
         switch (action.command) {
             case NATIVE_CELL:
             case MOVE:
                 destination = action.target;
                 if (!cell(destination)) return null;
+                if (action.command == Wire.Command.NATIVE_CELL) {
+                    Grave tomb = graveAt(owner, destination);
+                    if (tomb != null) return graveIntent(viewer, owner, tomb);
+                }
                 Char target = owner.fov()[destination] ? Actor.findChar(destination) : null;
                 if (target instanceof Mob && target.invisible <= 0 && !((Mob) target).heroShouldInteract()) {
                     kind = Wire.IntentKind.ATTACK;
@@ -2280,29 +2441,7 @@ public final class DungeonWorld implements AutoCloseable {
                 } else {
                     kind = Wire.IntentKind.MOVE;
                 }
-                if (kind == Wire.IntentKind.MOVE && destination != hero.pos) {
-                    if (level.adjacent(hero.pos, destination)) {
-                        if (target == null && (level.passable[destination] || level.avoid[destination])) {
-                            route = java.util.Collections.singletonList(destination);
-                        }
-                    } else {
-                        boolean[] passable = new boolean[level.length()];
-                        for (int i = 0; i < passable.length; i++) passable[i] = owner.visited()[i] || owner.mapped()[i];
-                        for (int i = 0; i < passable.length; i++) passable[i] &= level.passable[i] || hero.flying && level.avoid[i];
-                        for (Char actor : Actor.chars()) {
-                            if (cell(actor.pos) && owner.fov()[actor.pos] && actor.invisible <= 0) passable[actor.pos] = false;
-                        }
-                        PathFinder.Path path = PathFinder.find(hero.pos, destination, passable);
-                        if (path != null) {
-                            turns = path.size();
-                            route = new ArrayList<>(Math.min(turns, Wire.MAX_PREVIEW_STEPS));
-                            for (int step : path) {
-                                if (route.size() >= Wire.MAX_PREVIEW_STEPS || !known(viewer, step)) break;
-                                route.add(step);
-                            }
-                        }
-                    }
-                }
+                if (kind == Wire.IntentKind.MOVE) return moveIntent(viewer, owner, destination, movePath(owner, destination));
                 break;
             case ATTACK:
                 kind = Wire.IntentKind.ATTACK;
@@ -2338,10 +2477,61 @@ public final class DungeonWorld implements AutoCloseable {
                 break;
             default: return null;
         }
-        if (!known(viewer, hero.pos)) route = java.util.Collections.emptyList();
         if (!known(viewer, destination) || kind == Wire.IntentKind.ATTACK && !viewer.fov()[destination]) destination = -1;
-        if (!route.isEmpty() && !known(viewer, route.get(0))) route = java.util.Collections.emptyList();
-        return new Wire.Intent(kind, destination, detail, turns, route);
+        return new Wire.Intent(kind, destination, detail, turns, List.of());
+    }
+
+    private Wire.Intent graveIntent(Player viewer, Player owner, Grave grave) {
+        if (atGrave(owner, grave)) {
+            return viewer.fov()[grave.cell] ? new Wire.Intent(Wire.IntentKind.INTERACT, grave.cell,
+                    wireName(grave.owner.seat.name), 1, List.of()) : null;
+        }
+        PathFinder.Path path = gravePath(owner, grave);
+        return path == null ? null : moveIntent(viewer, owner, path.getLast(), path);
+    }
+
+    private Wire.Intent moveIntent(Player viewer, Player owner, int destination, PathFinder.Path path) {
+        List<Integer> route = List.of();
+        if (path != null && known(viewer, owner.hero.pos)) {
+            route = new ArrayList<>(Math.min(path.size(), Wire.MAX_PREVIEW_STEPS));
+            for (int step : path) {
+                if (route.size() == Wire.MAX_PREVIEW_STEPS || !known(viewer, step)) break;
+                route.add(step);
+            }
+        }
+        return new Wire.Intent(Wire.IntentKind.MOVE, known(viewer, destination) ? destination : -1, "",
+                Math.max(1, route.size()), route);
+    }
+
+    private PathFinder.Path movePath(Player owner, int destination) {
+        Level level = Dungeon.level;
+        Hero hero = owner.hero;
+        if (!cell(destination) || hero.pos == destination) return null;
+        if (level.adjacent(hero.pos, destination)) {
+            Char occupant = owner.fov()[destination] ? Actor.findChar(destination) : null;
+            int flags = Terrain.flags[owner.fog.remembered[destination] & 255];
+            if (occupant != null && occupant.invisible <= 0 || (flags & (Terrain.PASSABLE | Terrain.AVOID)) == 0) return null;
+            PathFinder.Path path = new PathFinder.Path();
+            path.add(destination);
+            return path;
+        }
+        boolean[] passable = routeTerrain(owner, true);
+        return passable[destination] ? PathFinder.find(hero.pos, destination, passable) : null;
+    }
+
+    private boolean[] routeTerrain(Player owner, boolean nativeMovement) {
+        Level level = Dungeon.level;
+        boolean[] passable = new boolean[level.length()];
+        for (int i = 0; i < passable.length; i++) {
+            int flags = Terrain.flags[owner.fog.remembered[i] & 255];
+            passable[i] = (owner.visited()[i] || owner.mapped()[i]) && (nativeMovement
+                    ? (flags & Terrain.PASSABLE) != 0 || owner.hero.flying && (flags & Terrain.AVOID) != 0
+                    : level.passable[i] && !level.pit[i]);
+        }
+        for (Char actor : Actor.chars()) {
+            if (cell(actor.pos) && owner.fov()[actor.pos] && actor.invisible <= 0) passable[actor.pos] = false;
+        }
+        return passable;
     }
 
     private static boolean known(Player player, int cell) {

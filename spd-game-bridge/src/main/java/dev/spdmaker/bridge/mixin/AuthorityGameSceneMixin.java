@@ -10,6 +10,7 @@ import com.shatteredpixel.shatteredpixeldungeon.scenes.GameScene;
 import com.shatteredpixel.shatteredpixeldungeon.windows.WndBag;
 import com.watabou.noosa.particles.Emitter;
 import dev.spdmaker.bridge.Authority;
+import dev.spdmaker.bridge.GameEvents;
 import dev.spdmaker.bridge.RoomEffects;
 import dev.spdmaker.bridge.RoomPrompts;
 import org.spongepowered.asm.mixin.Mixin;
@@ -82,6 +83,7 @@ abstract class AuthorityGameSceneMixin {
         Authority.bind(mob);
         Actor.addDelayed(mob, (float) Math.ceil(Actor.now() + delay) - Actor.now());
         mob.spendToWhole();
+        GameEvents.spawned(mob);
         ci.cancel();
     }
 

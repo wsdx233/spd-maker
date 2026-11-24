@@ -29,11 +29,12 @@ import com.watabou.noosa.Game;
 import com.watabou.noosa.Image;
 import com.watabou.utils.RectF;
 import dev.spdmaker.bridge.NativePlay;
+import dev.spdmaker.bridge.RoomEffects.Event;
 import dev.spdmaker.mp.RoomRules;
 import dev.spdmaker.mp.protocol.Wire;
 
 import java.io.IOException;
-import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -45,7 +46,8 @@ final class NativeRoom implements NativePlay.Controller {
     private final RoomClient client;
     private final Runnable tick;
     private final NativePromptView prompts;
-    private final Map<String, SmartTexture> weaponTextures = new HashMap<>();
+    // Item IDs and asset paths may refer to the same validated PNG array.
+    private final Map<byte[], SmartTexture> roomTextures = new IdentityHashMap<>();
     private MirrorState applied;
     private int appliedRun;
     private boolean appliedDefeat;
@@ -180,11 +182,19 @@ final class NativeRoom implements NativePlay.Controller {
         NativePlay.refreshTargeting();
         RectF insets = scene.getCommonInsets();
         NativePlay.SceneAccess access = (NativePlay.SceneAccess) scene;
-        mapMarks = new NativePartyOverlay.MapMarks(client);
+        mapMarks = new NativePartyOverlay.MapMarks(client, this, objects);
         access.addPartyMapOverlay(mapMarks);
         scene.add(new NativePartyMarkers(objects, client, insets));
         scene.add(new NativeRoomHud(this, client, scene));
     }
+
+    boolean showsPartyMap() {
+        return !leaving && !appliedDefeat && appliedRun == client.run() && !Game.switchingScene();
+    }
+
+    boolean partyPlaybackPending() { return presenting != null || applied != client.mirror(); }
+
+    Event partyMotion(HeroSprite sprite) { return effects.motion(sprite); }
 
     @Override public void update(GameScene scene, NativePlay.SceneAccess access) {
         if (leaving) return;
@@ -315,7 +325,7 @@ final class NativeRoom implements NativePlay.Controller {
             buffer(() -> {
                 Wire.Snapshot latest = client.snapshot();
                 if (latest != null && latest.depth == view.depth && latest.branch == view.branch
-                        && tombAt(latest, cell, tomb) == tomb) client.action(Wire.Command.REVIVE, tomb);
+                        && tombAt(latest, cell, tomb) == tomb) client.nativeCell(cell);
             });
             return;
         }
@@ -389,7 +399,7 @@ final class NativeRoom implements NativePlay.Controller {
         AllyInfo(NativeMirror.AllyData selected) { this.selected = selected; }
 
         @Override public String name() { return RoomScene.display(selected.name, 26); }
-        @Override public Image portrait() { return HeroSprite.avatar(selected.heroClass, selected.tier); }
+        @Override public Image portrait() { return NativePlay.roomPortrait(selected.heroClass, selected.tier, selected.portrait); }
 
         @Override public void open() {
             if (NativePlay.controller() != NativeRoom.this || Dungeon.level != floor) return;
@@ -565,28 +575,37 @@ final class NativeRoom implements NativePlay.Controller {
     }
 
     @Override public SmartTexture weaponTexture(String id) {
-        byte[] png = client.weapon(id);
+        return roomTexture(client.itemTexture(id));
+    }
+
+    @Override public SmartTexture assetTexture(String qualifiedPath) {
+        return roomTexture(client.assetTexture(qualifiedPath));
+    }
+
+    private SmartTexture roomTexture(byte[] png) {
         if (png == null || leaving) return null;
         try {
-            SmartTexture texture = weaponTextures.get(id);
+            SmartTexture texture = roomTextures.get(png);
+            if (texture == null && roomTextures.containsKey(png)) return null;
             // Vanilla clears its texture cache at scene and region boundaries. It owns the
             // Pixmap after get(), so a deleted texture must be decoded again, not reinserted.
             if (texture == null || texture.bitmap == null) {
                 texture = TextureCache.get(new Pixmap(png, 0, png.length));
-                weaponTextures.put(id, texture);
+                roomTextures.put(png, texture);
             }
             return texture;
         } catch (RuntimeException failure) {
-            roomError(failure);
+            roomTextures.put(png, null);
+            Game.reportException(failure);
             return null;
         }
     }
 
     @Override public void releaseAssets() {
-        for (SmartTexture texture : weaponTextures.values()) {
-            if (texture.bitmap != null) TextureCache.remove(texture.bitmap);
+        for (SmartTexture texture : roomTextures.values()) {
+            if (texture != null && texture.bitmap != null) TextureCache.remove(texture.bitmap);
         }
-        weaponTextures.clear();
+        roomTextures.clear();
     }
 
     @Override public boolean leaving() { return leaving; }

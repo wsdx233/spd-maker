@@ -124,7 +124,7 @@ public final class LuaMods {
                 }
                 ModRuntime.replaceMods(removals, additions);
                 installed = Collections.unmodifiableMap(next);
-                for (String id : removals.keySet()) old.get(id).active.program.retireTitleMenu();
+                for (String id : removals.keySet()) old.get(id).active.program.retire();
                 lastReloadMillis = System.currentTimeMillis();
                 notice("Updated active Lua mods (" + next.size() + ')');
             }
@@ -214,10 +214,12 @@ public final class LuaMods {
             Set<String> shared = new HashSet<>();
             int remaining = LuaRoomPacks.MAX_TRANSFER_BYTES;
             for (Installed mod : installed.values()) {
-                LuaPack pack = mod.active.pack;
+                Revision revision = mod.active;
+                LuaPack pack = revision.pack;
                 LuaPack.Manifest info = pack.manifest;
                 if (!info.platform.equals("universal") || !info.hooks.isEmpty()) continue;
                 if (packs.size() == LuaRoomPacks.MAX_PACKS) throw new IOException("Too many room Lua packs");
+                revision.program.validateRoomItemBudget();
                 byte[] archive = pack.roomArchive();
                 if (archive.length > remaining) throw new IOException("Room Lua packs exceed 16 MiB");
                 remaining -= archive.length;
@@ -350,7 +352,7 @@ public final class LuaMods {
     private static Revision prepare(LuaPack pack) throws IOException {
         LuaPack.Manifest manifest = pack.manifest;
         if (manifest == null) throw new IOException("Expected a compatible Lua manifest");
-        ScriptRuntime.Program program = ScriptRuntime.compile(manifest.id, pack.bytes(manifest.entry));
+        ScriptRuntime.Program program = ScriptRuntime.compile(pack);
         if (!program.hookIds().equals(manifest.hooks.keySet())) {
             throw new IOException("lua_hooks must match the script's spd.hook declarations");
         }
@@ -449,7 +451,7 @@ public final class LuaMods {
                     if (roomShare != null) throw new IOException("Lua revisions are pinned while hosting a room");
                     if (installed.get(id) != mod || mod.active != previous) throw new IOException("Lua mod was changed or disabled");
                     ModRuntime.replacePresentation(id, previous.pack, context);
-                    previous.program.retireTitleMenu();
+                    previous.program.retire();
                     mod.active = candidate;
                 }
                 refreshAssets(renderer, !assets.pngs.isEmpty(), assets.audioChanged, id);

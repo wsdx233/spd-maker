@@ -33,6 +33,7 @@ abstract class ItemMixin implements Authority.ItemAccess {
     }
 
     @Override public void authorityExecute(Hero hero, String action) {
+        if (!GameEvents.use((Item) (Object) this, hero, action)) return;
         Hero user = curUser;
         Item item = curItem;
         try {
@@ -71,10 +72,15 @@ abstract class ItemMixin implements Authority.ItemAccess {
         } else missile.reset(from, to, item, impact);
     }
 
-    @Redirect(method = "doPickUp(Lcom/shatteredpixel/shatteredpixeldungeon/actors/hero/Hero;I)Z",
-            at = @At(value = "INVOKE", target = "Lcom/shatteredpixel/shatteredpixeldungeon/scenes/GameScene;pickUp(Lcom/shatteredpixel/shatteredpixeldungeon/items/Item;I)V"))
-    private void spdBridge$pickedUp(Item item, int cell, Hero hero, int ignoredCell) {
-        GameScene.pickUp(item, cell);
-        GameEvents.pickedUp(item, hero, cell);
+    @Redirect(method = "execute(Lcom/shatteredpixel/shatteredpixeldungeon/actors/hero/Hero;)V", at = @At(value = "INVOKE",
+            target = "Lcom/shatteredpixel/shatteredpixeldungeon/items/Item;execute(Lcom/shatteredpixel/shatteredpixeldungeon/actors/hero/Hero;Ljava/lang/String;)V"))
+    private void spdBridge$useDefault(Item item, Hero hero, String action) {
+        if (GameEvents.use(item, hero, action)) item.execute(hero, action);
+    }
+
+    @Redirect(method = "doPickUp(Lcom/shatteredpixel/shatteredpixeldungeon/actors/hero/Hero;)Z", at = @At(value = "INVOKE",
+            target = "Lcom/shatteredpixel/shatteredpixeldungeon/items/Item;doPickUp(Lcom/shatteredpixel/shatteredpixeldungeon/actors/hero/Hero;I)Z"))
+    private boolean spdBridge$pickup(Item item, Hero hero, int cell) {
+        return GameEvents.pickup(item, hero, cell) && item.doPickUp(hero, cell);
     }
 }

@@ -120,9 +120,13 @@ import dev.spdmaker.api.ModRuntime;
 import dev.spdmaker.bridge.Authority;
 import dev.spdmaker.bridge.ContentBundles;
 import dev.spdmaker.bridge.MirrorBundles;
+import dev.spdmaker.bridge.LevelFeatures;
+import dev.spdmaker.bridge.MirrorMapArt;
 import dev.spdmaker.bridge.ModDataComponent;
 import dev.spdmaker.bridge.NativePlay;
 import dev.spdmaker.bridge.RegisteredBuff;
+import dev.spdmaker.bridge.RegisteredBlob;
+import dev.spdmaker.bridge.RegisteredLevel;
 import dev.spdmaker.bridge.RegisteredMob;
 import dev.spdmaker.bridge.RegisteredWeapon;
 import dev.spdmaker.bridge.RoomAlchemy;
@@ -177,6 +181,12 @@ public final class LateFloorProbe implements ModInitializer {
                 context.meleeWeapon("blade", 2, "blade.png");
                 context.mob("rat", 20, 7, 2, 3, 4);
                 context.buff("ward", 4, 3);
+                context.floor("side", floor -> floor.branch(119).depths(35).entry(1, 0, "portal")
+                        .builder("arena").baseTheme("prison").mobLimit(0).tilesTexture("blade.png"));
+                context.trap("snare", trap -> trap.name("Probe snare").color(3).shape(2).texture("blade.png"));
+                context.plant("sprout", plant -> plant.name("Probe sprout").image(5).plantTexture("blade.png"));
+                context.blob("mist", blob -> blob.description("Violet mist").color(0xAA44AA));
+                context.blob("spark", blob -> blob.description("Blue sparks").color(0x4488FF).particleStyle("spark"));
             }, path -> {
                 if (path.equals("blade.png")) return new ByteArrayInputStream(probePng());
                 if (path.equals("sounds/probe.mp3")) return Gdx.files.internal(Assets.Sounds.ZAP).read();
@@ -226,6 +236,7 @@ public final class LateFloorProbe implements ModInitializer {
                         RoomSentryProbe.run();
                         new Expedition(Wire.Mode.SPLIT, soloIntact).runRoomAudio();
                         new Expedition(Wire.Mode.SPLIT, soloIntact).runRegisteredContent();
+                        new Expedition(Wire.Mode.SPLIT, soloIntact).runRegisteredFloor();
                         new Expedition(Wire.Mode.SPLIT, soloIntact).runAssassin();
                         new Expedition(Wire.Mode.SPLIT, soloIntact).runCrystalPresentation();
                         new Expedition(Wire.Mode.SPLIT, soloIntact).runPartyTravel();
@@ -626,6 +637,56 @@ public final class LateFloorProbe implements ModInitializer {
                 foregroundIntact.run();
                 check(ContentBundles.id(blade).equals("room_probe:blade"), "authority lost registered weapon identity");
                 System.out.println("PASS registered room content: API PNG, native weapon/mob/buff proxies and private data isolation");
+            }
+        }
+
+        void runRegisteredFloor() throws Exception {
+            try (DungeonWorld room = new DungeonWorld(List.of(new DungeonWorld.Seat(HERO, "Probe", 0)), SEED, mode)) {
+                world = room;
+                authority = (Authority) field(DungeonWorld.class, "authority").get(world);
+                travel(Type.BRANCH_EXIT, 35, 119);
+                int[] features = mounted(() -> {
+                    int center = player().hero.pos;
+                    int[] neighbors = java.util.stream.IntStream.range(0, Dungeon.level.length())
+                            .filter(cell -> Dungeon.level.adjacent(center, cell) && Dungeon.level.passable[cell])
+                            .limit(2).toArray();
+                    check(neighbors.length == 2, "floor needs two adjacent feature cells");
+                    check(LevelFeatures.placeTrap(Dungeon.level, "room_probe:snare", neighbors[0], true) != null, "place trap");
+                    check(LevelFeatures.placePlant(Dungeon.level, "room_probe:sprout", neighbors[1]) != null, "place plant");
+                    check(LevelFeatures.seedBlob(Dungeon.level, "room_probe:mist", neighbors[0], 3) != null, "seed mist");
+                    check(LevelFeatures.seedBlob(Dungeon.level, "room_probe:spark", neighbors[1], 4) != null, "seed sparks");
+                    world.refreshVision(floor());
+                    return neighbors;
+                });
+                WorldMirror snapshot = world.mirror(HERO);
+                JSONObject map = mirrorSection(snapshot, WorldMirror.MAP);
+                check("room_probe:blade.png".equals(map.getString(MirrorMapArt.TILES)), "tiles reference lost");
+                var frameType = Class.forName("dev.spdmaker.mp.client.MirrorState");
+                var apply = frameType.getDeclaredMethod("apply", frameType, Wire.Mirror.class);
+                apply.setAccessible(true);
+                Object frame = apply.invoke(null, null, snapshot.packet(null, 1, 0));
+                var mirrorType = Class.forName("dev.spdmaker.mp.client.NativeMirror");
+                var constructor = mirrorType.getDeclaredConstructor();
+                constructor.setAccessible(true);
+                var install = mirrorType.getDeclaredMethod("install", frameType);
+                install.setAccessible(true);
+                try (Authority.Scope isolated = authority.enter()) {
+                    install.invoke(constructor.newInstance(), frame);
+                    check(Dungeon.level instanceof RegisteredLevel && Dungeon.depth == 35 && Dungeon.branch == 119
+                            && Dungeon.level.tilesTex().equals(Assets.Environment.TILES_PRISON), "passive floor or vanilla fallback lost");
+                    var trap = Dungeon.level.traps.get(features[0]);
+                    var plant = Dungeon.level.plants.get(features[1]);
+                    check(trap != null && trap.name().equals("Probe snare") && trap.color == 3 && trap.shape == 2,
+                            "registered trap presentation lost");
+                    check(plant != null && plant.name().equals("Probe sprout") && plant.image == 5,
+                            "registered plant presentation lost");
+                    var blobs = Dungeon.level.blobs.values();
+                    check(blobs.size() == 2 && blobs.stream().allMatch(blob -> blob instanceof RegisteredBlob
+                            && ((RegisteredBlob) blob).spec() == null) && blobs.stream().anyMatch(blob -> blob.tileDesc().equals("Blue sparks")),
+                            "room gas dropped a content ID, lost text, or bound a local spec");
+                }
+                travel(Type.BRANCH_ENTRANCE, 1, 0);
+                System.out.println("PASS registered room floor: reciprocal portal, detached features and two gas IDs");
             }
         }
 
@@ -1728,9 +1789,19 @@ public final class LateFloorProbe implements ModInitializer {
                 authority = (Authority) field(DungeonWorld.class, "authority").get(world);
                 DungeonWorld.Player ally = floor().members.get(1);
                 Hero lead = player().hero;
-                int grave = ally.hero.pos;
+                int start = 2 + 4 * floor().level.width();
+                int grave = start + 4;
                 Ankh unblessed = new Ankh();
                 mounted(() -> {
+                    Level level = Dungeon.level;
+                    for (Mob mob : List.copyOf(level.mobs)) Actor.remove(mob);
+                    level.mobs.clear();
+                    for (int y = 2; y <= 6; y++) {
+                        for (int x = 2; x <= 8; x++) Level.set(x + y * level.width(), Terrain.EMPTY);
+                    }
+                    level.buildFlagMaps();
+                    lead.pos = start;
+                    ally.hero.pos = grave;
                     try (Authority.Scope member = authority.route(ally)) {
                         check(unblessed.collect(ally.hero.belongings.backpack), "could not equip the Ankh fixture");
                         ally.hero.die(null);
@@ -1741,12 +1812,32 @@ public final class LateFloorProbe implements ModInitializer {
                 send(action(Wire.Command.WAIT, 0, null));
                 check(snapshot().entities.stream().anyMatch(e -> e.kind == Wire.Kind.TOMB && e.cell == grave
                         && e.id == 2 && e.name.equals("Fallen")), "visible tomb is missing from the snapshot");
+                check("Move next to the tombstone to revive your teammate".equals(
+                        world.validate(HERO, action(Wire.Command.REVIVE, 2, null))), "accepted remote REVIVE");
+                send(action(Wire.Command.NATIVE_CELL, grave, null));
+                check(lead.pos != start && world.promptId(HERO) == 0, "remote click opened a prompt instead of walking");
+                Wire.Intent route = snapshot().members.get(0).intent;
+                check(route != null && route.kind == Wire.IntentKind.MOVE && route.route.size() == 2,
+                        "approach did not retain its remaining movement route");
+                lead.HP--;
+                check(!automaticStep() && world.promptId(HERO) == 0, "damage did not stop the approach");
+                send(action(Wire.Command.NATIVE_CELL, grave, null));
+                check(world.promptId(HERO) == 0 && automaticStep(), "click did not continue to a neighboring tile");
+                check(floor().level.adjacent(lead.pos, grave), "confirmation opened outside an adjacent tile");
                 float before = actorTime(lead);
-                send(action(Wire.Command.REVIVE, 2, null));
                 Wire.Prompt prompt = world.prompt(HERO);
-                check(prompt.kind == Wire.PromptKind.OPTIONS && actorTime(lead) == before, "opening revival spent a turn");
+                check(prompt.kind == Wire.PromptKind.OPTIONS, "arriving did not open the revival prompt");
                 send(action(Wire.Command.PROMPT_RESPONSE, 2, Integer.toString(prompt.id)));
                 check(!automaticStep() && actorTime(lead) == before && !ally.alive(), "cancelling revival spent turns");
+
+                int approachCell = lead.pos;
+                send(action(Wire.Command.REVIVE, 2, null));
+                send(action(Wire.Command.PROMPT_RESPONSE, 1, Integer.toString(world.prompt(HERO).id)));
+                lead.pos = start;
+                check(!automaticStep() && !ally.alive() && actorTime(lead) == before + Actor.TICK,
+                        "being moved away did not stop the ritual or incorrectly refunded a turn");
+                lead.pos = approachCell;
+                before = actorTime(lead);
 
                 send(action(Wire.Command.REVIVE, 2, null));
                 send(action(Wire.Command.PROMPT_RESPONSE, 1, Integer.toString(world.prompt(HERO).id)));
@@ -1764,7 +1855,7 @@ public final class LateFloorProbe implements ModInitializer {
                     return null;
                 });
             }
-            System.out.println("PASS party revival: tomb, cancel, ten real turns, restored actor and inventory");
+            System.out.println("PASS party revival: no remote REVIVE, native approach, damage/knockback interruption, ten turns");
         }
 
         void runDefeatLifecycle() throws Exception {
@@ -1855,6 +1946,11 @@ public final class LateFloorProbe implements ModInitializer {
                 server.tick();
                 int first = hero.pos;
                 check(first != spawn && first != destination, "initial route did not move one tile");
+                Wire.Intent remaining = ally.snapshot.members.get(0).intent;
+                check(remaining != null && remaining.route.size() > 1
+                                && remaining.route.get(remaining.route.size() - 1) == destination
+                                && floor().level.adjacent(first, remaining.route.get(0)),
+                        "ally preview did not retain the native route after the first step");
                 mounted(() -> { hero.damage(1, new Viscosity.DeferedDamage()); return null; });
 
                 advanceCadence(server, System.nanoTime() + TimeUnit.SECONDS.toNanos(1));
@@ -1864,6 +1960,7 @@ public final class LateFloorProbe implements ModInitializer {
                 int second = hero.pos;
                 check(second != first && second != destination && lead.snapshot.combat,
                         "a known enemy or non-interrupting damage cancelled the route");
+                check(second == remaining.route.get(0), "native continuation disagreed with the published route");
 
                 // Reveal a second foe after the route step was already queued for this window.
                 advanceCadence(server, System.nanoTime() + TimeUnit.SECONDS.toNanos(1));

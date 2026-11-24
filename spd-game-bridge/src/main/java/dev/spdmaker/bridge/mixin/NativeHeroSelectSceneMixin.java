@@ -10,8 +10,10 @@ import com.shatteredpixel.shatteredpixeldungeon.scenes.HeroSelectScene;
 import com.shatteredpixel.shatteredpixeldungeon.windows.WndKeyBindings;
 import com.watabou.utils.DeviceCompat;
 import dev.spdmaker.bridge.HeroArchetypes;
+import dev.spdmaker.bridge.HeroSelection;
 import dev.spdmaker.bridge.NativeHeroSelect;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.gen.Invoker;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Group;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -19,7 +21,14 @@ import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(value = HeroSelectScene.class, remap = false)
-abstract class NativeHeroSelectSceneMixin {
+abstract class NativeHeroSelectSceneMixin implements HeroSelection.Picker {
+    @Invoker("setSelectedHero") protected abstract void spdBridge$setSelectedHero(HeroClass cls);
+
+    @Override public void spdBridge$selectCustomHero(String id) {
+        HeroArchetypes.select(id);
+        spdBridge$setSelectedHero(HeroArchetypes.slot());
+    }
+
     // PC patches the enum call for custom archetypes before applying mixins.
     @Group(name = "roomHeroClasses", min = 1, max = 1)
     @Redirect(method = "create()V", at = @At(value = "INVOKE", target =
@@ -44,6 +53,7 @@ abstract class NativeHeroSelectSceneMixin {
     @Redirect(method = "setSelectedHero", at = @At(value = "FIELD", opcode = 179, target =
             "Lcom/shatteredpixel/shatteredpixeldungeon/GamesInProgress;selectedClass:Lcom/shatteredpixel/shatteredpixeldungeon/actors/hero/HeroClass;"))
     private void spdBridge$setSelection(HeroClass heroClass) {
+        if (!NativeHeroSelect.active() && !HeroArchetypes.isSlot(heroClass)) HeroArchetypes.clearSelection();
         NativeHeroSelect.select(heroClass);
     }
 

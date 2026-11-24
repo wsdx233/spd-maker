@@ -11,11 +11,13 @@ import com.watabou.utils.Bundle;
 import com.watabou.utils.FileUtils;
 import dev.spdmaker.bridge.Authority;
 import dev.spdmaker.bridge.GameEvents;
+import dev.spdmaker.bridge.HeroActions;
+import dev.spdmaker.bridge.HeroArchetypes;
 import dev.spdmaker.bridge.MirrorBundles;
 import dev.spdmaker.bridge.ModDataComponent;
+import dev.spdmaker.bridge.ModProgress;
 import dev.spdmaker.bridge.NativePlay;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
@@ -25,12 +27,21 @@ import java.io.IOException;
 
 @Mixin(value = Dungeon.class, remap = false)
 abstract class DungeonMixin {
-    @Unique private static ModDataComponent spdBridge$data;
 
     @Redirect(method = "init()V", at = @At(value = "INVOKE",
             target = "Lcom/shatteredpixel/shatteredpixeldungeon/SPDSettings;challenges()I"))
     private static int spdBridge$readChallenges() {
         return Authority.active() ? 0 : SPDSettings.challenges();
+    }
+
+    @Inject(method = "switchLevel", at = @At(value = "INVOKE", target =
+            "Lcom/shatteredpixel/shatteredpixeldungeon/Dungeon;observe()V"))
+    private static void spdBridge$mountHero(Level level, int pos, CallbackInfo ci) {
+        var spec = HeroArchetypes.spec(Dungeon.hero);
+        if (spec != null && spec.stats.viewDistance != 8 && Dungeon.hero.viewDistance == level.viewDistance) {
+            Dungeon.hero.viewDistance = Math.max(1, Math.round(level.viewDistance * spec.stats.viewDistance / 8f));
+        }
+        HeroActions.init(Dungeon.hero);
     }
 
     @Inject(method = {"saveAll()V", "saveGame(I)V", "saveLevel(I)V", "deleteGame(IZ)V",
@@ -48,8 +59,8 @@ abstract class DungeonMixin {
     @Redirect(method = "init()V", at = @At(value = "INVOKE",
             target = "Lcom/shatteredpixel/shatteredpixeldungeon/actors/hero/HeroClass;initHero(Lcom/shatteredpixel/shatteredpixeldungeon/actors/hero/Hero;)V"))
     private static void spdBridge$started(HeroClass heroClass, Hero hero) {
-        ModDataComponent data = new ModDataComponent();
-        if (!Authority.active()) spdBridge$data = data;
+        ModDataComponent data = ModDataComponent.beginDungeon();
+        ModProgress.beginRun(data);
         heroClass.initHero(hero);
         GameEvents.dungeonReady(false, data);
     }
@@ -57,7 +68,8 @@ abstract class DungeonMixin {
     @Redirect(method = "saveGame(I)V", at = @At(value = "INVOKE",
             target = "Lcom/watabou/utils/FileUtils;bundleToFile(Ljava/lang/String;Lcom/watabou/utils/Bundle;)V"))
     private static void spdBridge$saveData(String filename, Bundle bundle) throws IOException {
-        if (spdBridge$data != null) spdBridge$data.store(bundle);
+        ModDataComponent data = ModDataComponent.dungeon();
+        if (data != null) data.store(bundle);
         FileUtils.bundleToFile(filename, bundle);
     }
 
@@ -65,9 +77,9 @@ abstract class DungeonMixin {
             target = "Lcom/shatteredpixel/shatteredpixeldungeon/items/Generator;restoreFromBundle(Lcom/watabou/utils/Bundle;)V"))
     private static void spdBridge$loaded(Bundle bundle) {
         Generator.restoreFromBundle(bundle);
-        spdBridge$data = new ModDataComponent();
-        spdBridge$data.restore(bundle);
-        GameEvents.dungeonReady(true, spdBridge$data);
+        ModDataComponent data = ModDataComponent.beginDungeon();
+        data.restore(bundle);
+        GameEvents.dungeonReady(true, data);
     }
 
     @Redirect(method = "loadLevel(I)Lcom/shatteredpixel/shatteredpixeldungeon/levels/Level;", at = @At(value = "INVOKE",

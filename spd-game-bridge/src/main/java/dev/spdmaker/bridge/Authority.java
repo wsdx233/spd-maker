@@ -41,6 +41,7 @@ public final class Authority {
     private final Thread thread = Thread.currentThread();
     private final AuthorityStatics statics = new AuthorityStatics();
     private final RoomEffects effects = new RoomEffects();
+    private final ModDataComponent dungeonModData = new ModDataComponent();
     private final Iterable<? extends Member> members;
     private final int partySize;
     private PartyBalance.Generation balanceGeneration;
@@ -60,6 +61,7 @@ public final class Authority {
     private boolean[] noVisualFov;
     private Runnable semanticWin;
     private TravelHandler travel;
+    private TransitHandler transit;
     private final ArrayDeque<Callback> actorImpacts = new ArrayDeque<>();
 
     public interface ActorAccess {
@@ -111,6 +113,7 @@ public final class Authority {
         private final Iterable<? extends Member> members;
         private Mob boss;
         private boolean bossBleeding;
+        private PartyBalance.RewardStreams rewards;
 
         public Floor(Iterable<? extends Member> members) { this.members = members; }
     }
@@ -137,12 +140,18 @@ public final class Authority {
         @Override void close();
     }
 
-    public enum Travel { FALL, JUMP, PASSAGE }
+    public enum Travel { FALL, JUMP, PASSAGE, SCRIPTED }
 
     @FunctionalInterface
     public interface TravelHandler {
         /** Returns a rejection message, or null when the migration was queued. */
         String request(Hero hero, Travel travel, int cell);
+    }
+
+    @FunctionalInterface
+    public interface TransitHandler {
+        /** A rejection message, or null when the migration was queued. */
+        String request(Hero hero, int depth, int branch, int cell);
     }
 
     public static void markRenderThread(Game game) {
@@ -202,6 +211,11 @@ public final class Authority {
 
     public static boolean active() { return CURRENT.get() != null; }
 
+    static ModDataComponent dungeonModData() {
+        Authority authority = CURRENT.get();
+        return authority == null ? null : authority.dungeonModData;
+    }
+
     /** Starting seats, not the current floor roster, connected seats, or surviving heroes. */
     public static int partySize() {
         Authority authority = CURRENT.get();
@@ -218,6 +232,13 @@ public final class Authority {
     static PartyBalance.Generation balanceGeneration() {
         Authority authority = CURRENT.get();
         return authority == null ? null : authority.balanceGeneration;
+    }
+
+    static PartyBalance.RewardStreams rewardStreams() {
+        Floor floor = CURRENT.get().floor;
+        if (floor == null) throw new IllegalStateException("Party rewards require a mounted floor");
+        if (floor.rewards == null) floor.rewards = new PartyBalance.RewardStreams(Dungeon.seedCurDepth());
+        return floor.rewards;
     }
 
     /** Keep an animation's native impact in the current actor turn, after launch bookkeeping. */
@@ -276,6 +297,18 @@ public final class Authority {
         Authority authority = CURRENT.get();
         return authority == null || authority.travel == null ? "Floor travel is unavailable"
                 : authority.travel.request(hero, kind, cell);
+    }
+
+    public Scope transitWith(TransitHandler handler) {
+        if (CURRENT.get() != this || transit != null) throw new IllegalStateException("Invalid transit scope");
+        transit = handler;
+        return () -> transit = null;
+    }
+
+    public static String requestTransit(Hero hero, int depth, int branch, int cell) {
+        Authority authority = CURRENT.get();
+        return authority == null || authority.transit == null ? "Floor transit is unavailable now"
+                : authority.transit.request(hero, depth, branch, cell);
     }
 
     public static final class PresentationRequired extends RuntimeException {
@@ -370,6 +403,8 @@ public final class Authority {
         void authorityClearFloorState();
         int authorityInterrupts();
         void authorityContinueAction();
+        /** Remaining native steps; read only while the authoritative floor is mounted. */
+        PathFinder.Path authorityPath();
     }
 
     private void routeNotes(NotesState notes) {

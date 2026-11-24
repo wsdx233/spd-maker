@@ -4,11 +4,15 @@ import com.badlogic.gdx.Gdx;
 import com.shatteredpixel.shatteredpixeldungeon.Dungeon;
 import com.shatteredpixel.shatteredpixeldungeon.GamesInProgress;
 import com.shatteredpixel.shatteredpixeldungeon.SPDSettings;
+import com.shatteredpixel.shatteredpixeldungeon.ShatteredPixelDungeon;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Hero;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.HeroClass;
+import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Rat;
 import com.shatteredpixel.shatteredpixeldungeon.items.Item;
+import com.shatteredpixel.shatteredpixeldungeon.items.weapon.missiles.darts.HealingDart;
 import com.shatteredpixel.shatteredpixeldungeon.messages.Languages;
 import com.shatteredpixel.shatteredpixeldungeon.messages.Messages;
+import com.shatteredpixel.shatteredpixeldungeon.scenes.InterlevelScene;
 import com.shatteredpixel.shatteredpixeldungeon.scenes.TitleScene;
 import com.shatteredpixel.shatteredpixeldungeon.sprites.ItemSprite;
 import com.shatteredpixel.shatteredpixeldungeon.sprites.ItemSpriteSheet;
@@ -19,6 +23,8 @@ import com.watabou.utils.Bundle;
 import com.watabou.utils.FileUtils;
 import dev.spdmaker.api.Vfs;
 import dev.spdmaker.bridge.AssetTextures;
+import dev.spdmaker.bridge.HeroArchetypes;
+import dev.spdmaker.bridge.ModDataComponent;
 import dev.spdmaker.bridge.RegisteredWeapon;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
@@ -65,13 +71,64 @@ abstract class TitleProbe {
             throw new AssertionError("Save escaped instance");
         }
         if (Boolean.getBoolean("spd.smoke.weapon")) spdSmoke$checkWeapon();
+        if (demo) spdSmoke$checkExamples();
         Runnable done = () -> {
             System.out.println("SPD smoke passed: " + name + ", " + text + ", STR=" + hero.STR());
-            Gdx.app.exit();
+            String content = System.getProperty("spd.smoke.content", "");
+            if (content.isEmpty()) {
+                Gdx.app.exit();
+            } else {
+                GamesInProgress.curSlot = 1;
+                GamesInProgress.selectedClass = HeroClass.MAGE;
+                Dungeon.hero = null;
+                Dungeon.level = null;
+                InterlevelScene.mode = content.equals("start")
+                        ? InterlevelScene.Mode.DESCEND : InterlevelScene.Mode.CONTINUE;
+                ShatteredPixelDungeon.switchScene(InterlevelScene.class);
+            }
         };
         Path revision = instance.resolve("api-demo-revision.jar");
         if (Files.isRegularFile(revision)) spdSmoke$checkRefresh(revision, instance.resolve("mods/api-demo.jar"), done);
         else done.run();
+    }
+
+    @Unique
+    private void spdSmoke$checkExamples() {
+        HeroClass custom = HeroArchetypes.roomClass(6);
+        if (custom == null) throw new AssertionError("Legacy hero archetype not registered");
+        GamesInProgress.selectedClass = custom;
+        GamesInProgress.curSlot = 1;
+        Dungeon.init();
+        Hero hero = Dungeon.hero;
+        if (ModDataComponent.dungeon().getInt("m1_smoke:seen", 0) != 7) {
+            throw new AssertionError("Lua dungeon_ready priority or mod data failed");
+        }
+        Rat victim = new Rat();
+        int hp = victim.HP;
+        victim.damage(2, hero);
+        if (victim.HP != hp || ModDataComponent.dungeon().getBool("m1_smoke:damage_propagated", false)) {
+            throw new AssertionError("Lua damage cancellation did not stop the damage and subsequent listener");
+        }
+        Item granted = Dungeon.quickslot.getItem(3);
+        if (!(granted instanceof HealingDart) || granted.quantity() != 2 || !hero.belongings.contains(granted)) {
+            throw new AssertionError("Lua qualified item grant or its options failed");
+        }
+        if (!(hero.belongings.weapon instanceof RegisteredWeapon)
+                || !"hero_demo:wayfarer_spear".equals(((RegisteredWeapon) hero.belongings.weapon).contentId())) {
+            throw new AssertionError("Legacy hero starter kit not equipped");
+        }
+        for (Item item : hero.belongings.backpack) {
+            if (item instanceof RegisteredWeapon && "lua_demo:spark_blade".equals(((RegisteredWeapon) item).contentId())) {
+                RegisteredWeapon spark = (RegisteredWeapon) item;
+                Rat rat = new Rat();
+                if (spark.proc(hero, rat, 10) != 12 || spark.state().getInt("hits", 0) != 1) {
+                    throw new AssertionError("Legacy Lua callback not invoked");
+                }
+                System.out.println("SPD legacy hero and Lua examples passed");
+                return;
+            }
+        }
+        throw new AssertionError("Legacy Lua grant missing");
     }
 
     private void spdSmoke$checkWeapon() throws Exception {
@@ -92,12 +149,21 @@ abstract class TitleProbe {
             if (blade == null) throw new AssertionError("Hero start did not grant the mod weapon");
             blade.level(3);
             blade.cursed = true;
+            for (int i = 0; i < 64; i++) blade.state().putInt("mark" + i, i);
             Bundle save = new Bundle();
             save.put("weapon", blade);
+            save.getBundle("weapon").put("future_spec_field", "retain me");
             FileUtils.bundleToFile(path, save);
         }
-        RegisteredWeapon blade = (RegisteredWeapon) FileUtils.bundleFromFile(path).get("weapon");
+        Bundle saved = FileUtils.bundleFromFile(path);
+        if (!"retain me".equals(saved.getBundle("weapon").getString("future_spec_field"))) {
+            throw new AssertionError("Unknown mod field was not retained");
+        }
+        RegisteredWeapon blade = (RegisteredWeapon) saved.get("weapon");
         if (!id.equals(blade.contentId()) || blade.level() != 3 || !blade.cursed) throw new AssertionError("Weapon state lost");
+        if (blade.state().keys().size() != 64 || blade.state().getInt("mark63", -1) != 63) {
+            throw new AssertionError("Registered instance state lost");
+        }
         if (installed) {
             Messages.setup(Languages.ENGLISH);
             if (!"lantern blade".equals(blade.name()) || blade.tier != 2) throw new AssertionError("Weapon binding lost");

@@ -66,7 +66,7 @@ jobs:
       - name: Check PC instances and API Mod save recovery
         run: |
           sudo apt-get update && sudo apt-get install -y xvfb xauth libgl1-mesa-dri
-          ./gradlew :loader-pc:smoke-mod:jar :example-mods:api-demo:jar
+          ./gradlew :loader-pc:smoke-mod:jar :example-mods:api-demo:jar :example-mods:hero-demo:jar
           xvfb-run -a python tools/smoke_pc.py
       - name: Build woven Android kernel and DEX example
         run: |

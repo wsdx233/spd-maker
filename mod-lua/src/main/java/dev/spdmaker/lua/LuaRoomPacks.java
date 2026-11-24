@@ -18,8 +18,10 @@ public final class LuaRoomPacks {
     public static final int MAX_PACKS = 8;
     // Not a valid Mod ID; this channel accepts only presentation PNGs, never bytecode or scripts.
     public static final String WEAPON_TEXTURES = "@weapon-textures";
+    private static final String ASSET_PREFIX = "@asset:";
     private static final int MAX_TEXTURE_BYTES = 8 * 1024 * 1024;
     private static final int MAX_TEXTURES = 256;
+    static final int MAX_ITEM_TEXTURES = 256;
     private static final long MAX_TEXTURE_PIXELS = 4L * 1024 * 1024;
     public static final int MAX_TRANSFER_BYTES = 16 * 1024 * 1024;
 
@@ -95,7 +97,17 @@ public final class LuaRoomPacks {
         return total;
     }
 
-    /** Validate declarations in a fresh VM; retain only the room's weapon presentation assets. */
+    /** Internal receive-map key, disjoint from every qualified content ID. */
+    public static String assetKey(String qualifiedPath) {
+        return ASSET_PREFIX + qualifiedPath;
+    }
+
+    /** Extract an asset path from a receive-map key, or null for an item ID. */
+    public static String assetPath(String key) {
+        return key.startsWith(ASSET_PREFIX) ? key.substring(ASSET_PREFIX.length()) : null;
+    }
+
+    /** Validate declarations in a fresh VM; retain only item and generic PNGs. */
     public static Map<String, byte[]> receive(String id, byte[] zip) throws IOException {
         if (WEAPON_TEXTURES.equals(id)) return receiveTextures(zip);
         LuaPack pack = LuaPack.roomArchive(zip);
@@ -103,9 +115,11 @@ public final class LuaRoomPacks {
         if (manifest == null || !manifest.id.equals(id) || !manifest.hooks.isEmpty()) {
             throw new IOException("Expected the declared universal Lua pack without hooks");
         }
-        ScriptRuntime.Program program = ScriptRuntime.compile(id, pack.bytes(manifest.entry));
+        ScriptRuntime.Program program = ScriptRuntime.compile(pack);
         if (!program.hookIds().isEmpty()) throw new IOException("Room Lua hooks are not supported");
         pack.validate(program.requiredResources());
-        return program.roomWeapons(pack);
+        Map<String, byte[]> textures = program.roomItems(pack);
+        pack.addRoomAssets(textures);
+        return textures;
     }
 }

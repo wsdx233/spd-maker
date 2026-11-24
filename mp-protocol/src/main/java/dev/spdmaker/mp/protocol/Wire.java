@@ -33,7 +33,7 @@ import java.util.zip.Inflater;
  * DTO lists are immutable and detached from caller-owned list storage.</p>
  */
 public final class Wire {
-    public static final int VERSION = 25;
+    public static final int VERSION = 27;
     public static final int MAX_FRAME = 128 * 1024;
     public static final int CHUNK_SIZE = 32 * 1024;
     public static final int MAX_PACK = 8 * 1024 * 1024;

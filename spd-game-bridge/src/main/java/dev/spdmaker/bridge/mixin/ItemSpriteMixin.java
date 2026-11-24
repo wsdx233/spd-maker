@@ -10,11 +10,12 @@ import com.watabou.gltextures.TextureCache;
 import com.watabou.noosa.TextureFilm;
 import com.watabou.utils.RectF;
 import dev.spdmaker.api.ModRuntime;
+import dev.spdmaker.api.SpriteRegistry;
 import dev.spdmaker.bridge.Authority;
+import dev.spdmaker.bridge.ContentBundles;
+import dev.spdmaker.bridge.ItemArtVisibility;
 import dev.spdmaker.bridge.NativePlay;
-import dev.spdmaker.bridge.RegisteredWeapon;
 import dev.spdmaker.bridge.RoomItemArt;
-import dev.spdmaker.api.WeaponSpec;
 import dev.spdmaker.bridge.WeaponTextures;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -45,10 +46,11 @@ abstract class ItemSpriteMixin {
 
     @Inject(method = "view(Lcom/shatteredpixel/shatteredpixeldungeon/items/Item;)Lcom/shatteredpixel/shatteredpixeldungeon/sprites/ItemSprite;",
             at = @At("RETURN"))
-    private void spdBridge$roomWeaponIcon(Item item, CallbackInfoReturnable<ItemSprite> cir) {
+    private void spdBridge$roomItemIcon(Item item, CallbackInfoReturnable<ItemSprite> cir) {
+        if (Authority.active() || item instanceof ItemArtVisibility && !((ItemArtVisibility) item).showRegisteredArt()) return;
         NativePlay.Controller room = NativePlay.controller();
-        if (room == null || !(item instanceof RoomItemArt || item instanceof RegisteredWeapon)) return;
-        String id = item instanceof RoomItemArt ? ((RoomItemArt) item).textureId() : ((RegisteredWeapon) item).contentId();
+        if (room == null) return;
+        String id = item instanceof RoomItemArt ? ((RoomItemArt) item).textureId() : ContentBundles.id(item);
         if (id == null || id.isEmpty()) return;
         SmartTexture texture = room.weaponTexture(id);
         if (texture == null) return;
@@ -65,10 +67,13 @@ abstract class ItemSpriteMixin {
         perspectiveRaise = 5f / 16f;
         RectF vanilla = film.get(index);
         if (vanilla == null) {
-            WeaponSpec spec = ModRuntime.weapon(((Integer)index).intValue());
-            if (spec != null) {
-                sprite.texture = WeaponTextures.get(spec.texture);
-                return spdBridge$wholeTexture;
+            SpriteRegistry.ItemImage art = ModRuntime.sprites().item((Integer) index);
+            if (art != null) {
+                SmartTexture texture = WeaponTextures.get(art.texture);
+                if (texture != null) {
+                    sprite.texture = texture;
+                    return spdBridge$wholeTexture;
+                }
             }
             vanilla = film.get(ItemSpriteSheet.SOMETHING);
         }

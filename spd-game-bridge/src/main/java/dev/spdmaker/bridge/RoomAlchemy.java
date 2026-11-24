@@ -10,12 +10,10 @@ import com.shatteredpixel.shatteredpixeldungeon.items.EnergyCrystal;
 import com.shatteredpixel.shatteredpixeldungeon.items.EquipableItem;
 import com.shatteredpixel.shatteredpixeldungeon.items.Generator;
 import com.shatteredpixel.shatteredpixeldungeon.items.Item;
-import com.shatteredpixel.shatteredpixeldungeon.items.LiquidMetal;
 import com.shatteredpixel.shatteredpixeldungeon.items.Recipe;
 import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.AlchemistsToolkit;
 import com.shatteredpixel.shatteredpixeldungeon.items.trinkets.Trinket;
 import com.shatteredpixel.shatteredpixeldungeon.items.trinkets.TrinketCatalyst;
-import com.shatteredpixel.shatteredpixeldungeon.items.weapon.missiles.MissileWeapon;
 import com.shatteredpixel.shatteredpixeldungeon.journal.Catalog;
 import com.shatteredpixel.shatteredpixeldungeon.levels.Level;
 import com.shatteredpixel.shatteredpixeldungeon.levels.Terrain;
@@ -287,7 +285,7 @@ public final class RoomAlchemy {
         ArrayList<Item> selected = new ArrayList<>(SLOT_COUNT);
         for (Item previous : lastIngredients) {
             Item found = null;
-            for (Item item : hero.belongings.getAllSimilar(previous)) {
+            for (Item item : RegisteredRecipe.similarItems(hero.belongings, previous)) {
                 if (!inPack(item) || !Recipe.usableInRecipe(item)) continue;
                 int count = 0;
                 for (Item existing : selected) if (existing == item) count++;
@@ -318,7 +316,7 @@ public final class RoomAlchemy {
     }
 
     private static boolean wholeStack(Item item) {
-        return item instanceof LiquidMetal || item instanceof MissileWeapon;
+        return RegisteredRecipe.wholeStack(item);
     }
 
     private ArrayList<Item> previewInputs() {
@@ -377,9 +375,13 @@ public final class RoomAlchemy {
             inputs.add(detached);
         }
         slots.clear();
-        // Charge first, as in AlchemyScene; native recipes may consult the new energy balance.
-        pay(offeredCost);
-        Item result = recipe.brew(inputs);
+        // Native recipes may consult the reduced energy balance. Resolve registered outputs before charging.
+        Recipe ready = recipe instanceof RegisteredRecipe ? ((RegisteredRecipe) recipe).prepare(inputs, offeredCost) : recipe;
+        Item result = null;
+        if (ready != null) {
+            pay(offeredCost);
+            result = GameEvents.brew(hero, ready, inputs);
+        }
         for (Item input : inputs) if (input != result) deliver(input);
         if (result != null) {
             lastIngredients = repeat.size() == preview.size() ? repeat : List.of();

@@ -10,6 +10,7 @@ dependencies {
     testImplementation project(':spd-api')
     testImplementation 'junit:junit:4.13.2'
     testRuntimeOnly files(configurations.cobalt)
+    testRuntimeOnly 'org.json:json:20170516'
 }
 
 // Keep a single implementation on Knot and ART, without a module descriptor or a JNI backend.

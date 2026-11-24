@@ -5,6 +5,8 @@ import com.shatteredpixel.shatteredpixeldungeon.Dungeon;
 import com.shatteredpixel.shatteredpixeldungeon.actors.Actor;
 import com.shatteredpixel.shatteredpixeldungeon.actors.Char;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Hero;
+import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Eye;
+import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Mob;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.npcs.NPC;
 import com.shatteredpixel.shatteredpixeldungeon.effects.Pushing;
 import com.shatteredpixel.shatteredpixeldungeon.items.wands.WandOfWarding;
@@ -13,6 +15,7 @@ import com.shatteredpixel.shatteredpixeldungeon.levels.Level;
 import com.shatteredpixel.shatteredpixeldungeon.levels.Terrain;
 import com.shatteredpixel.shatteredpixeldungeon.levels.rooms.special.SentryRoom;
 import com.shatteredpixel.shatteredpixeldungeon.levels.rooms.standard.EmptyRoom;
+import com.shatteredpixel.shatteredpixeldungeon.mechanics.Ballistica;
 import com.shatteredpixel.shatteredpixeldungeon.sprites.CharSprite;
 import com.watabou.noosa.Camera;
 import com.watabou.noosa.Visual;
@@ -67,6 +70,38 @@ abstract class AuthorityCastWardMixin {
         if (!Authority.active()) return;
         RoomEffects.zap((Char) (Object) this, enemy.pos);
         zap();
+        cir.setReturnValue(true);
+    }
+}
+
+@Mixin(value = Eye.class, remap = false)
+abstract class AuthorityEyeMixin extends Mob {
+    @Shadow private Ballistica beam;
+    @Shadow public boolean beamCharged;
+    @Shadow public abstract void deathGaze();
+
+    // Stop before CHECKCAST EyeSprite; the authority binds a plain CharSprite.
+    @Inject(method = "doAttack", at = @At(value = "FIELD", ordinal = 0,
+            target = "Lcom/shatteredpixel/shatteredpixeldungeon/actors/mobs/Eye;sprite:Lcom/shatteredpixel/shatteredpixeldungeon/sprites/CharSprite;"),
+            cancellable = true)
+    private void spdBridge$chargeInRoom(Char target, CallbackInfoReturnable<Boolean> cir) {
+        if (!Authority.active()) return;
+        Eye eye = (Eye) (Object) this;
+        RoomEffects.sample(eye, Assets.Sounds.CHARGEUP, 1f, 1f);
+        spend(attackDelay() * 2f);
+        beamCharged = true;
+        cir.setReturnValue(true);
+    }
+
+    // Vanilla spends the attack turn before this call. Resolve without a graphics callback.
+    @Inject(method = "doAttack", at = @At(value = "INVOKE",
+            target = "Lcom/shatteredpixel/shatteredpixeldungeon/sprites/CharSprite;zap(I)V"), cancellable = true)
+    private void spdBridge$fireInRoom(Char target, CallbackInfoReturnable<Boolean> cir) {
+        if (!Authority.active()) return;
+        Eye eye = (Eye) (Object) this;
+        RoomEffects.wandBeam(eye, eye.pos, beam.collisionPos, RoomEffects.BeamStyle.DEATH);
+        RoomEffects.sample(eye, Assets.Sounds.RAY, 1f, 1f);
+        deathGaze();
         cir.setReturnValue(true);
     }
 }

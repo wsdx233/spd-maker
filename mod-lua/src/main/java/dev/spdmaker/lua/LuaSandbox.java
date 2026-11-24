@@ -31,9 +31,9 @@ import static org.squiddev.cobalt.ValueFactory.valueOf;
 
 /** Owns the Cobalt VM and the host-only instruction hook. */
 final class LuaSandbox {
-    private static final int SOURCE_BYTES = 64 * 1024;
-    static final int ENTRY_INSTRUCTIONS = 100_000;
-    static final int CALLBACK_INSTRUCTIONS = 20_000;
+    static final int SOURCE_BYTES = 256 * 1024;
+    static final int ENTRY_INSTRUCTIONS = 500_000;
+    static final int CALLBACK_INSTRUCTIONS = 30_000;
     private static final int MAX_FRAMES = 128;
     private static final int MAX_VARARGS = 512;
     private static final int MAX_STRING_BYTES = 64 * 1024;
@@ -83,9 +83,7 @@ final class LuaSandbox {
         return selected;
     }
 
-    LuaFunction load(String modId, byte[] source) throws IOException, CompileException, LuaError {
-        if (source == null || source.length > SOURCE_BYTES) throw new IOException("source exceeds 64 KiB or is absent");
-        byte[] bytes = source.clone();
+    LuaFunction load(String name, byte[] bytes) throws IOException, CompileException, LuaError {
         try {
             StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes));
         } catch (CharacterCodingException e) {
@@ -98,10 +96,11 @@ final class LuaSandbox {
             if (b == 0) throw new IOException("NUL is not allowed in Lua source");
         }
         // The default Cobalt state has no bytecode format installed, even if a binary header is supplied.
-        return LoadState.load(state, new ByteArrayInputStream(bytes, offset, bytes.length - offset), "=" + modId, env);
+        return LoadState.load(state, new ByteArrayInputStream(bytes, offset, bytes.length - offset), "=" + name, env);
     }
 
     synchronized Varargs run(LuaFunction function, Varargs args, int instructions) throws LuaError {
+        if (activeBudget != null) throw new LuaError("reentrant Lua callback is not allowed");
         DebugState debug = state.getMainThread().getDebugState();
         activeBudget = new Budget(instructions);
         debug.setHook(activeBudget, true, false, false, 1);
@@ -116,6 +115,14 @@ final class LuaSandbox {
             debug.setHook(null, false, false, false, 0);
             activeBudget = null;
         }
+    }
+
+    void chargeWork(int instructions) throws LuaError {
+        activeBudget.charge(instructions);
+    }
+
+    void setMetatable(LuaTable table, LuaTable meta) {
+        table.setMetatable(state, meta);
     }
 
     static LuaString utf8(String value, int maxBytes) throws CharacterCodingException, LuaError {
@@ -147,6 +154,11 @@ final class LuaSandbox {
             this.instructions = instructions;
         }
 
+        void charge(int cost) throws LuaError {
+            if (cost > instructions) throw new LuaError("Lua instruction limit exceeded");
+            instructions -= cost;
+        }
+
         @Override
         public void onCall(LuaState state, DebugState debug, DebugFrame frame) throws LuaError {
             if (debug.getFrame(MAX_FRAMES) != null) throw new LuaError("Lua call depth limit exceeded");
@@ -155,7 +167,7 @@ final class LuaSandbox {
 
         @Override
         public void onCount(LuaState state, DebugState debug, DebugFrame frame) throws LuaError {
-            if (instructions-- == 0) throw new LuaError("Lua instruction limit exceeded");
+            charge(1);
             if (frame.extras != null && frame.extras.count() > MAX_VARARGS) throw new LuaError("too many Lua values");
             int instruction = frame.closure.getPrototype().code[frame.pc];
             switch (Lua.GET_OPCODE(instruction)) {

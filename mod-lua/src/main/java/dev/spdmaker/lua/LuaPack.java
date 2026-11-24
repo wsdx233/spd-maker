@@ -247,10 +247,24 @@ final class LuaPack implements ResourceSource {
         boolean audioChanged;
     }
 
+    void addRoomAssets(Map<String, byte[]> textures) {
+        for (Map.Entry<String, byte[]> file : files.entrySet()) {
+            if (file.getKey().endsWith(".png")) {
+                textures.put(LuaRoomPacks.assetKey(manifest.id + ':' + file.getKey()), file.getValue());
+            }
+        }
+    }
+
     byte[] bytes(String path) throws IOException {
         byte[] bytes = files.get(path);
         if (bytes == null) throw new IOException("Missing Lua resource: " + path);
         return bytes;
+    }
+
+    byte[] script(String path) throws IOException {
+        checkPath(path);
+        if (!path.endsWith(".lua")) throw new IOException("Lua source must end in .lua: " + path);
+        return bytes(path).clone();
     }
 
     @Override public InputStream open(String path) throws IOException {
@@ -281,6 +295,7 @@ final class LuaPack implements ResourceSource {
             }
             int cap = path.endsWith(".png") || path.endsWith(".ogg") || path.endsWith(".wav") || path.endsWith(".mp3")
                     ? remaining : Math.min(remaining, MAX_TEXT);
+            if (path.endsWith(".lua")) cap = Math.min(remaining, LuaSandbox.SOURCE_BYTES);
             byte[] bytes = read(input, size, cap, path);
             files.put(path, bytes);
             remaining -= bytes.length;

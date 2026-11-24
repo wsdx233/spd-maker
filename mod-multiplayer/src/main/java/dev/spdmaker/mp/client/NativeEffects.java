@@ -112,6 +112,10 @@ final class NativeEffects {
 
     boolean playing() { return barrier != null || !events.isEmpty(); }
 
+    Event motion(CharSprite sprite) {
+        return barrier != null && !barrier.done && barrier.motion == sprite ? barrier.cue : null;
+    }
+
     void replay(NativeMirror.Frame frame, NativePlay.SceneAccess scene, float rate) throws IOException {
         Level level = Dungeon.level;
         IntFunction<Char> actors = frame::actor;
@@ -150,6 +154,7 @@ final class NativeEffects {
                 sprite.visible = true;
                 idleAfter.remove(sprite);
                 Barrier step = new Barrier(0, sprite);
+                step.cue = event;
                 barrier = step;
                 ((SpritePresentation) sprite).spdBridge$roomMotion(event, rate, () -> {
                     step.done = true;
@@ -584,6 +589,7 @@ final class NativeEffects {
         float deadline;
         boolean done;
         final CharSprite motion;
+        Event cue;
         Barrier(float deadline, CharSprite motion) { this.deadline = deadline; this.motion = motion; }
     }
 

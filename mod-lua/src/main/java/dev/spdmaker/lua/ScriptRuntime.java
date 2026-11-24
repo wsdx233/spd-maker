@@ -1,16 +1,36 @@
 package dev.spdmaker.lua;
 
 import dev.spdmaker.api.ModContext;
+import dev.spdmaker.api.ModState;
 import dev.spdmaker.api.Names;
 import dev.spdmaker.api.TitleMenuEdit;
+import dev.spdmaker.api.hero.TalentEdit;
+import dev.spdmaker.api.item.ArmorSpec;
+import dev.spdmaker.api.item.ArtifactSpec;
+import dev.spdmaker.api.item.CustomItemSpec;
+import dev.spdmaker.api.item.FoodSpec;
+import dev.spdmaker.api.item.ItemSpec;
+import dev.spdmaker.api.item.MissileSpec;
+import dev.spdmaker.api.item.PotionSpec;
+import dev.spdmaker.api.item.RingSpec;
+import dev.spdmaker.api.item.RunestoneSpec;
+import dev.spdmaker.api.item.ScrollSpec;
+import dev.spdmaker.api.item.SpellSpec;
+import dev.spdmaker.api.item.TrinketSpec;
+import dev.spdmaker.api.item.WandSpec;
+import dev.spdmaker.api.item.WeaponSpec;
+import dev.spdmaker.api.world.ItemOptions;
 import org.squiddev.cobalt.LuaBoolean;
 import org.squiddev.cobalt.LuaError;
 import org.squiddev.cobalt.LuaNumber;
+import org.squiddev.cobalt.LuaState;
 import org.squiddev.cobalt.LuaString;
 import org.squiddev.cobalt.LuaTable;
 import org.squiddev.cobalt.LuaValue;
+import org.squiddev.cobalt.UnwindThrowable;
 import org.squiddev.cobalt.Varargs;
 import org.squiddev.cobalt.compiler.CompileException;
+import org.squiddev.cobalt.function.Dispatch;
 import org.squiddev.cobalt.function.LuaFunction;
 import org.squiddev.cobalt.function.LuaInterpretedFunction;
 import org.squiddev.cobalt.function.RegisteredFunction;
@@ -26,6 +46,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 import static org.squiddev.cobalt.Constants.NIL;
@@ -39,11 +60,11 @@ public final class ScriptRuntime {
     private static final Pattern LANGUAGE = Pattern.compile("[a-zA-Z0-9]+(?:[-_][a-zA-Z0-9]+)*");
     private static final int MAX_ID_BYTES = 128;
     private static final int MAX_PATH_BYTES = 1024;
-    private static final int MAX_CALLS = 512;
+    private static final int MAX_CALLS = 2048;
     private static final int MAX_DAMAGE = 1_000_000;
-    private static final int STATE_ENTRIES = 32;
-    private static final int STATE_KEY_BYTES = 64;
-    private static final int STATE_VALUE_BYTES = 256;
+    private static final int STATE_ENTRIES = ModState.MAX_ENTRIES;
+    private static final int STATE_KEY_BYTES = ModState.MAX_KEY_BYTES;
+    private static final int STATE_VALUE_BYTES = ModState.MAX_VALUE_BYTES;
     private static final int HOOK_ARGS = 255;
     private static final int HOOK_STRING_BYTES = 4096;
     private static final long EXACT_LONG = 1L << 53;
@@ -51,18 +72,35 @@ public final class ScriptRuntime {
     private ScriptRuntime() { }
 
     public static Program compile(String modId, byte[] source) throws IOException {
+        byte[] snapshot = source != null && source.length <= LuaSandbox.SOURCE_BYTES ? source.clone() : source;
+        return compile(modId, modId, snapshot, null);
+    }
+
+    static Program compile(LuaPack pack) throws IOException {
+        LuaPack.Manifest manifest = pack.manifest;
+        if (manifest == null) throw new IOException("Expected a compatible Lua manifest");
+        return compile(manifest.id, manifest.entry, pack.script(manifest.entry), pack);
+    }
+
+    private static Program compile(String modId, String name, byte[] source, LuaPack pack) throws IOException {
         if (!Names.isModId(modId)) throw new IOException("Invalid Lua mod id: " + modId);
         try {
             LuaSandbox sandbox = new LuaSandbox();
-            LuaFunction entry = sandbox.load(modId, source);
-            Declarations declarations = new Declarations(new LuaTitleMenu(modId, sandbox));
+            if (source == null || source.length > LuaSandbox.SOURCE_BYTES) {
+                throw new IOException("Lua source exceeds 256 KiB or is absent");
+            }
+            LuaFunction entry = sandbox.load(name, source);
+            Declarations declarations = new Declarations(modId, sandbox);
+            declarations.include = new Includes(sandbox, pack, name, source.length);
             sandbox.env.rawset("spd", declarations.library());
             try {
                 sandbox.run(entry, NONE, LuaSandbox.ENTRY_INSTRUCTIONS);
             } finally {
                 declarations.open = false;
+                declarations.include = null;
             }
             declarations.validateReferences();
+            if (pack != null) declarations.validateTalentIcons(pack);
             return new Program(modId, sandbox, declarations);
         } catch (IOException | CompileException | LuaError | RuntimeException e) {
             throw scriptError(modId, "entry", e);
@@ -80,6 +118,8 @@ public final class ScriptRuntime {
         private final Map<String, LuaFunction> hooks;
         private final Set<String> hookIds;
         private final LuaTitleMenu titleMenu;
+        private final List<LuaEvents.Subscription<?>> listeners;
+        private final LuaEvents.Callbacks callbacks;
 
         private Program(String modId, LuaSandbox sandbox, Declarations declarations) {
             this.modId = modId;
@@ -91,11 +131,14 @@ public final class ScriptRuntime {
             hooks = declarations.hooks;
             hookIds = Collections.unmodifiableSet(hooks.keySet());
             titleMenu = declarations.titleMenu;
+            listeners = declarations.listeners;
+            callbacks = declarations.callbacks;
         }
 
         public void register(ModContext context) {
             if (!context.id("lua").equals(modId + ":lua")) throw new IllegalArgumentException("Wrong ModContext for " + modId);
             for (Registration registration : registrations) registration.apply(context);
+            for (LuaEvents.Subscription<?> listener : listeners) listener.register(context, callbacks);
             registerTitleMenu(context.titleMenu());
         }
 
@@ -109,7 +152,12 @@ public final class ScriptRuntime {
             titleMenu.retire();
         }
 
-        /** Checks durable declarations, excluding damage, hook and title menu behavior. */
+        void retire() {
+            retireTitleMenu();
+            callbacks.retire();
+        }
+
+        /** Checks durable declarations, excluding gameplay callbacks, subscriptions and title edits. */
         public boolean sameRegistrations(Program other) {
             return other != null && modId.equals(other.modId) && registrations.equals(other.registrations);
         }
@@ -119,14 +167,28 @@ public final class ScriptRuntime {
             return resources;
         }
 
-        Map<String, byte[]> roomWeapons(LuaPack pack) throws IOException {
-            Map<String, byte[]> weapons = new LinkedHashMap<>();
+        void validateRoomItemBudget() throws IOException {
+            int count = 0;
             for (Registration registration : registrations) {
-                if (registration.operation == Operation.WEAPON) {
-                    weapons.put(modId + ':' + registration.text(0), pack.bytes(registration.text(2)));
+                if (registration.itemTexture() != null && ++count > LuaRoomPacks.MAX_ITEM_TEXTURES) {
+                    throw new IOException("Too many room item textures: " + modId);
                 }
             }
-            return weapons;
+        }
+
+        Map<String, byte[]> roomItems(LuaPack pack) throws IOException {
+            validateRoomItemBudget();
+            Map<String, byte[]> items = new LinkedHashMap<>();
+            for (Registration registration : registrations) {
+                String texture = registration.itemTexture();
+                if (texture != null) {
+                    String id = modId + ':' + registration.text(0);
+                    if (items.putIfAbsent(id, pack.bytes(texture)) != null) {
+                        throw new IOException("Duplicate room item texture: " + id);
+                    }
+                }
+            }
+            return items;
         }
 
         public boolean hasDamage(String kind, String localId) {
@@ -192,7 +254,7 @@ public final class ScriptRuntime {
         return table;
     }
 
-    private static Map<String, String> readState(LuaTable table) throws LuaError {
+    static Map<String, String> readState(LuaTable table) throws LuaError {
         Map<String, String> update = new LinkedHashMap<>();
         LuaValue key = NIL;
         for (;;) {
@@ -202,18 +264,17 @@ public final class ScriptRuntime {
             if (update.size() == STATE_ENTRIES) throw new LuaError("state exceeds " + STATE_ENTRIES + " entries");
             String name = LuaSandbox.utf8(key, STATE_KEY_BYTES, "state key");
             if (name.isEmpty()) throw new LuaError("state key cannot be empty");
-            LuaValue value = next.arg(2);
-            String text;
-            if (value instanceof LuaBoolean) {
-                text = Boolean.toString(value.toBoolean());
-            } else if (value instanceof LuaNumber && Double.isFinite(value.toDouble())) {
-                double number = value.toDouble();
-                text = isInteger(number, -EXACT_LONG, EXACT_LONG) ? Long.toString((long) number) : Double.toString(number);
-            } else {
-                text = LuaSandbox.utf8(value, STATE_VALUE_BYTES, "state value");
-            }
-            update.put(name, text);
+            update.put(name, scalar(next.arg(2)));
         }
+    }
+
+    static String scalar(LuaValue value) throws LuaError {
+        if (value instanceof LuaBoolean) return Boolean.toString(value.toBoolean());
+        if (value instanceof LuaNumber && Double.isFinite(value.toDouble())) {
+            double number = value.toDouble();
+            return isInteger(number, -EXACT_LONG, EXACT_LONG) ? Long.toString((long) number) : Double.toString(number);
+        }
+        return LuaSandbox.utf8(value, STATE_VALUE_BYTES, "state value");
     }
 
     private static LuaValue hookArgument(Object value) {
@@ -280,7 +341,16 @@ public final class ScriptRuntime {
 
     private enum Operation {
         WEAPON("weapon", 3), MOB("mob", 6), BUFF("buff", 3), WEAPON_DROP("weapon_drop", 2),
-        MOB_SPAWN("mob_spawn", 4), GRANT("grant", 1), MESSAGES("messages", 2), OVERLAY("overlay", 2);
+        MOB_SPAWN("mob_spawn", 4), GRANT("grant", 1), MESSAGES("messages", 2), OVERLAY("overlay", 2),
+        MISSILE("missile", 2), ARMOR("armor", 2), POTION("potion", 2), SCROLL("scroll", 2),
+        ARTIFACT("artifact", 2), WAND("wand", 2), RING("ring", 2), FOOD("food", 2),
+        RUNESTONE("runestone", 2), SPELL("spell", 2), TRINKET("trinket", 2), ITEM("item", 2),
+        RECIPE("recipe", 2), ENCHANTMENT("enchantment", 2), GLYPH("glyph", 2),
+        LOOT_ADD("loot_add", 3), SHOP_ADD("shop_add", 4),
+        HERO("hero", 2), TALENT("talent", 2), SUBCLASS("subclass", 2), ARMOR_ABILITY("armor_ability", 2),
+        FLOOR("floor", 2), ROOM("room", 2), TRAP("trap", 2), PLANT("plant", 2), BLOB("blob", 2),
+        NPC("npc", 2), MOB_LOOT("mob_loot", 3), CHALLENGE("challenge", 2), BADGE("badge", 2), ACTIVE_SKILL("active_skill", 2),
+        INJECT_TALENT("inject_talent", 3), REPLACE_TALENT("replace_talent", 3);
 
         final String name;
         final int arity;
@@ -291,25 +361,66 @@ public final class ScriptRuntime {
         }
     }
 
+    /** Each include executes in the calling VM, with the same globals and active budget. */
+    private static final class Includes {
+        final LuaSandbox sandbox;
+        final LuaPack pack;
+        final Set<String> active = new LinkedHashSet<>();
+        int remaining;
+
+        Includes(LuaSandbox sandbox, LuaPack pack, String entry, int initialBytes) {
+            this.sandbox = sandbox;
+            this.pack = pack;
+            active.add(entry);
+            remaining = LuaSandbox.SOURCE_BYTES - initialBytes;
+        }
+
+        Varargs run(LuaState state, String name) throws LuaError, UnwindThrowable {
+            if (pack == null) throw new LuaError("spd.include requires a Lua pack");
+            if (!active.add(name)) throw new LuaError("cyclic Lua include: " + name);
+            try {
+                byte[] source = pack.script(name);
+                if (source.length > remaining) throw new LuaError("total Lua source exceeds 256 KiB");
+                remaining -= source.length; // Repeated includes are charged again.
+                return Dispatch.invoke(state, sandbox.load(name, source), NONE);
+            } catch (IOException | CompileException e) {
+                throw new LuaError("include " + name + ": " + e.getMessage());
+            } catch (StackOverflowError e) {
+                throw new LuaError("include " + name + ": source nesting is too deep");
+            } finally {
+                active.remove(name);
+            }
+        }
+    }
+
     private static final class Declarations {
+        final String modId;
+        final LuaEvents.Callbacks callbacks;
+        final Set<String> itemIds = new LinkedHashSet<>();
         final List<Registration> registrations = new ArrayList<>();
         final Set<String> resources = new LinkedHashSet<>();
         final Map<String, Map<String, LuaFunction>> damage = new LinkedHashMap<>();
         final Map<String, LuaFunction> hooks = new LinkedHashMap<>();
         final Map<Operation, Set<String>> declaredIds = new LinkedHashMap<>();
         final LuaTitleMenu titleMenu;
+        final List<LuaEvents.Subscription<?>> listeners = new ArrayList<>();
+        Includes include;
         boolean open = true;
         int calls;
 
-        Declarations(LuaTitleMenu titleMenu) {
-            this.titleMenu = titleMenu;
+        Declarations(String modId, LuaSandbox sandbox) {
+            this.modId = modId;
+            titleMenu = new LuaTitleMenu(modId, sandbox);
+            callbacks = new LuaEvents.Callbacks(modId, sandbox);
         }
 
         LuaTable library() {
             LuaTable table = new LuaTable();
             for (Operation operation : Operation.values()) {
                 table.rawset(operation.name, RegisteredFunction.ofV(operation.name, (state, args) -> {
-                    checkCall(operation.name, args, operation.arity);
+                    int min = operation == Operation.WEAPON || operation == Operation.MOB || operation == Operation.BUFF ? 2 : operation.arity;
+                    int max = operation == Operation.GRANT ? 2 : operation.arity;
+                    checkCall(operation.name, args, min, max);
                     declare(operation, args);
                     return NONE;
                 }).create());
@@ -322,13 +433,28 @@ public final class ScriptRuntime {
                 bind(hooks, args, "hook");
                 return NONE;
             }).create());
+            table.rawset("on", RegisteredFunction.ofV("on", (state, args) -> {
+                checkCall("on", args, 2, 3);
+                listeners.add(LuaEvents.subscription(args));
+                return NONE;
+            }).create());
+            table.rawset("include", RegisteredFunction.ofS("include", (state, frame, args) -> {
+                checkCall("include", args, 1);
+                return include.run(state, path(args.first()));
+            }).create());
             table.rawset("title_menu", titleMenu.library(this::checkCall, resources));
             return table;
         }
 
         private void checkCall(String name, Varargs args, int arity) throws LuaError {
+            checkCall(name, args, arity, arity);
+        }
+
+        private void checkCall(String name, Varargs args, int min, int max) throws LuaError {
             if (!open) throw new LuaError("spd." + name + " is only allowed in the entry script");
-            if (args.count() != arity) throw new LuaError("spd." + name + " expects " + arity + " arguments");
+            if (args.count() < min || args.count() > max) {
+                throw new LuaError("spd." + name + " expects " + (min == max ? min : min + " to " + max) + " arguments");
+            }
             if (++calls > MAX_CALLS) throw new LuaError("too many spd declarations and callbacks");
         }
 
@@ -366,10 +492,56 @@ public final class ScriptRuntime {
                 add(operation, target, path);
                 return;
             }
+            if (operation == Operation.GRANT) {
+                String item = LuaSandbox.utf8(args.first(), 2 * MAX_ID_BYTES + 1, "grant item id");
+                if (item.indexOf(':') < 0) item = localId(args.first());
+                else if (!Names.isQualifiedId(item)) throw new LuaError("invalid grant item id: " + item);
+                ItemOptions opts = LuaHandles.itemOptions(args.arg(2));
+                boolean legacy = item.indexOf(':') < 0 && opts.quantity == 1 && opts.level == 0
+                        && opts.identified == null && opts.cursed == null && opts.quickslot == -1;
+                add(operation, item, opts.quantity, opts.level, opts.identified, opts.cursed, opts.quickslot, legacy);
+                return;
+            }
+            if (operation == Operation.LOOT_ADD || operation == Operation.SHOP_ADD) {
+                String item = itemReference(args.arg(2));
+                if (operation == Operation.LOOT_ADD) {
+                    String category = LuaSandbox.utf8(args.first(), 32, "loot category");
+                    add(operation, category, item, weight(args.arg(3)));
+                } else {
+                    int chapter = integer(args.first(), 1, 5, "shop chapter");
+                    float chance = LuaHandles.number(args.arg(3), 0, 1, "shop chance");
+                    int price = integer(args.arg(4), 0, 1_000_000, "shop price");
+                    add(operation, item, chapter, chance, price);
+                }
+                return;
+            }
+            if (operation == Operation.MOB_LOOT) {
+                add(operation, LuaItemFields.qualify(modId, args.first()), itemReference(args.arg(2)),
+                        LuaHandles.number(args.arg(3), 0, 1, "mob loot chance"));
+                return;
+            }
+            if (operation == Operation.INJECT_TALENT || operation == Operation.REPLACE_TALENT) {
+                String hero = LuaItemFields.qualify(modId, args.first());
+                String talent = LuaItemFields.qualify(modId, args.arg(3));
+                TalentEdit edit;
+                if (operation == Operation.INJECT_TALENT) {
+                    edit = new TalentEdit(hero, integer(args.arg(2), 1, 4, "talent tier"), null, talent);
+                    add(operation, edit.heroId, edit.tier, edit.talentId);
+                } else {
+                    edit = new TalentEdit(hero, 0, LuaItemFields.qualify(modId, args.arg(2)), talent);
+                    add(operation, edit.heroId, edit.replacedId, edit.talentId);
+                }
+                return;
+            }
 
             String id = localId(args.first());
             switch (operation) {
                 case WEAPON:
+                    if (args.count() == 2) {
+                        declareContent(operation, id, args.arg(2));
+                        break;
+                    }
+                    uniqueItem(id);
                     int tier = integer(args.arg(2), 1, 5, "weapon tier");
                     String texture = path(args.arg(3));
                     if (!texture.endsWith(".png")) throw new LuaError("weapon texture must end in .png");
@@ -378,6 +550,10 @@ public final class ScriptRuntime {
                     add(operation, id, tier, texture);
                     break;
                 case MOB:
+                    if (args.count() == 2) {
+                        declareContent(operation, id, args.arg(2));
+                        break;
+                    }
                     int health = integer(args.arg(2), 1, Integer.MAX_VALUE, "mob health");
                     int accuracy = integer(args.arg(3), 1, Integer.MAX_VALUE, "mob accuracy");
                     int defense = integer(args.arg(4), 0, Integer.MAX_VALUE, "mob defense");
@@ -387,6 +563,10 @@ public final class ScriptRuntime {
                     add(operation, id, health, accuracy, defense, minDamage, maxDamage);
                     break;
                 case BUFF:
+                    if (args.count() == 2) {
+                        declareContent(operation, id, args.arg(2));
+                        break;
+                    }
                     LuaValue seconds = args.arg(2);
                     float duration = (float) seconds.toDouble();
                     if (!(seconds instanceof LuaNumber) || !(duration > 0) || Float.isInfinite(duration)) {
@@ -406,12 +586,59 @@ public final class ScriptRuntime {
                     int last = integer(args.arg(3), first, 26, "last spawn depth");
                     add(operation, id, first, last, weight(args.arg(4)));
                     break;
-                case GRANT:
-                    add(operation, id);
+                default:
+                    declareContent(operation, id, args.arg(2));
+            }
+        }
+
+        private void declareContent(Operation operation, String id, LuaValue value) throws LuaError {
+            unique(operation, id);
+            LuaItemFields f = new LuaItemFields(modId, operation.name + ' ' + id, value, resources, callbacks);
+            Consumer<ModContext> register;
+            String itemTexture = null;
+            switch (operation) {
+                case MOB: register = LuaMobSpecs.parse(operation.name, id, f); break;
+                case BUFF: register = LuaBuffSpecs.parse(operation.name, id, f); break;
+                case NPC: register = LuaNpcSpecs.parse(id, f); break;
+                case CHALLENGE: case BADGE: register = LuaProgressSpecs.parse(operation.name, id, f); break;
+                case ACTIVE_SKILL: register = LuaActiveSkillSpecs.parse(operation.name, id, f); break;
+                case HERO: case TALENT: case SUBCLASS: case ARMOR_ABILITY:
+                    register = LuaHeroSpecs.parse(operation.name, id, f);
+                    break;
+                case FLOOR: case ROOM: case TRAP: case PLANT: case BLOB:
+                    if (operation == Operation.PLANT) uniqueItem(id);
+                    register = LuaLevelSpecs.parse(operation.name, id, f);
+                    break;
+                case RECIPE: case ENCHANTMENT: case GLYPH:
+                    register = LuaRecipeSpecs.parse(operation.name, id, f);
                     break;
                 default:
-                    throw new AssertionError(operation);
+                    uniqueItem(id);
+                    ItemSpec spec;
+                    switch (operation) {
+                        case POTION: case SCROLL: case FOOD: case RUNESTONE: case SPELL: case ITEM:
+                            spec = LuaConsumableSpecs.parse(operation.name, f);
+                            break;
+                        default:
+                            spec = LuaEquipmentSpecs.parse(operation.name, f);
+                    }
+                    register = context -> registerItem(context, id, spec);
+                    itemTexture = spec.texture;
             }
+            Map<String, Object> shape = f.finish();
+            if (operation == Operation.PLANT) itemTexture = (String) shape.get("seed_texture");
+            add(operation, id, new ContentDeclaration(shape, register, itemTexture));
+        }
+
+        private void uniqueItem(String id) throws LuaError {
+            if (!itemIds.add(id)) throw new LuaError("duplicate item: " + id);
+        }
+
+        private String itemReference(LuaValue value) throws LuaError {
+            String item = LuaSandbox.utf8(value, 2 * MAX_ID_BYTES + 1, "item id");
+            if (item.indexOf(':') < 0) return modId + ':' + localId(value);
+            if (!Names.isQualifiedId(item)) throw new LuaError("invalid item id: " + item);
+            return item;
         }
 
         private static int weight(LuaValue value) throws LuaError {
@@ -431,11 +658,26 @@ public final class ScriptRuntime {
 
         void validateReferences() throws LuaError {
             for (Registration r : registrations) {
-                if (r.operation == Operation.WEAPON_DROP || r.operation == Operation.GRANT) require(Operation.WEAPON, r.text(0));
+                if (r.operation == Operation.WEAPON_DROP) require(Operation.WEAPON, r.text(0));
+                if (r.operation == Operation.GRANT && r.text(0).indexOf(':') < 0 && !itemIds.contains(r.text(0))) {
+                    throw new LuaError("unknown weapon or item: " + r.text(0));
+                }
                 if (r.operation == Operation.MOB_SPAWN) require(Operation.MOB, r.text(0));
             }
             for (Operation kind : new Operation[]{Operation.WEAPON, Operation.MOB, Operation.BUFF}) {
                 for (String id : damage.get(kind.name).keySet()) require(kind, id);
+            }
+        }
+
+        void validateTalentIcons(LuaPack pack) throws IOException {
+            for (Registration registration : registrations) {
+                if (registration.operation != Operation.TALENT) continue;
+                String icon = (String) ((ContentDeclaration) registration.args[1]).shape.get("icon");
+                if (icon == null || icon.startsWith("vanilla:")) continue;
+                long size = LuaPack.pngSize(pack.bytes(icon), icon);
+                if (size >>> 32 != 16 || (int) size != 16) {
+                    throw new IOException("Talent icon must be 16x16: " + icon);
+                }
             }
         }
 
@@ -466,6 +708,43 @@ public final class ScriptRuntime {
                 || suffix.equals(".ogg") || suffix.equals(".mp3") || suffix.equals(".wav"));
     }
 
+    private static void registerItem(ModContext context, String id, ItemSpec spec) {
+        switch (spec.kind) {
+            case WEAPON: context.meleeWeapon(id, (WeaponSpec) spec); break;
+            case MISSILE: context.missileWeapon(id, (MissileSpec) spec); break;
+            case ARMOR: context.armor(id, (ArmorSpec) spec); break;
+            case POTION: context.potion(id, (PotionSpec) spec); break;
+            case SCROLL: context.scroll(id, (ScrollSpec) spec); break;
+            case ARTIFACT: context.artifact(id, (ArtifactSpec) spec); break;
+            case WAND: context.wand(id, (WandSpec) spec); break;
+            case RING: context.ring(id, (RingSpec) spec); break;
+            case FOOD: context.food(id, (FoodSpec) spec); break;
+            case RUNESTONE: context.runestone(id, (RunestoneSpec) spec); break;
+            case SPELL: context.spell(id, (SpellSpec) spec); break;
+            case TRINKET: context.trinket(id, (TrinketSpec) spec); break;
+            case ITEM: context.item(id, (CustomItemSpec) spec); break;
+            default: throw new AssertionError(spec.kind);
+        }
+    }
+
+    private static final class ContentDeclaration {
+        final Map<String, Object> shape;
+        final Consumer<ModContext> register;
+        final String itemTexture;
+
+        ContentDeclaration(Map<String, Object> shape, Consumer<ModContext> register, String itemTexture) {
+            this.shape = shape;
+            this.register = register;
+            this.itemTexture = itemTexture;
+        }
+
+        @Override public boolean equals(Object other) {
+            return other instanceof ContentDeclaration && shape.equals(((ContentDeclaration) other).shape);
+        }
+
+        @Override public int hashCode() { return shape.hashCode(); }
+    }
+
     private static final class Registration {
         final Operation operation;
         private final Object[] args;
@@ -475,6 +754,13 @@ public final class ScriptRuntime {
             this.args = args;
         }
 
+        String itemTexture() {
+            if (args.length > 1 && args[1] instanceof ContentDeclaration) {
+                return ((ContentDeclaration) args[1]).itemTexture;
+            }
+            return operation == Operation.WEAPON ? text(2) : null;
+        }
+
         String text(int i) { return (String) args[i]; }
 
         int number(int i) { return (Integer) args[i]; }
@@ -482,17 +768,39 @@ public final class ScriptRuntime {
         void apply(ModContext context) {
             String first = text(0);
             switch (operation) {
-                case WEAPON: context.meleeWeapon(first, number(1), text(2)); break;
-                case MOB: context.mob(first, number(1), number(2), number(3), number(4), number(5)); break;
-                case BUFF: context.buff(first, (Float) args[1], number(2)); break;
+                case WEAPON:
+                    if (args[1] instanceof ContentDeclaration) ((ContentDeclaration) args[1]).register.accept(context);
+                    else context.meleeWeapon(first, number(1), text(2));
+                    break;
+                case MOB:
+                    if (args[1] instanceof ContentDeclaration) ((ContentDeclaration) args[1]).register.accept(context);
+                    else context.mob(first, number(1), number(2), number(3), number(4), number(5));
+                    break;
+                case BUFF:
+                    if (args[1] instanceof ContentDeclaration) ((ContentDeclaration) args[1]).register.accept(context);
+                    else context.buff(first, (Float) args[1], number(2));
+                    break;
+                case MOB_LOOT: context.addMobLoot(first, text(1), (Float) args[2]); break;
                 case WEAPON_DROP: context.weaponDrop(first, number(1)); break;
                 case MOB_SPAWN: context.mobSpawn(first, number(1), number(2), number(3)); break;
                 case GRANT:
-                    String qualified = context.id(first);
-                    context.onHeroStart(grant -> grant.accept(qualified));
+                    String qualified = first.indexOf(':') < 0 ? context.id(first) : first;
+                    if ((Boolean) args[6]) context.onHeroStart(grant -> grant.accept(qualified));
+                    else {
+                        ItemOptions options = new ItemOptions(number(1), number(2), (Boolean) args[3], (Boolean) args[4], number(5));
+                        context.onHeroStart(grant -> {
+                            try { grant.accept(qualified, options); }
+                            catch (IllegalArgumentException e) { LuaMods.report("grant " + qualified, e); }
+                        });
+                    }
                     break;
                 case MESSAGES: context.messages(first, text(1)); break;
                 case OVERLAY: context.overlay(first, text(1)); break;
+                case LOOT_ADD: context.addLoot(first, text(1), number(2)); break;
+                case SHOP_ADD: context.addShopItem(number(1), first, (Float) args[2], number(3)); break;
+                case INJECT_TALENT: context.injectTalent(first, number(1), text(2)); break;
+                case REPLACE_TALENT: context.replaceTalent(first, text(1), text(2)); break;
+                default: ((ContentDeclaration) args[1]).register.accept(context); break;
             }
         }
 

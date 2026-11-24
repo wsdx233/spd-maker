@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Build :loader-pc:installServerDist before running this probe.
+# Covers fixed-seed floor generation, combat scaling and isolated n=3 reward rolls.
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 game=${1:-"$root/build/vanilla/spd-4.0.2.jar"}
