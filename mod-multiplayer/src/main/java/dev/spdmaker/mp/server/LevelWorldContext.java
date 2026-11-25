@@ -24,6 +24,7 @@ final class LevelWorldContext {
     final List<DungeonWorld.Player> members = new ArrayList<>();
     final Authority.Floor roster = new Authority.Floor(members);
     final Authority.ActorState actors;
+    final DungeonWorld.SightInputs sightInputs = new DungeonWorld.SightInputs();
     private final Authority.RandomState random;
     private final Authority.PathState pathfinder = new Authority.PathState();
     private final SparseArray<TargetedCell> targetedCells = new SparseArray<>();

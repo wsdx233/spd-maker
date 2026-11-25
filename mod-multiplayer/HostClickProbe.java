@@ -29,6 +29,7 @@ import dev.spdmaker.mp.server.RoomServer;
 import dev.spdmaker.mp.transport.NettyTransport;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.net.InetSocketAddress;
 import java.net.URI;
@@ -63,6 +64,7 @@ public final class HostClickProbe {
                 check(host.playing() && host.mirror() != null, "start did not return the initial native state in one tick");
                 walk(host, server);
                 automaticWalk(host, server);
+                slicedTurn(host, server);
 
                 int seat = host.playerId(), run = host.run(), cell = host.member().cell;
                 ((NettyTransport.Peer) field(RoomClient.class, "peer").get(host)).close();
@@ -85,6 +87,32 @@ public final class HostClickProbe {
         partyReconnect();
         System.out.println("PASS local host: fresh and buffered native clicks start motion with zero idle frames; admission, resume and TCP listener intact");
         System.out.println("PASS solo route: moving shaft and head reuse their mesh; rejected-cell flash draws and expires");
+    }
+
+    private static void slicedTurn(RoomClient host, RoomServer server) throws Exception {
+        Method tick = RoomServer.class.getDeclaredMethod("tick", int.class, long.class);
+        tick.setAccessible(true);
+        var hero = Dungeon.hero;
+        var level = Dungeon.level;
+        Wire.Snapshot before = host.snapshot();
+        MirrorState baseline = host.mirror();
+        int cell = host.member().cell;
+        host.action(Wire.Command.WAIT, 0);
+        int slices = 0;
+        do {
+            // An expired slice still completes one indivisible unit of work.
+            tick.invoke(server, baseline.revision, System.nanoTime() - 1);
+            host.tick();
+            check(Dungeon.hero == hero && Dungeon.level == level && !Authority.active(),
+                    "a suspended tick left room statics mounted");
+            if (server.localTurnPending()) {
+                check(host.snapshot() == before && host.mirror() == baseline, "a partial turn escaped to the host");
+            }
+            check(++slices < 128, "the sliced turn failed to make progress");
+        } while (server.localTurnPending());
+        check(slices > 1 && host.snapshot().revision == before.revision + 1 && host.snapshot().round > before.round
+                && host.member().cell == cell, "the sliced wait was lost or published twice");
+        System.out.printf("PASS host slices: settled one WAIT across %d slices without a partial publication%n", slices);
     }
 
     private static void partyReconnect() throws Exception {

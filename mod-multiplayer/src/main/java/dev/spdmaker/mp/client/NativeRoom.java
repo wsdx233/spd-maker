@@ -59,6 +59,7 @@ final class NativeRoom implements NativePlay.Controller {
     private boolean defeatLeader;
     private String defeatOfflineStatus;
     private NativeMirror.Frame presenting;
+    private boolean guestCommitted;
     private final IntFunction<Char> visibleActor = id -> presenting == null ? objects.actor(id) : presenting.actor(id);
     private Runnable bufferedInput;
     private int submittedRevision;
@@ -207,11 +208,12 @@ final class NativeRoom implements NativePlay.Controller {
         return !leaving && !appliedDefeat && appliedRun == client.run() && !Game.switchingScene();
     }
 
-    boolean partyPlaybackPending() { return presenting != null || applied != client.mirror(); }
+    boolean partyPlaybackPending() { return presenting != null || applied != client.mirror() || client.presentationPending(); }
 
     Event partyMotion(HeroSprite sprite) { return effects.motion(sprite); }
 
     @Override public void update(GameScene scene, NativePlay.SceneAccess access) {
+        guestCommitted = false;
         try {
             updatePlay(access);
         } finally {
@@ -220,7 +222,7 @@ final class NativeRoom implements NativePlay.Controller {
     }
 
     @Override public void finishUpdate(NativePlay.SceneAccess access) {
-        if (presenting == null || leaving || Game.switchingScene()) return;
+        if (presenting == null || guestCommitted || leaving || Game.switchingScene()) return;
         MirrorState landing = presenting.state, latest = client.mirror();
         // Commit a landed guest frame even if its next stride is already queued. Never
         // commit across a full baseline reset or floor switch, or start new cues at TAIL.
@@ -339,10 +341,12 @@ final class NativeRoom implements NativePlay.Controller {
                         effects.update(visibleActor, presenting != null);
                     }
                     if (presenting == null) break;
+                    // A guest can receive several turns at once. Keep starting available
+                    // motion without stacking multiple full scene reconciliations in one paint.
                     int backlog = client.visualBacklog();
                     float rate = 1f + Math.min(.5f, .08f * Math.max(0, backlog - 2));
                     effects.replay(presenting, access, rate);
-                    if (!effects.canCommit(presenting)) break; // Native tweens advance later in this frame.
+                    if (guestCommitted || !effects.canCommit(presenting)) break;
                     commitPresented(access);
                     if (applied == latest) break;
                     next = client.nextVisualMirror(applied);
@@ -361,6 +365,7 @@ final class NativeRoom implements NativePlay.Controller {
         effects.syncVaultLocks(objects.vaultLocks());
         applied = presenting.state;
         presenting = null;
+        guestCommitted = !client.local();
         NativePlay.refreshTargeting();
     }
 
@@ -374,7 +379,7 @@ final class NativeRoom implements NativePlay.Controller {
     }
 
     private void syncHudContents() {
-        boolean mirrorCurrent = applied == client.mirror() && presenting == null;
+        boolean mirrorCurrent = applied == client.mirror() && presenting == null && !client.presentationPending();
         syncInputReady();
         if (appliedDefeat) {
             syncDefeatWindow();
@@ -581,7 +586,7 @@ final class NativeRoom implements NativePlay.Controller {
         Wire.Snapshot view = client.snapshot();
         return !leaving && !Game.switchingScene() && view != null && applied != null && applied == client.mirror()
                 && appliedRun == client.run() && view.depth == applied.depth && view.branch == applied.branch
-                && presenting == null && client.deciding() && client.prompt() == null
+                && presenting == null && !client.presentationPending() && client.deciding() && client.prompt() == null
                 && (submittedRevision != view.revision || System.nanoTime() - submittedAt >= 200_000_000L);
     }
 

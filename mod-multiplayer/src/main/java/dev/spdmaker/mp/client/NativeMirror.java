@@ -665,15 +665,21 @@ final class NativeMirror {
 
     private Snapshot snapshot(MirrorState state) throws IOException {
         if (validated != null && validated.state == state) return validated;
+        if (state.prepared != null) return validated = state.prepared;
         long start = FrameTrace.begin();
         try {
-            Snapshot candidate = new Snapshot(state, validated);
-            validated = candidate; // All parts, budgets and cross-part constraints passed.
-            return candidate;
-        } catch (JSONException failure) {
-            throw new IOException("Invalid native room snapshot", failure);
+            return validated = prepare(state, validated);
         } finally {
             FrameTrace.end(FrameTrace.Phase.MIRROR_FRAME, start);
+        }
+    }
+
+    /** Detached validation only: no object restoration, scene work or upload. */
+    static Snapshot prepare(MirrorState state, Snapshot previous) throws IOException {
+        try {
+            return new Snapshot(state, previous);
+        } catch (JSONException failure) {
+            throw new IOException("Invalid native room snapshot", failure);
         }
     }
 
@@ -691,7 +697,7 @@ final class NativeMirror {
         MirrorBundles scope() { return new MirrorBundles(approval); }
     }
 
-    private static final class Snapshot {
+    static final class Snapshot {
         final MirrorState state;
         final MapData map;
         final Part<MapMetadata> metadata;
@@ -742,6 +748,8 @@ final class NativeMirror {
                 throw invalid("duplicate seat actor ID");
             }
         }
+
+        int cells() { return map.cells; }
 
         private <T> Part<T> part(int id, Part<T> retained, PartReader<T> reader) throws IOException, JSONException {
             if (retained == null) {
@@ -1689,7 +1697,7 @@ final class NativeMirror {
                 }
             } else if (blob == null) blob = Reflection.newInstance(record.type);
             if (blob == null) throw invalid("could not create native blob");
-            blob.cur = record.density;
+            blob.cur = record.density.clone(); // The validated record can also be read by the receive lane.
             blob.volume = record.volume;
             blob.area.setEmpty();
             LevelFeatures.restoreBlob(level, blob);

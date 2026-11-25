@@ -50,6 +50,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.function.IntConsumer;
 import java.util.stream.Collectors;
@@ -73,7 +74,7 @@ final class RoomItemArtProbe {
         BufferedImage blade = new BufferedImage(7, 11, BufferedImage.TYPE_INT_ARGB);
         blade.setRGB(3, 5, 0xFFFF0055);
         check(ImageIO.write(blade, "png", pack.resolve("blade.png").toFile()), "could not write fixture PNG");
-        LuaMods.load(pack.getParent().toFile(), true, false, id -> false);
+        LuaMods.load(pack.getParent().toFile(), true, false, id -> false, Map.of(), List.of(), Map.of());
     }
 
     static void run() throws Exception {

@@ -119,9 +119,15 @@ final class RemoteOutbox {
             if (job == null) return false;
         }
         try {
-            send(job.link, job.first);
-            if (job.mirror != null && active(job.link)) send(job.link, job.mirror.packet());
-            if (job.prompt != null) send(job.link, job.prompt);
+            if (!active(job.link)) return true;
+            // Don't send a new decision token and leave the guest waiting on compression
+            // for the movement or prompt that belongs to it.
+            byte[] first = Wire.encode(job.first);
+            byte[] mirror = job.mirror == null ? null : Wire.encode(job.mirror.packet());
+            byte[] prompt = job.prompt == null ? null : Wire.encode(job.prompt);
+            send(job.link, first);
+            if (mirror != null) send(job.link, mirror);
+            if (prompt != null) send(job.link, prompt);
         } catch (IOException | RuntimeException | LinkageError e) {
             // Never continue the chain after a failed encode/send. Other peers retain their order.
             retire(job.link);
@@ -135,9 +141,7 @@ final class RemoteOutbox {
 
     private boolean active(Link link) { return !cancelled && !link.retired; }
 
-    private void send(Link link, Wire.Packet packet) throws IOException {
-        if (!active(link)) return;
-        byte[] payload = Wire.encode(packet);
+    private void send(Link link, byte[] payload) {
         if (active(link)) link.peer.send(payload);
     }
 

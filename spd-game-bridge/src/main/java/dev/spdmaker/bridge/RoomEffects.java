@@ -889,6 +889,14 @@ public final class RoomEffects {
 
     /** Decode the full section before replay; malformed data cannot partially produce effects. */
     public static List<Event> decode(byte[] data, int cells) throws IOException {
+        List<Event> events = decodeWire(data, cells);
+        if (!events.isEmpty()) events.removeIf(e -> e.kind == Kind.SOUND
+                && !RoomAudio.valid(e.text, e.first, e.second, Float.intBitsToFloat(e.value), e.delay));
+        return events;
+    }
+
+    /** Detached decode; asset lookup belongs to the render lane when a sound is played. */
+    public static List<Event> decodeWire(byte[] data, int cells) throws IOException {
         if (data == null) return Collections.emptyList();
         if (data.length < 2 || data.length > MAX_BYTES) throw malformed();
         try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(data))) {
@@ -909,7 +917,6 @@ public final class RoomEffects {
                 ItemAppearance reveal = kind == Kind.PICKUP && (icon & PICKUP_REVEAL) != 0 ? readAppearance(in) : null;
                 Event e = new Event(kind, actor, from, to, value, icon, first, second, text, delay, reveal);
                 if (!valid(e, cells)) throw malformed();
-                if (kind == Kind.SOUND && !RoomAudio.valid(e.text, first, second, Float.intBitsToFloat(value), delay)) continue;
                 events.add(e);
             }
             if (in.read() != -1) throw malformed();

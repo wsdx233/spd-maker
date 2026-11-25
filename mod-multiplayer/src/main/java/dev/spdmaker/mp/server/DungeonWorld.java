@@ -325,7 +325,6 @@ public final class DungeonWorld implements AutoCloseable {
     private final Map<Integer, String> rejectedActions = new LinkedHashMap<>();
     private int nextPrompt;
     private Authority.ActorAccess scheduler;
-    private final SightInputs sightInputs = new SightInputs();
     private LevelWorldContext activeFloor;
     private final ArrayDeque<String> notices = new ArrayDeque<>();
     private boolean closed;
@@ -1176,41 +1175,64 @@ public final class DungeonWorld implements AutoCloseable {
 
     /** Group votes authorize one party transfer; split floors resolve only their own occupants. */
     public void resolve(LevelWorldContext floor, Map<Integer, Wire.Action> actions, boolean combatRound) {
-        resolve(floor, actions, combatRound, false, System.nanoTime());
+        advance(new Resolution(floor, actions, combatRound, false, System.nanoTime()), 0);
     }
 
-    /** A peaceful window can retain its tokens only if this resolution didn't enter combat. */
-    boolean resolve(LevelWorldContext floor, Map<Integer, Wire.Action> actions, boolean combatRound, boolean checkCombat, long now) {
-        if (closed || finished()) return false;
+    /** A turn may be paused between complete actors, never with any authority scope mounted. */
+    static final class Resolution {
+        final LevelWorldContext floor;
+        final Map<Integer, Wire.Action> actions;
+        final boolean combatRound, checkCombat;
+        final long now;
+        final List<Player> pending = new ArrayList<>(), forced = new ArrayList<>(), advanced = new ArrayList<>();
+        boolean initialized, advancingForced, enteredCombat;
+        int iterations;
+
+        Resolution(LevelWorldContext floor, Map<Integer, Wire.Action> actions, boolean combatRound,
+                   boolean checkCombat, long now) {
+            this.floor = floor;
+            this.actions = actions;
+            this.combatRound = combatRound;
+            this.checkCombat = checkCombat;
+            this.now = now;
+        }
+    }
+
+    boolean advance(Resolution turn, long deadline) {
+        if (closed || !turn.initialized && finished()) return true;
         long start = FrameTrace.begin();
-        try (Authority.Scope world = authority.enter(); Authority.Scope mounted = mount(floor)) {
-            resolveMounted(floor, actions, combatRound, now);
-            return checkCombat && !finished() && inCombat();
+        try (Authority.Scope world = authority.enter(); Authority.Scope mounted = mount(turn.floor)) {
+            if (!resolveMounted(turn, deadline)) return false;
+            turn.enteredCombat = turn.checkCombat && !finished() && inCombat();
+            return true;
         } finally {
             FrameTrace.end(FrameTrace.Phase.HOST_RESOLVE, start);
         }
     }
 
-    private void resolveMounted(LevelWorldContext floor, Map<Integer, Wire.Action> actions, boolean combatRound, long now) {
+    private boolean resolveMounted(Resolution turn, long deadline) {
+        LevelWorldContext floor = turn.floor;
+        Map<Integer, Wire.Action> actions = turn.actions;
+        List<Player> pending = turn.pending, forced = turn.forced, advanced = turn.advanced;
         try (Authority.Scope travel = authority.travelWith(this::requestTravel);
              Authority.Scope transit = authority.transitWith(this::requestTransit);
              Authority.Scope escape = RoomVault.captureEscape(this::requestVaultEscape)) {
-            List<Player> pending = new ArrayList<>();
-            List<Player> forced = new ArrayList<>();
-            for (Player player : floorMembers()) {
-                if (!player.alive()) continue;
-                if (incapacitated(player) && online.test(player.seat.id)) forced.add(player);
-                else if (actions.get(player.seat.id) != null) pending.add(player);
+            if (!turn.initialized) {
+                for (Player player : floorMembers()) {
+                    if (!player.alive()) continue;
+                    if (incapacitated(player) && online.test(player.seat.id)) forced.add(player);
+                    else if (actions.get(player.seat.id) != null) pending.add(player);
+                }
+                if (mode == Wire.Mode.GROUP && (queueGroupTravel(pending, actions, turn.combatRound, Wire.Command.DESCEND)
+                        || queueGroupTravel(pending, actions, turn.combatRound, Wire.Command.ASCEND))) return true;
+                if (pending.isEmpty() && forced.isEmpty()) return true;
+                turn.initialized = true;
+                turn.advancingForced = pending.isEmpty();
+                for (Player player : pending) {
+                    if (access(player.hero).authorityTime() < Actor.now()) player.hero.timeToNow();
+                }
             }
-            if (mode == Wire.Mode.GROUP && (queueGroupTravel(pending, actions, combatRound, Wire.Command.DESCEND)
-                    || queueGroupTravel(pending, actions, combatRound, Wire.Command.ASCEND))) return;
-            if (pending.isEmpty() && forced.isEmpty()) return;
-            boolean advancingForced = pending.isEmpty();
-            List<Player> advanced = new ArrayList<>(pending.size() + forced.size());
-            for (Player player : pending) {
-                if (access(player.hero).authorityTime() < Actor.now()) player.hero.timeToNow();
-            }
-            for (int iterations = 0; iterations < MAX_ACTS_PER_RESOLUTION; iterations++) {
+            for (;;) {
                 pending.removeIf(player -> !player.alive());
                 forced.removeIf(player -> !player.alive() || !incapacitated(player));
                 if (firstLiving() == null) break;
@@ -1227,9 +1249,9 @@ public final class DungeonWorld implements AutoCloseable {
                     for (Player player : advanced) {
                         if (player.alive()) horizon = Math.min(horizon, access(player.hero).authorityTime());
                     }
-                    if (!Float.isFinite(horizon) && !(advancingForced && advanced.isEmpty() && !forced.isEmpty())) break;
+                    if (!Float.isFinite(horizon) && !(turn.advancingForced && advanced.isEmpty() && !forced.isEmpty())) break;
                 }
-                if (advancingForced) {
+                if (turn.advancingForced) {
                     for (Player player : forced) {
                         if (access(player.hero).authorityTime() < Actor.now()) player.hero.timeToNow();
                         if (access(player.hero).authorityTime() < horizon
@@ -1245,7 +1267,7 @@ public final class DungeonWorld implements AutoCloseable {
                     nextPlayer = null;
                 }
                 if (next == null) break;
-                if (iterations == MAX_ACTS_PER_RESOLUTION - 1) {
+                if (++turn.iterations == MAX_ACTS_PER_RESOLUTION) {
                     throw new IllegalStateException("Actor timeline did not settle on " + floor.depth + ":" + floor.branch
                             + ": " + next.getClass().getName() + " #" + next.id()
                             + " at " + access(next).authorityTime() + " (now " + Actor.now() + ", horizon " + horizon + ")");
@@ -1255,11 +1277,11 @@ public final class DungeonWorld implements AutoCloseable {
                     forced.remove(nextPlayer);
                     // A preceding mob/buff can change control even after a packet was accepted.
                     if (incapacitated(nextPlayer) ? forcedTurn(nextPlayer)
-                            : submittedTurn(nextPlayer, actions.get(nextPlayer.seat.id), now)) {
+                            : submittedTurn(nextPlayer, actions.get(nextPlayer.seat.id), turn.now)) {
                         FrameTrace.add(FrameTrace.Value.TURNS, 1);
                         advanced.add(nextPlayer);
                         // Opening a selector or declining a prompt does not advance sleeping allies.
-                        advancingForced = true;
+                        turn.advancingForced = true;
                     }
                 } else {
                     long start = FrameTrace.begin();
@@ -1274,6 +1296,7 @@ public final class DungeonWorld implements AutoCloseable {
                 refreshVisionIfNeeded(floor, nextPlayer != null);
                 updateNotices();
                 if (partyTravel.containsKey(floor) || vaultEscapes.containsKey(floor)) break;
+                if (deadline != 0 && System.nanoTime() - deadline >= 0) return false;
             }
             // Update native sight before publishing the next decision, so a discovery returns
             // control instead of submitting a step that would only be interrupted on execution.
@@ -1296,6 +1319,7 @@ public final class DungeonWorld implements AutoCloseable {
             }
             publishGifts();
             updateNotices();
+            return true;
         }
     }
 
@@ -2339,7 +2363,7 @@ public final class DungeonWorld implements AutoCloseable {
     /** Exact, reusable inputs to vanilla Level.updateFieldOfView. A mob moving on an
      * ordinary floor doesn't affect hero sight. Under mind vision or linked ally sight,
      * those same moves (and births, deaths and hidden mimics) must be observed at once. */
-    private final class SightInputs {
+    static final class SightInputs {
         private Level lastLevel;
         private int[] terrain, values = new int[32];
         private boolean[] blocking, discoverable;
@@ -2352,7 +2376,7 @@ public final class DungeonWorld implements AutoCloseable {
             values[used++] = value;
         }
 
-        boolean changed(LevelWorldContext floor) {
+        boolean changed(LevelWorldContext floor, Authority authority) {
             Level level = floor.level;
             dirty = lastLevel != level;
             used = 0;
@@ -2494,7 +2518,7 @@ public final class DungeonWorld implements AutoCloseable {
     private void refreshVisionMounted(LevelWorldContext floor, boolean forced) {
         // Sample even when forced, so subsequent automatic actors compare with the
         // floor we actually observed, including arrivals, revivals and talent upgrades.
-        if (!sightInputs.changed(floor) && !forced) {
+        if (!floor.sightInputs.changed(floor, authority) && !forced) {
             // Preserve native exploration side effects without raycasting: new drops
             // become seen and e.g. Foresight can map tiles outside the shared FOV.
             for (Heap heap : floor.level.heaps.values()) {

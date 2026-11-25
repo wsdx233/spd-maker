@@ -2178,7 +2178,7 @@ public final class LateFloorProbe implements ModInitializer {
                 System.out.printf("Loaded fixture: %d carried entries, %d stationary traps/piles%n",
                         host.snapshot.inventory.size(), level.traps.size);
                 Field stepDeadline = field(field(DungeonWorld.Player.class, "automatic").getType(), "nextStepAt");
-                Method publish = RoomServer.class.getDeclaredMethod("publish", long.class);
+                Method publish = RoomServer.class.getDeclaredMethod("publish", long.class, long.class);
                 publish.setAccessible(true);
                 long[] finalStride = new long[1];
                 HostFrameProbe.run(world.mirror(HERO).delta(null, host.mirror.revision, 0).packet(), step -> {
@@ -2200,7 +2200,7 @@ public final class LateFloorProbe implements ModInitializer {
                         advanceCadence(server, deadline);
                         check(player().hero.pos == pickup && (level.heaps.get(pickup) == null) == (step == HostFrameProbe.PICKUP),
                                 "pickup and approach did not occur on consecutive beats");
-                        publish.invoke(server, deadline);
+                        publish.invoke(server, deadline, 0L);
                         awaitCadenceOutbox(server);
                     } else {
                         if (step == HostFrameProbe.FEATURE) {
@@ -2464,9 +2464,9 @@ public final class LateFloorProbe implements ModInitializer {
         }
 
         private static void advanceCadence(RoomServer server, long now) throws Exception {
-            Method method = RoomServer.class.getDeclaredMethod("advanceWindows", long.class, int.class);
+            Method method = RoomServer.class.getDeclaredMethod("advanceWindows", long.class, int.class, long.class);
             method.setAccessible(true);
-            method.invoke(server, now, -1);
+            method.invoke(server, now, -1, 0L);
         }
 
         private static final class CadencePeer implements NettyTransport.Peer {

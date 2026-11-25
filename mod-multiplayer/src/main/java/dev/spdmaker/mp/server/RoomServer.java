@@ -33,6 +33,8 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
     private static final long PING_COOLDOWN = TimeUnit.MILLISECONDS.toNanos(100);
     private static final long MARK_COOLDOWN = TimeUnit.MILLISECONDS.toNanos(700);
     private static final long ERROR_LINGER = TimeUnit.SECONDS.toNanos(1);
+    // Soft limit: finish an indivisible actor, transition or seat projection before yielding.
+    private static final long HOST_SLICE = TimeUnit.MILLISECONDS.toNanos(5);
 
     private final String version;
     private final Long fixedSeed;
@@ -44,6 +46,9 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
     private final Map<NettyTransport.Peer, Connection> peers = new LinkedHashMap<>();
     private final Map<Integer, Player> players = new LinkedHashMap<>();
     private final Map<LevelWorldContext, Window> windows = new LinkedHashMap<>();
+    private final WindowPass windowPass = new WindowPass();
+    private PublicationPass publicationPass;
+    private boolean publishPending;
     private NettyTransport.Endpoint endpoint;
     private LocalConnection local;
     private DungeonWorld world;
@@ -136,8 +141,14 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         tick(-1);
     }
 
+    public boolean localTurnPending() { return windowPass.remaining != null || publishPending || publicationPass != null; }
+
     /** Local GameScene supplies its fully presented mirror revision, or 0 while replaying. */
     public void tick(int localPresentedRevision) {
+        tick(localPresentedRevision, localPresentedRevision >= 0 ? System.nanoTime() + HOST_SLICE : 0);
+    }
+
+    private void tick(int localPresentedRevision, long deadline) {
         if (closed) return;
         if (owner == null) owner = Thread.currentThread();
         checkOwner();
@@ -145,23 +156,28 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         // that root across the choice. Ordinary ticks borrow lazily from validation
         // through publication; callbacks suspend the loan before leaving this owner.
         try (Authority.Scope batch = world == null || defeated ? null : world.batch()) {
-            long inboxStart = FrameTrace.begin();
-            try {
-                for (int i = 0; i < 64; i++) {
-                    Inbound event = inbox.poll();
-                    if (event == null) break;
-                    dispatch(event, System.nanoTime());
-                }
-            } finally {
-                FrameTrace.end(FrameTrace.Phase.HOST_INBOX, inboxStart);
+            if (publishPending || publicationPass != null) {
+                publishTick(deadline);
+                return;
             }
-            long now = System.nanoTime();
-            expire(now);
+            if (windowPass.remaining == null) {
+                long inboxStart = FrameTrace.begin();
+                try {
+                    for (int i = 0; i < 64; i++) {
+                        Inbound event = inbox.poll();
+                        if (event == null) break;
+                        dispatch(event, System.nanoTime());
+                    }
+                } finally {
+                    FrameTrace.end(FrameTrace.Phase.HOST_INBOX, inboxStart);
+                }
+                expire(System.nanoTime());
+            }
             if (world != null) {
-                if (!world.defeated()) {
+                if (windowPass.remaining != null || !world.defeated()) {
                     long windowsStart = FrameTrace.begin();
                     try {
-                        advanceWindows(now, localPresentedRevision);
+                        if (!advanceWindows(System.nanoTime(), localPresentedRevision, deadline)) return;
                     } finally {
                         FrameTrace.end(FrameTrace.Phase.HOST_WINDOWS, windowsStart);
                     }
@@ -179,12 +195,8 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
                 }
             }
             if (dirty) {
-                long publishStart = FrameTrace.begin();
-                try {
-                    publish(System.nanoTime());
-                } finally {
-                    FrameTrace.end(FrameTrace.Phase.HOST_PUBLISH, publishStart);
-                }
+                if (world != null && sliceSpent(deadline)) publishPending = true;
+                else publishTick(deadline);
             }
         } catch (RuntimeException | LinkageError e) {
             failure = "The room stopped due to a game error";
@@ -195,6 +207,20 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
             } finally {
                 close(true);
             }
+        }
+    }
+
+    private static boolean sliceSpent(long deadline) {
+        return deadline != 0 && System.nanoTime() - deadline >= 0;
+    }
+
+    private void publishTick(long deadline) {
+        long start = FrameTrace.begin();
+        try {
+            publishPending = false;
+            publish(System.nanoTime(), deadline);
+        } finally {
+            FrameTrace.end(FrameTrace.Phase.HOST_PUBLISH, start);
         }
     }
 
@@ -548,68 +574,38 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         }
     }
 
-    private void advanceWindows(long now, int localPresentedRevision) {
-        syncWindows(now);
-        boolean resolved = false;
-        for (Iterator<Map.Entry<LevelWorldContext, Window>> it = windows.entrySet().iterator(); it.hasNext();) {
-            Map.Entry<LevelWorldContext, Window> entry = it.next();
-            LevelWorldContext floor = entry.getKey();
-            Window window = entry.getValue();
-            boolean capable = false;
-            for (Player player : players.values()) {
-                if (!onlineHero(player) || world.currentFloor(player.id) != floor) continue;
-                if (world.incapacitated(player.id)) {
-                    if (window.actions.remove(player.id) != null) dirty = true;
-                    window.autoWaited.remove(player.id);
-                    if (world.promptId(player.id) != 0) {
-                        world.clearPrompt(player.id);
-                        worldChanged();
-                    }
-                    stopAutomaticAction(player);
-                } else {
-                    capable = true;
-                }
-            }
-            if (window.combat || window.actions.isEmpty()) {
-                window.collectiveTravel = false;
-            } else if (dirty || resolved || window.travelVersion != worldVersion) {
-                // Classifying a native stair click mounts its floor. Don't repeat that each
-                // frame while waiting for the same vote on an unchanged dungeon.
-                window.collectiveTravel = requiresCollectiveTravel(window);
-                window.travelVersion = worldVersion;
-            }
-            boolean shared = window.combat || window.collectiveTravel;
-            // Combat continuations submit one decision at a time, but never vote for group travel.
-            if (window.collectiveTravel) {
-                window.actions.entrySet().removeIf(action -> world.isAutomaticStep(action.getKey(), action.getValue()));
-            } else {
-                queueAutomaticSteps(floor, window, now, localPresentedRevision);
-            }
-            boolean ready = allReady(floor, window, shared, now);
-            boolean forced = floor.forcedTurnDue(now, !capable && hasOnlineHero(floor));
-            if (!ready && !forced) continue;
-
-            for (int id : window.actions.keySet()) {
-                Player player = players.get(id);
-                // A lock follows the player and is spent only when that player's decision settles.
-                if (player.waitRounds > 0) player.waitRounds--;
-            }
-            boolean reset = forced || shared || !window.waiting.isEmpty();
-            boolean enteredCombat = world.resolve(floor, window.actions, window.combat, !reset, now);
-            resolved = true;
+    private boolean advanceWindows(long now, int localPresentedRevision, long deadline) {
+        WindowPass pass = windowPass;
+        if (pass.remaining == null) {
+            syncWindows(now);
+            if (windows.isEmpty()) return true;
+            pass.remaining = windows.entrySet().iterator();
+            pass.now = now;
+            pass.localPresentedRevision = localPresentedRevision;
+            pass.resolved = false;
+        }
+        // Don't admit mutations or publish a partial round between actor slices. A split
+        // arrival still happens only after all floors selected by this pass have resolved.
+        while (pass.turn != null || pass.remaining.hasNext()) {
+            if (pass.turn == null && !prepareWindow(pass.remaining.next(), pass)) continue;
+            if (!world.advance(pass.turn, deadline)) return false;
+            pass.resolved = true;
             if (world.defeated()) break;
-            if (forced) floor.forcedTurnSettled(System.nanoTime());
-            if (reset || enteredCombat) {
-                it.remove();
+            if (pass.forced) pass.turn.floor.forcedTurnSettled(System.nanoTime());
+            if (pass.reset || pass.turn.enteredCombat) {
+                pass.remaining.remove();
             } else {
                 // Ordinary peaceful actions do not invalidate a teammate's in-flight click.
-                for (int id : window.actions.keySet()) window.tokens.put(id, ++nextRound);
-                window.actions.clear();
-                window.clockStarted = false;
+                for (int id : pass.window.actions.keySet()) pass.window.tokens.put(id, ++nextRound);
+                pass.window.actions.clear();
+                pass.window.clockStarted = false;
             }
+            pass.turn = null;
+            if (pass.remaining.hasNext() && sliceSpent(deadline)) return false;
         }
+        pass.clear();
         if (tickingSnapshot && now - nextSnapshot >= 0) dirty = true;
-        if (resolved) {
+        if (pass.resolved) {
             if (!world.defeated()) world.finishTransitions();
             long settled = System.nanoTime();
             for (Map.Entry<LevelWorldContext, Window> entry : windows.entrySet()) {
@@ -628,6 +624,54 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
             }
             worldChanged(); // Includes migrations, arrivals and prompts settled after all floors.
         }
+        return true;
+    }
+
+    private boolean prepareWindow(Map.Entry<LevelWorldContext, Window> entry, WindowPass pass) {
+        LevelWorldContext floor = entry.getKey();
+        Window window = entry.getValue();
+        long now = pass.now;
+        boolean capable = false;
+        for (Player player : players.values()) {
+            if (!onlineHero(player) || world.currentFloor(player.id) != floor) continue;
+            if (world.incapacitated(player.id)) {
+                if (window.actions.remove(player.id) != null) dirty = true;
+                window.autoWaited.remove(player.id);
+                if (world.promptId(player.id) != 0) {
+                    world.clearPrompt(player.id);
+                    worldChanged();
+                }
+                stopAutomaticAction(player);
+            } else {
+                capable = true;
+            }
+        }
+        if (window.combat || window.actions.isEmpty()) {
+            window.collectiveTravel = false;
+        } else if (dirty || pass.resolved || window.travelVersion != worldVersion) {
+            // A native stair click only needs reclassification when the dungeon changes.
+            window.collectiveTravel = requiresCollectiveTravel(window);
+            window.travelVersion = worldVersion;
+        }
+        boolean shared = window.combat || window.collectiveTravel;
+        if (window.collectiveTravel) {
+            window.actions.entrySet().removeIf(action -> world.isAutomaticStep(action.getKey(), action.getValue()));
+        } else {
+            queueAutomaticSteps(floor, window, now, pass.localPresentedRevision);
+        }
+        boolean ready = allReady(floor, window, shared, now);
+        boolean forced = floor.forcedTurnDue(now, !capable && hasOnlineHero(floor));
+        if (!ready && !forced) return false;
+
+        for (int id : window.actions.keySet()) {
+            Player player = players.get(id);
+            if (player.waitRounds > 0) player.waitRounds--;
+        }
+        pass.window = window;
+        pass.forced = forced;
+        pass.reset = forced || shared || !window.waiting.isEmpty();
+        pass.turn = new DungeonWorld.Resolution(floor, window.actions, window.combat, !pass.reset, now);
+        return true;
     }
 
     private boolean requiresCollectiveTravel(Window window) {
@@ -762,7 +806,27 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         }
     }
 
-    private void publish(long now) {
+    private void publish(long now, long sliceDeadline) {
+        if (publicationPass == null) beginPublication(now);
+        PublicationPass pass = publicationPass;
+        if (pass == null) return;
+        // Capture one stable revision for all seats before any transport callback.
+        while (pass.projected < pass.count) {
+            Connection connection = pass.seats[pass.projected++];
+            connection.publication = project(pass, connection);
+            if (sliceSpent(sliceDeadline)) return;
+        }
+        while (pass.sent < pass.count) {
+            Connection connection = pass.seats[pass.sent++];
+            DungeonWorld.Publication view = connection.publication;
+            connection.publication = null;
+            if (sendState(connection)) publish(connection, view, pass.sequence);
+            if (pass.sent < pass.count && sliceSpent(sliceDeadline)) return;
+        }
+        publicationPass = null;
+    }
+
+    private void beginPublication(long now) {
         int sequence = ++revision;
         dirty = false;
         tickingSnapshot = false;
@@ -773,12 +837,10 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         if (roomState == null || roomState.phase != phase || roomState.run != run || roomState.leaderId != leader.id) {
             roomState = new Wire.RoomState(phase, run, leader.id);
         }
-        for (Player player : players.values()) {
-            if (online(player) && player.connection.state != roomState && send(player.connection, roomState)) {
-                player.connection.state = roomState;
-            }
-        }
         if (world == null) {
+            for (Player player : players.values()) {
+                if (online(player)) sendState(player.connection);
+            }
             List<Wire.Entity> entities = new ArrayList<>(Wire.MAX_PLAYERS);
             List<Wire.Member> members = new ArrayList<>(Wire.MAX_PLAYERS);
             for (Player member : players.values()) {
@@ -795,45 +857,44 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
                     new byte[0], entities, Collections.emptyList(), 0, new byte[0], members));
             return;
         }
-        Map<Integer, Wire.Decision> decisions = new LinkedHashMap<>();
-        Map<Integer, Integer> waitRounds = new LinkedHashMap<>();
+        PublicationPass pass = new PublicationPass(sequence, now);
         for (Player player : players.values()) {
             Wire.Decision decision = decisionFor(player, windows.get(world.currentFloor(player.id)));
-            decisions.put(player.id, decision);
+            pass.decisions.put(player.id, decision);
             if (decision != Wire.Decision.OFFLINE && decision != Wire.Decision.DOWN && player.waitRounds > 0) {
-                waitRounds.put(player.id, player.waitRounds);
+                pass.waitRounds.put(player.id, player.waitRounds);
+            }
+            if (online(player)) pass.seats[pass.count++] = player.connection;
+        }
+        publicationPass = pass;
+    }
+
+    private boolean sendState(Connection connection) {
+        if (connection.state == roomState) return true;
+        if (!send(connection, roomState)) return false;
+        connection.state = roomState;
+        return true;
+    }
+
+    private DungeonWorld.Publication project(PublicationPass pass, Connection connection) {
+        Player player = connection.player;
+        Window window = windows.get(world.currentFloor(player.id));
+        boolean combat = window != null && window.combat;
+        Wire.Decision decision = pass.decisions.get(player.id);
+        int left = 0;
+        if (window != null && (decision == Wire.Decision.THINKING || decision == Wire.Decision.WAIT_ME)) {
+            long deadline = deadline(window, player);
+            if (deadline != Long.MAX_VALUE) {
+                long nanos = Math.max(0L, deadline - pass.now);
+                left = (int) TimeUnit.NANOSECONDS.toMillis(nanos + 999_999L);
+                if (left > 0) tickingSnapshot = true;
             }
         }
-        for (Player player : players.values()) {
-            if (!online(player)) continue;
-            Window window = windows.get(world.currentFloor(player.id));
-            boolean combat = window != null && window.combat;
-            Wire.Decision decision = decisions.get(player.id);
-            int left = 0;
-            if (window != null && (decision == Wire.Decision.THINKING || decision == Wire.Decision.WAIT_ME)) {
-                long deadline = deadline(window, player);
-                if (deadline != Long.MAX_VALUE) {
-                    long nanos = Math.max(0L, deadline - now);
-                    left = (int) TimeUnit.NANOSECONDS.toMillis(nanos + 999_999L);
-                    if (left > 0) tickingSnapshot = true;
-                }
-            }
-            Connection connection = player.connection;
-            boolean capture = connection.mirror == null || connection.mirrorWorldVersion != worldVersion;
-            // Snapshot assigns item IDs before mirror capture in the same authority mount.
-            // The world also captures if this seat has effects to drain (even at the same version).
-            connection.publication = world.publication(player.id, sequence, window == null ? 0 : window.token(player.id),
-                    combat, left, decisions, waitRounds, window == null ? Collections.emptyMap() : window.actions,
-                    capture, connection.promptId, connection.snapshot);
-        }
-        // Finish all seat/floor projections before handing any of them to a transport.
-        for (Player player : players.values()) {
-            if (!online(player)) continue;
-            Connection connection = player.connection;
-            DungeonWorld.Publication view = connection.publication;
-            connection.publication = null;
-            publish(connection, view, sequence);
-        }
+        boolean capture = connection.mirror == null || connection.mirrorWorldVersion != worldVersion;
+        // Snapshot assigns item IDs before mirror capture in the same authority mount.
+        return world.publication(player.id, pass.sequence, window == null ? 0 : window.token(player.id),
+                combat, left, pass.decisions, pass.waitRounds, window == null ? Collections.emptyMap() : window.actions,
+                capture, connection.promptId, connection.snapshot);
     }
 
     private void publish(Connection connection, DungeonWorld.Publication view, int sequence) {
@@ -951,8 +1012,40 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
             peers.clear();
             players.clear();
             windows.clear();
+            windowPass.clear();
+            publicationPass = null;
+            publishPending = false;
             packs.clear();
             world = null;
+        }
+    }
+
+    private static final class PublicationPass {
+        final int sequence;
+        final long now;
+        final Map<Integer, Wire.Decision> decisions = new LinkedHashMap<>();
+        final Map<Integer, Integer> waitRounds = new LinkedHashMap<>();
+        final Connection[] seats = new Connection[Wire.MAX_PLAYERS];
+        int count, projected, sent;
+
+        PublicationPass(int sequence, long now) {
+            this.sequence = sequence;
+            this.now = now;
+        }
+    }
+
+    private static final class WindowPass {
+        Iterator<Map.Entry<LevelWorldContext, Window>> remaining;
+        long now;
+        int localPresentedRevision;
+        boolean resolved, forced, reset;
+        Window window;
+        DungeonWorld.Resolution turn;
+
+        void clear() {
+            remaining = null;
+            window = null;
+            turn = null;
         }
     }
 

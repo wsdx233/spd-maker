@@ -29,6 +29,11 @@ public final class RoomStepTweener extends PosTweener {
         super(sprite, to, interval);
     }
 
+    @Override protected void updateValues(float progress) {
+        visual.x = start.x + (end.x - start.x) * progress;
+        visual.y = start.y + (end.y - start.y) * progress;
+    }
+
     @Override public void update() {
         if (elapsed < 0f) {
             super.update(); // Preserve the native stop(false) notification.

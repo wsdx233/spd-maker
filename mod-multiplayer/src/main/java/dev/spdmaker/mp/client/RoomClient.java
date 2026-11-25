@@ -145,6 +145,10 @@ public final class RoomClient implements AutoCloseable {
     URI endpoint() { return uri; }
     int sharedLuaCount() { return packIds.size() - (packIds.contains(LuaRoomPacks.WEAPON_TEXTURES) ? 1 : 0); }
     boolean local() { return localServer != null; }
+    boolean presentationPending() {
+        return local() ? localServer.localTurnPending() : attempt != null
+                && attempt.decodingMirrorRevision > (mirror == null ? 0 : mirror.revision);
+    }
     boolean stopped() { return stopped; }
     long messageSequence() { return messageSequence; }
     public List<Wire.Message> messages() {
@@ -198,11 +202,16 @@ public final class RoomClient implements AutoCloseable {
                             FrameTrace.end(FrameTrace.Phase.MIRROR_INGEST, start);
                         }
                     }
+                } else if (event.kind == Event.REMOTE_MIRROR) {
+                    if (event.peer != peer) throw new IOException("Unexpected mirror peer");
+                    MirrorState next = (MirrorState) event.data;
+                    checkMirror(next.revision, next.depth, next.branch);
+                    acceptMirror(next, next.baselineRevision == next.revision ? 0 : next.baselineRevision);
+                    deadline = now + RoomRules.IDLE_NANOS;
+                } else if (event.kind == Event.INVALID) {
+                    throw new IOException("Invalid room packet", (Throwable) event.data);
                 } else {
-                    long start = FrameTrace.begin();
-                    Wire.Packet packet = Wire.decode((byte[]) event.data);
-                    if (packet instanceof Wire.Mirror) FrameTrace.end(FrameTrace.Phase.MIRROR_INGEST, start);
-                    accept(packet, now);
+                    accept(event.kind == Event.DATA ? Wire.decode((byte[]) event.data) : (Wire.Packet) event.data, now);
                 }
             }
             if (attempt == null) return;
@@ -275,15 +284,6 @@ public final class RoomClient implements AutoCloseable {
                 }
                 joined = true;
                 disconnectedAt = 0;
-            } else if (packet instanceof Wire.Mirror && joined) {
-                long start = FrameTrace.begin();
-                try {
-                    Wire.Mirror frame = (Wire.Mirror) packet;
-                    checkMirror(frame.revision, frame.depth, frame.branch);
-                    acceptMirror(MirrorState.apply(mirror, frame), frame.baseRevision);
-                } finally {
-                    FrameTrace.end(FrameTrace.Phase.MIRROR_INGEST, start);
-                }
             } else if (packet instanceof Wire.Prompt && joined && !inLobby()) {
                 Wire.Prompt next = (Wire.Prompt) packet;
                 prompt = !playing() || next.id == 0 ? null : next;
@@ -465,11 +465,14 @@ public final class RoomClient implements AutoCloseable {
     }
 
     private void connect(long now) {
-        Attempt opening = new Attempt();
+        Attempt opening = new Attempt(local());
         attempt = opening;
         deadline = now + RoomRules.PACK_DEADLINE_NANOS;
         if (local()) opening.connect(uri, localServer);
-        else background("spd-room-connect", () -> opening.connect(uri, null));
+        else {
+            opening.decoder.start();
+            background("spd-room-connect", () -> opening.connect(uri, null));
+        }
     }
 
     private void offline(long now, String cause) {
@@ -536,6 +539,7 @@ public final class RoomClient implements AutoCloseable {
 
     private static final class Event {
         static final int OPEN = 0, CLOSED = 1, DATA = 2, LOCAL_SNAPSHOT = 3, LOCAL_MIRROR = 4;
+        static final int PACKET = 5, REMOTE_MIRROR = 6, INVALID = 7;
         final int kind;
         final NettyTransport.Peer peer;
         final Object data;
@@ -547,10 +551,58 @@ public final class RoomClient implements AutoCloseable {
     }
 
     private static final class Attempt implements RoomServer.LocalListener {
-        final ArrayBlockingQueue<Event> events = new ArrayBlockingQueue<>(24);
+        // Raw network frames may burst. Backpressure stays here, never on the render thread.
+        final ArrayBlockingQueue<Event> events;
+        private final ArrayBlockingQueue<Event> raw;
+        private final Thread decoder;
         volatile Exception failure;
+        volatile int decodingMirrorRevision;
         private volatile boolean cancelled;
         private NettyTransport.Endpoint endpoint;
+
+        Attempt(boolean local) {
+            events = new ArrayBlockingQueue<>(local ? 24 : 8);
+            raw = local ? null : new ArrayBlockingQueue<>(24);
+            decoder = local ? null : new Thread(this::decode, "spd-room-decode");
+            if (decoder != null) decoder.setDaemon(true);
+        }
+
+        private void decode() {
+            MirrorState baseline = null;
+            Wire.RoomState state = null;
+            try {
+                while (!cancelled) {
+                    Event event = raw.take();
+                    if (event.kind != Event.DATA) {
+                        events.put(event);
+                        if (event.kind == Event.CLOSED) return;
+                        continue;
+                    }
+                    try {
+                        Wire.Packet packet = Wire.decode((byte[]) event.data);
+                        if (packet instanceof Wire.Mirror) {
+                            Wire.Mirror frame = (Wire.Mirror) packet;
+                            decodingMirrorRevision = frame.revision;
+                            baseline = MirrorState.prepareRemote(baseline, frame);
+                            events.put(new Event(Event.REMOTE_MIRROR, event.peer, baseline));
+                        } else {
+                            if (packet instanceof Wire.RoomState) {
+                                Wire.RoomState next = (Wire.RoomState) packet;
+                                if (state == null || state.run != next.run
+                                        || next.phase == Wire.Phase.LOBBY && state.phase != next.phase) baseline = null;
+                                state = next;
+                            }
+                            events.put(new Event(Event.PACKET, event.peer, packet));
+                        }
+                    } catch (IOException | RuntimeException | LinkageError e) {
+                        events.put(new Event(Event.INVALID, event.peer, e));
+                        return;
+                    }
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
 
         void connect(URI uri, RoomServer localServer) {
             try {
@@ -567,6 +619,10 @@ public final class RoomClient implements AutoCloseable {
 
         synchronized void close() {
             cancelled = true;
+            if (decoder != null) {
+                decoder.interrupt();
+                raw.clear();
+            }
             if (endpoint != null) endpoint.close();
             events.clear();
         }
@@ -586,7 +642,7 @@ public final class RoomClient implements AutoCloseable {
 
         private boolean enqueue(NettyTransport.Peer peer, int kind, Object payload) {
             if (cancelled) return false;
-            if (events.offer(new Event(kind, peer, payload))) return !cancelled;
+            if ((raw == null ? events : raw).offer(new Event(kind, peer, payload))) return !cancelled;
             failure = new IOException("Room inbox overflow"); // The close event may not fit either.
             peer.close();
             return false;

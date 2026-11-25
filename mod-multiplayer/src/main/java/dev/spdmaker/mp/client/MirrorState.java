@@ -25,6 +25,8 @@ final class MirrorState {
     // Indexed by segment ID minus one: owned binary/remote bytes or immutable local JSON.
     private final Object[] sections;
     private final List<EffectFrame> history;
+    // Set by the receive lane before handing a remote state to the render lane.
+    NativeMirror.Snapshot prepared;
 
     private MirrorState(int revision, int depth, int branch, int baselineRevision, Object[] sections,
                         byte[] effects, List<EffectFrame> history) {
@@ -57,6 +59,15 @@ final class MirrorState {
             remaining -= segment.uncompressedLength;
         }
         return apply(current, frame.revision, frame.baseRevision, frame.depth, frame.branch, replacements);
+    }
+
+    static MirrorState prepareRemote(MirrorState current, Wire.Mirror frame) throws IOException {
+        MirrorState next = apply(current, frame);
+        next.prepared = NativeMirror.prepare(next, current == null ? null : current.prepared);
+        if (next.effects != null) {
+            next.history.get(next.history.size() - 1).decoded = RoomEffects.decodeWire(next.effects, next.prepared.cells());
+        }
+        return next;
     }
 
     static MirrorState applyLocal(MirrorState current, LocalMirror frame) throws IOException {
@@ -125,27 +136,32 @@ final class MirrorState {
         throw new IOException("Invalid native room section type");
     }
 
-    Iterable<byte[]> effectsAfter(int consumedRevision) {
+    Iterable<EffectFrame> effectsAfter(int consumedRevision) {
         if (history.isEmpty() || history.get(history.size() - 1).revision <= consumedRevision) {
             return Collections.emptyList();
         }
         long now = System.nanoTime();
-        List<byte[]> batches = new ArrayList<>(history.size());
+        List<EffectFrame> batches = new ArrayList<>(history.size());
         for (EffectFrame frame : history) {
-            if (frame.revision > consumedRevision && now - frame.received < EFFECT_TTL) batches.add(frame.bytes);
+            if (frame.revision > consumedRevision && now - frame.received < EFFECT_TTL) batches.add(frame);
         }
         return batches;
     }
 
-    private static final class EffectFrame {
+    static final class EffectFrame {
         final int revision;
         final long received;
         final byte[] bytes;
+        List<RoomEffects.Event> decoded;
 
         EffectFrame(int revision, long received, byte[] bytes) {
             this.revision = revision;
             this.received = received;
             this.bytes = bytes;
+        }
+
+        List<RoomEffects.Event> cues(int cells) throws IOException {
+            return decoded != null ? decoded : RoomEffects.decodeWire(bytes, cells);
         }
     }
 

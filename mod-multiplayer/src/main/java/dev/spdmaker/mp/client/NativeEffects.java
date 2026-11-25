@@ -113,8 +113,8 @@ final class NativeEffects {
         int previous = consumedRevision;
         consumedRevision = state.revision;
         if (!NativePlay.active() || level == null || state.depth != Dungeon.depth || state.branch != Dungeon.branch) return;
-        for (byte[] section : state.effectsAfter(previous)) {
-            for (Event event : RoomEffects.decode(section, level.length())) {
+        for (MirrorState.EffectFrame section : state.effectsAfter(previous)) {
+            for (Event event : section.cues(level.length())) {
                 if (events.size() == MAX_REPLAY) events.removeFirst();
                 events.addLast(event);
             }
