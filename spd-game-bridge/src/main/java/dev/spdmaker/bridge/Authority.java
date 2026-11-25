@@ -11,6 +11,7 @@ import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Mob;
 import com.shatteredpixel.shatteredpixeldungeon.items.Heap;
 import com.shatteredpixel.shatteredpixeldungeon.levels.Level;
 import com.shatteredpixel.shatteredpixeldungeon.journal.Notes;
+import com.shatteredpixel.shatteredpixeldungeon.mechanics.ShadowCaster;
 import com.shatteredpixel.shatteredpixeldungeon.sprites.CharSprite;
 import com.shatteredpixel.shatteredpixeldungeon.sprites.GooSprite;
 import com.shatteredpixel.shatteredpixeldungeon.sprites.ItemSprite;
@@ -44,6 +45,7 @@ public final class Authority {
     private final Scope leaveRoot = this::exit;
     private final Scope leaveBatch = this::endBatch;
     private final RoomEffects effects = new RoomEffects();
+    private final RoomShadow shadow = new RoomShadow();
     private final ModDataComponent dungeonModData = new ModDataComponent();
     private final Iterable<? extends Member> members;
     private final int partySize;
@@ -459,6 +461,23 @@ public final class Authority {
         finally { notesExchange = null; }
     }
     public static Scope routeMember(Member member) { return CURRENT.get().route(member); }
+
+    public static void castSight(Level level, int x, int y, int width, boolean[] visible, boolean[] blocking, int radius) {
+        Authority authority = CURRENT.get();
+        if (authority == null || authority.floor == null || level != Dungeon.level) {
+            ShadowCaster.castShadow(x, y, width, visible, blocking, radius);
+            return;
+        }
+        long start = FrameTrace.begin();
+        try {
+            boolean hit = false;
+            if (blocking == level.losBlocking) hit = authority.shadow.cast(x, y, width, visible, blocking, radius);
+            else ShadowCaster.castShadow(x, y, width, visible, blocking, radius);
+            if (start != 0) FrameTrace.add(hit ? FrameTrace.Value.SHADOW_CACHE_HITS : FrameTrace.Value.SHADOW_CASTS, 1);
+        } finally {
+            FrameTrace.end(FrameTrace.Phase.HOST_SHADOWCAST, start);
+        }
+    }
 
     public static boolean[] noVisualFov(int length) {
         Authority authority = CURRENT.get();

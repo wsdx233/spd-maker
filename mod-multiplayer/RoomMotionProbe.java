@@ -41,6 +41,7 @@ final class RoomMotionProbe {
     static void run() throws Exception {
         Wire.Mirror[] frames = new Wire.Mirror[6];
         Wire.Mirror[][] crowds = new Wire.Mirror[4][];
+        Wire.Mirror[] handoff;
         int start, door, grass, dark, lit, stash, casualtyCell, heroId, ratId, ratHp, heroHp, guardId, casualtyId;
         int allyId, allyFrom, allyTo;
         try (DungeonWorld world = new DungeonWorld(List.of(new DungeonWorld.Seat(1, "Walker", 0),
@@ -107,6 +108,7 @@ final class RoomMotionProbe {
                 heroHp = hero.HP;
                 Rat rat = rat(level, dark);
                 Rat guard = rat(level, stash);
+                guard.state = guard.SLEEPING;
                 Rat casualty = rat(level, casualtyCell);
                 guardId = guard.id();
                 casualtyId = casualty.id();
@@ -116,13 +118,16 @@ final class RoomMotionProbe {
                 RoomEffects room = Authority.effects();
                 room.drain(walker);
                 WorldMirror first = capture(walker, remembered, statics);
-                frames[0] = first.packet(null, 1, 0);
+                frames[0] = first.delta(null, 1, 0).packet();
 
                 hero.sprite.move(start, door);
                 hero.move(door);
                 if (level.map[door] != Terrain.OPEN_DOOR) throw new AssertionError("native step did not open the door");
                 setSight(walker, start, door - width, door, grass, stash, casualtyCell);
                 statics.observe(walker, level); // End of the movement act, before the same-round attacks.
+                guard.notice();
+                guard.state = guard.HUNTING;
+                guard.sprite.hideAlert(); // A later mob turn can share this publication.
                 guard.HP--;
                 RoomEffects.health(guard);
                 RoomEffects.death(casualty);
@@ -135,7 +140,7 @@ final class RoomMotionProbe {
                 hero.HP--;
                 RoomEffects.health(hero);
                 WorldMirror opened = capture(walker, remembered, statics);
-                frames[1] = opened.packet(first, 2, 1);
+                frames[1] = opened.delta(first, 2, 1).packet();
                 JSONObject reveal = section(frames[1], MirrorSections.ENTITIES).getJSONObject("reveal");
                 if (recordAt(reveal, "heaps", stash) == null || recordAt(reveal, "plants", stash) == null
                         || recordAt(reveal, "traps", stash) == null || recordAt(reveal, "heaps", casualtyCell) != null) {
@@ -162,7 +167,7 @@ final class RoomMotionProbe {
                 level.traps.remove(stash);
                 Level.set(stash, Terrain.EMPTY);
                 WorldMirror rounded = capture(walker, remembered, statics);
-                frames[2] = rounded.packet(opened, 3, 2);
+                frames[2] = rounded.delta(opened, 3, 2).packet();
                 assertGoldMemory(frames[2], casualtyCell, 7);
 
                 rat.sprite.move(dark, lit);
@@ -172,13 +177,13 @@ final class RoomMotionProbe {
                 rat.HP--;
                 RoomEffects.health(rat);
                 WorldMirror arrival = capture(walker, remembered, statics);
-                frames[3] = arrival.packet(rounded, 4, 3);
+                frames[3] = arrival.delta(rounded, 4, 3).packet();
 
                 rat.sprite.jump(lit, dark, 2f, .1f, null);
                 rat.move(dark);
                 setSight(walker, grass);
                 WorldMirror departed = capture(walker, remembered, statics);
-                frames[4] = departed.packet(arrival, 5, 4);
+                frames[4] = departed.delta(arrival, 5, 4).packet();
 
                 Heap allyDiscovery = new Heap();
                 allyDiscovery.pos = allyTo;
@@ -188,20 +193,21 @@ final class RoomMotionProbe {
                 ally.pos = allyTo;
                 setSight(walker, grass, allyTo);
                 statics.observe(walker, level);
-                frames[5] = capture(walker, remembered, statics).packet(departed, 6, 5);
+                frames[5] = capture(walker, remembered, statics).delta(departed, 6, 5).packet();
                 checkStaticMutations(walker, remembered, statics, allyTo);
                 for (int i = 0; i < crowds.length; i++) {
                     boolean repeat = i == 3;
-                    crowds[i] = crowd(walker, repeat ? 1 : i + 1, repeat);
+                    crowds[i] = crowd(walker, repeat ? 1 : i + 1, repeat, false);
                 }
+                handoff = crowd(walker, 1, false, true);
             }
         }
         NativeMotionProbe.run(frames, start, door, grass, dark, lit, stash, casualtyCell, heroId, ratId, ratHp, heroHp,
-                guardId, casualtyId, allyId, allyFrom, allyTo, crowds);
+                guardId, casualtyId, allyId, allyFrom, allyTo, crowds, handoff);
         checkSplitPublications();
     }
 
-    private static Wire.Mirror[] crowd(DungeonWorld.Player walker, int enemies, boolean repeat) throws Exception {
+    private static Wire.Mirror[] crowd(DungeonWorld.Player walker, int enemies, boolean repeat, boolean handoff) throws Exception {
         Level level = Dungeon.level;
         for (Mob mob : List.copyOf(level.mobs)) Actor.remove(mob);
         level.mobs.clear();
@@ -245,7 +251,7 @@ final class RoomMotionProbe {
             rat.sprite.hideAlert(); // Mob.act updates its notice icon before calling moveSprite
             int from = rat.pos;
             rat.move(from + 1);
-            if (repeat) rat.sprite.jump(from, rat.pos, 2f, .15f, null);
+            if (repeat || handoff) rat.sprite.jump(from, rat.pos, 2f, handoff ? .25f : .15f, null);
             else rat.sprite.move(from, rat.pos);
         }
         if (repeat) {
@@ -261,7 +267,15 @@ final class RoomMotionProbe {
             RoomEffects.health(hero);
         }
         WorldMirror after = capture(walker, remembered, statics);
-        return new Wire.Mirror[]{before.packet(null, 1, 0), after.packet(before, 2, 1)};
+        if (handoff) {
+            hero.sprite.move(grass, pool);
+            hero.move(pool);
+            rats[0].HP--;
+            RoomEffects.health(rats[0]);
+            WorldMirror next = capture(walker, remembered, statics);
+            return new Wire.Mirror[]{before.delta(null, 1, 0).packet(), after.delta(before, 2, 1).packet(), next.delta(after, 3, 2).packet()};
+        }
+        return new Wire.Mirror[]{before.delta(null, 1, 0).packet(), after.delta(before, 2, 1).packet()};
     }
 
     // Use real travel and per-seat fog here, not two hand-created Statics. The same
@@ -317,8 +331,8 @@ final class RoomMotionProbe {
                 if (Authority.active()) throw new AssertionError("idle batch mounted the room");
                 for (int seat : new int[]{1, 2, 1}) {
                     DungeonWorld.Publication view = world.publication(seat, 1, 1, false, 0,
-                            Map.of(), Map.of(), Map.of(), true, 0);
-                    Wire.Mirror packet = view.mirror.packet(null, 1, 0);
+                            Map.of(), Map.of(), Map.of(), true, 0, null);
+                    Wire.Mirror packet = view.mirror.delta(null, 1, 0).packet();
                     if (packet.depth != world.currentFloor(seat).depth) throw new AssertionError("published the wrong floor");
                     assertGoldMemory(packet, cell, 10 * seat);
                     if (seat == 2) {
@@ -367,8 +381,9 @@ final class RoomMotionProbe {
         if (reusable == null || cache.get(unchanged.pos) != reusable) {
             throw new AssertionError("unchanged vanilla plant record was rebuilt");
         }
-        assertFeatures(changed.packet(before, 2, 1), cell, 3, false);
-        assertFeatures(before.packet(null, 1, 0), cell, 2, true); // Published baselines are immutable.
+        WorldMirror.Delta baseline = before.delta(null, 1, 0);
+        assertFeatures(changed.delta(before, 2, 1).packet(), cell, 3, false);
+        assertFeatures(baseline.packet(), cell, 2, true); // Published baselines are immutable.
 
         plant.image = 4;
         trap.active = true;
@@ -379,9 +394,9 @@ final class RoomMotionProbe {
         plant.image = 5;
         trap.visible = false;
         WorldMirror gray = capture(walker, remembered, statics);
-        assertFeatures(gray.packet(changed, 3, 2), cell, 4, true);
+        assertFeatures(gray.delta(changed, 3, 2).packet(), cell, 4, true);
         setSight(walker, cell, unchanged.pos);
-        JSONObject seen = section(capture(walker, remembered, statics).packet(gray, 4, 3), MirrorSections.FEATURES);
+        JSONObject seen = section(capture(walker, remembered, statics).delta(gray, 4, 3).packet(), MirrorSections.FEATURES);
         JSONObject refreshed = recordAt(seen, "plants", cell);
         if (refreshed == null || refreshed.getInt(MirrorMapArt.FRAME) != 5 || recordAt(seen, "traps", cell) != null) {
             throw new AssertionError("regaining sight did not refresh the plant and forget the hidden trap");

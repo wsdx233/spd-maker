@@ -2,8 +2,8 @@ package dev.spdmaker.lua;
 
 import dev.spdmaker.api.Names;
 import dev.spdmaker.api.ResourceSource;
+import dev.spdmaker.api.runtime.ModDependencies;
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStreamReader;
@@ -12,9 +12,11 @@ import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Arrays;
 import java.util.Enumeration;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -22,34 +24,35 @@ import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
-import java.util.zip.ZipInputStream;
-import java.util.zip.ZipOutputStream;
 import org.json.JSONException;
 import org.json.JSONObject;
 
 /** Bounded, immutable snapshot. The VM never sees a File or a ZIP handle. */
 final class LuaPack implements ResourceSource {
     static final String MANIFEST = "spd.mod.json";
-    private static final int MAX_FILES = 256;
-    private static final int MAX_DEPTH = 8;
-    private static final int MAX_BYTES = 8 * 1024 * 1024;
-    private static final int MAX_TEXT = 64 * 1024;
-    private static final int MAX_PNG_PIXELS = 4 * 1024 * 1024;
+    static final int MAX_FILES = 4096;
+    private static final int MAX_DEPTH = 32;
+    static final int MAX_BYTES = 128 * 1024 * 1024;
+    private static final int MAX_TEXT = 8 * 1024 * 1024;
+    private static final long MAX_PNG_PIXELS = 64L * 1024 * 1024;
 
     final Manifest manifest;
     private final Map<String, byte[]> files;
 
     private LuaPack(Builder builder, String platform) throws IOException {
-        files = builder.files;
+        files = Collections.unmodifiableMap(builder.files);
         manifest = Manifest.read(files.get(MANIFEST), platform);
+    }
+
+    static LuaPack installed(File file, String platform) throws IOException {
+        return file.isDirectory() ? directory(file, platform) : archive(file, platform);
     }
 
     static LuaPack directory(File root, String platform) throws IOException {
         Builder builder = new Builder();
-        walk(root, "", 0, (file, relative) -> {
+        walk(root, "", 0, "pc".equals(platform), new HashSet<>(), (file, relative) -> {
             try (InputStream input = new FileInputStream(file)) {
                 builder.add(relative, file.length(), input);
             }
@@ -58,7 +61,7 @@ final class LuaPack implements ResourceSource {
     }
 
     static LuaPack archive(File archive, String platform) throws IOException {
-        if (archive.length() > MAX_BYTES) throw new IOException("Lua archive exceeds 8 MiB");
+        if (archive.length() > MAX_BYTES) throw new IOException("Lua archive exceeds 128 MiB");
         Builder builder = new Builder();
         try (ZipFile zip = new ZipFile(archive)) {
             int entries = 0;
@@ -66,8 +69,9 @@ final class LuaPack implements ResourceSource {
                 ZipEntry entry = it.nextElement();
                 if (++entries > 2 * MAX_FILES) throw new IOException("Too many entries in Lua archive");
                 String name = entry.getName();
+                checkPath(entry.isDirectory() ? name.substring(0, name.length() - 1) : name);
+                if (hidden(name) || code(name)) continue;
                 if (entry.isDirectory()) {
-                    checkPath(name.substring(0, name.length() - 1));
                     continue;
                 }
                 try (InputStream input = zip.getInputStream(entry)) {
@@ -78,52 +82,11 @@ final class LuaPack implements ResourceSource {
         return new LuaPack(builder, platform);
     }
 
-    // Room archives use STORED entries with known sizes. No extraction, compression bombs,
-    // platform-specific destination paths, or ambiguity between local/central directory names.
-    static LuaPack roomArchive(byte[] bytes) throws IOException {
-        if (bytes.length == 0 || bytes.length > MAX_BYTES) throw new IOException("Invalid room archive size");
-        Builder builder = new Builder();
-        try (ZipInputStream input = new ZipInputStream(new ByteArrayInputStream(bytes))) {
-            ZipEntry entry;
-            while ((entry = input.getNextEntry()) != null) {
-                if (entry.isDirectory() || entry.getMethod() != ZipEntry.STORED) {
-                    throw new IOException("Unsupported room archive entry");
-                }
-                builder.add(entry.getName(), entry.getSize(), input);
-            }
-        }
-        return new LuaPack(builder, "universal");
-    }
 
-    byte[] roomArchive() throws IOException {
-        // Reserve both ZIP headers and the end record before allocating. No comments or ZIP64.
-        int bound = 22;
-        for (Map.Entry<String, byte[]> file : files.entrySet()) {
-            bound += 130 + 2 * file.getKey().getBytes(StandardCharsets.UTF_8).length + file.getValue().length;
-        }
-        if (bound > MAX_BYTES) throw new IOException("Room archive exceeds 8 MiB: " + manifest.id);
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream(bound);
-        CRC32 crc = new CRC32();
-        try (ZipOutputStream output = new ZipOutputStream(bytes)) {
-            for (Map.Entry<String, byte[]> file : new TreeMap<>(files).entrySet()) {
-                byte[] body = file.getValue();
-                ZipEntry entry = new ZipEntry(file.getKey());
-                entry.setMethod(ZipEntry.STORED);
-                entry.setSize(body.length);
-                crc.reset();
-                crc.update(body);
-                entry.setCrc(crc.getValue());
-                output.putNextEntry(entry);
-                output.write(body);
-                output.closeEntry();
-            }
-        }
-        return bytes.toByteArray();
-    }
-
-    static Map<String, Stamp> stamps(File root) throws IOException {
+    static Map<String, Stamp> stamps(File root, String platform) throws IOException {
+        if (!root.isDirectory()) return Collections.singletonMap("", new Stamp(root.lastModified(), root.length()));
         Map<String, Stamp> result = new HashMap<>();
-        walk(root, "", 0, (file, relative) -> {
+        walk(root, "", 0, "pc".equals(platform), new HashSet<>(), (file, relative) -> {
             if (result.size() == MAX_FILES) throw new IOException("Too many files in " + root.getName());
             result.put(relative, new Stamp(file.lastModified(), file.length()));
         });
@@ -131,9 +94,20 @@ final class LuaPack implements ResourceSource {
     }
 
     static Manifest installedManifest(File root, String platform) throws IOException {
+        if (root.isFile()) {
+            try (ZipFile zip = new ZipFile(root)) {
+                ZipEntry entry = zip.getEntry(MANIFEST);
+                if (entry == null) return null;
+                try (InputStream input = zip.getInputStream(entry)) {
+                    return Manifest.read(read(input, entry.getSize(), MAX_TEXT, MANIFEST), platform);
+                }
+            }
+        }
         File manifest = new File(root, MANIFEST);
         if (!manifest.isFile()) return null;
-        if (!manifest.equals(manifest.getCanonicalFile())) throw new IOException("Symlinked Lua manifest");
+        if (!"pc".equals(platform) && !manifest.equals(manifest.getCanonicalFile())) {
+            throw new IOException("Symlinked Lua manifest");
+        }
         try (InputStream input = new FileInputStream(manifest)) {
             return Manifest.read(read(input, manifest.length(), MAX_TEXT, MANIFEST), platform);
         }
@@ -143,29 +117,41 @@ final class LuaPack implements ResourceSource {
         void visit(File file, String path) throws IOException;
     }
 
-    private static void walk(File dir, String prefix, int depth, Visitor visitor) throws IOException {
+    private static void walk(File dir, String prefix, int depth, boolean links, Set<File> ancestors,
+                             Visitor visitor) throws IOException {
         if (depth > MAX_DEPTH) throw new IOException("Lua pack contains deeply nested directories");
-        File[] children = dir.listFiles();
-        if (children == null) throw new IOException("Cannot list " + dir.getName());
-        for (File file : children) {
-            String name = file.getName();
-            if (name.startsWith(".") || (!file.isDirectory() && !supported(prefix + name))) continue;
-            if (!file.equals(file.getCanonicalFile())) throw new IOException("Symlinked Lua resource: " + name);
-            String relative = prefix + name;
-            checkPath(relative);
-            if (file.isDirectory()) walk(file, relative + '/', depth + 1, visitor);
-            else if (file.isFile()) visitor.visit(file, relative);
-            else throw new IOException("Not a regular Lua resource: " + relative);
+        File canonical = dir.getCanonicalFile();
+        if (!links && !dir.equals(canonical)) throw new IOException("Symlinked Lua directory: " + dir);
+        if (!ancestors.add(canonical)) throw new IOException("Cyclic Lua directory symlink: " + dir);
+        try {
+            File[] children = canonical.listFiles();
+            if (children == null) throw new IOException("Cannot list " + dir.getName());
+            for (File file : children) {
+                String name = file.getName();
+                if (name.startsWith(".")) continue;
+                String relative = prefix + name;
+                checkPath(relative);
+                if (!links && !file.equals(file.getCanonicalFile())) throw new IOException("Symlinked Lua resource: " + relative);
+                if (file.isDirectory()) walk(file, relative + '/', depth + 1, links, ancestors, visitor);
+                else if (file.isFile()) {
+                    if (!code(relative)) visitor.visit(file, relative);
+                } else throw new IOException("Not a regular Lua resource: " + relative);
+            }
+        } finally {
+            ancestors.remove(canonical);
         }
     }
 
-    private static boolean supported(String path) {
-        return MANIFEST.equals(path) || path.endsWith(".lua") || path.endsWith(".png")
-                || path.endsWith(".properties") || path.endsWith(".ogg") || path.endsWith(".mp3") || path.endsWith(".wav");
+    private static boolean hidden(String path) {
+        return path.startsWith(".") || path.contains("/.");
+    }
+
+    private static boolean code(String path) {
+        return path.endsWith(".class") || path.endsWith(".dex") || path.endsWith(".so");
     }
 
     private static void checkPath(String path) throws IOException {
-        if (path.length() > 240 || !Names.isResourcePath(path)) throw new IOException("Invalid Lua resource path: " + path);
+        if (path.length() > 1024 || !Names.isResourcePath(path)) throw new IOException("Invalid Lua resource path: " + path);
     }
 
     boolean sameFiles(LuaPack other) {
@@ -204,16 +190,17 @@ final class LuaPack implements ResourceSource {
             byte[] old = previous.files.get(path);
             if (Arrays.equals(old, bytes)) continue;
             if (path.endsWith(".png")) {
-                if (old != null && pngSize(old, path) != pngSize(bytes, path)) {
-                    throw new IOException("PNG size changed; restart required: " + path);
-                }
+                if (old != null && pngSize(old, path) != pngSize(bytes, path)) changes.rebuild = true;
                 changes.pngs.add(bytes);
             } else if (audio(path)) {
                 changes.audioChanged = true;
             }
         }
         for (String path : previous.files.keySet()) {
-            if (!files.containsKey(path) && audio(path)) changes.audioChanged = true;
+            if (!files.containsKey(path)) {
+                if (audio(path)) changes.audioChanged = true;
+                if (path.endsWith(".png")) changes.rebuild = true;
+            }
         }
         return changes;
     }
@@ -238,21 +225,23 @@ final class LuaPack implements ResourceSource {
             throw new IOException("Invalid PNG header: " + path);
         }
         int width = header.getInt(), height = header.getInt();
-        if (width < 1 || height < 1 || width > 2048 || height > 2048) throw new IOException("PNG dimensions out of range: " + path);
+        if (width < 1 || height < 1 || width > 4096 || height > 4096) throw new IOException("PNG dimensions out of range: " + path);
         return ((long) width << 32) | height;
     }
 
     static final class AssetChanges {
         final List<byte[]> pngs = new ArrayList<>();
-        boolean audioChanged;
+        boolean audioChanged, rebuild;
     }
 
-    void addRoomAssets(Map<String, byte[]> textures) {
+    Map<String, byte[]> roomAssets() {
+        Map<String, byte[]> textures = new TreeMap<>();
         for (Map.Entry<String, byte[]> file : files.entrySet()) {
             if (file.getKey().endsWith(".png")) {
                 textures.put(LuaRoomPacks.assetKey(manifest.id + ':' + file.getKey()), file.getValue());
             }
         }
+        return textures;
     }
 
     byte[] bytes(String path) throws IOException {
@@ -270,6 +259,9 @@ final class LuaPack implements ResourceSource {
     @Override public InputStream open(String path) throws IOException {
         return new ByteArrayInputStream(bytes(path));
     }
+    @Override public boolean exists(String path) { return files.containsKey(path); }
+
+    @Override public List<String> paths() { return new ArrayList<>(files.keySet()); }
 
     private static byte[] read(InputStream input, long length, int limit, String name) throws IOException {
         if (length < 0 || length > limit) throw new IOException("Lua resource too large: " + name);
@@ -285,17 +277,18 @@ final class LuaPack implements ResourceSource {
     }
 
     private static final class Builder {
-        final Map<String, byte[]> files = new HashMap<>();
+        final Map<String, byte[]> files = new TreeMap<>();
         int remaining = MAX_BYTES;
 
         void add(String path, long size, InputStream input) throws IOException {
             checkPath(path);
-            if (files.size() == MAX_FILES || files.containsKey(path) || !supported(path)) {
+            if (files.size() >= MAX_FILES || files.containsKey(path)) {
                 throw new IOException("Unexpected or duplicate Lua resource: " + path);
             }
-            int cap = path.endsWith(".png") || path.endsWith(".ogg") || path.endsWith(".wav") || path.endsWith(".mp3")
-                    ? remaining : Math.min(remaining, MAX_TEXT);
-            if (path.endsWith(".lua")) cap = Math.min(remaining, LuaSandbox.SOURCE_BYTES);
+            int cap = remaining;
+            if (path.endsWith(".lua")) cap = Math.min(cap, 16 * 1024 * 1024);
+            if (path.endsWith(".json") || path.endsWith(".txt") || path.endsWith(".properties") || path.endsWith(".md")
+                    || path.endsWith(".cfg") || path.endsWith(".xml")) cap = Math.min(cap, MAX_TEXT);
             byte[] bytes = read(input, size, cap, path);
             files.put(path, bytes);
             remaining -= bytes.length;
@@ -343,23 +336,10 @@ final class LuaPack implements ResourceSource {
                 if ((!target.equals(platform) && !target.equals("universal")) || (!side.equals("both") && !side.equals("client"))) return null;
                 String version = string(json, "version");
                 String entry = string(json, "lua_entry");
-                if (!Names.isModId(id) || id.length() > 64 || !Names.isResourcePath(entry) || !entry.endsWith(".lua")
-                        || json.has("entrypoints") || json.has("mixins")) {
-                    throw new IOException("Invalid pure Lua manifest for " + id);
+                if (!Names.isModId(id) || id.length() > 64 || !Names.isResourcePath(entry) || !entry.endsWith(".lua")) {
+                    throw new IOException("Invalid Lua manifest for " + id);
                 }
-                Map<String, String> deps = new TreeMap<>();
-                if (json.has("depends")) {
-                    JSONObject required = json.getJSONObject("depends");
-                    for (Iterator<String> keys = required.keys(); keys.hasNext();) {
-                        String dep = keys.next();
-                        String range = string(required, dep);
-                        if (!(dep.equals("spd_api") || dep.equals("spd_lua")) ||
-                                !(range.equals("1.0.0") || range.equals("=1.0.0") || range.equals("*"))) {
-                            throw new IOException("Unresolved Lua dependency in " + id + ": " + dep + ' ' + range);
-                        }
-                        deps.put(dep, range);
-                    }
-                }
+                Map<String, String> deps = ModDependencies.read(json);
                 Map<String, String> hooks = new TreeMap<>();
                 if (json.has("lua_hooks")) {
                     JSONObject all = json.getJSONObject("lua_hooks");
@@ -370,6 +350,7 @@ final class LuaPack implements ResourceSource {
                         hooks.put(key, string(hook, "class") + '#' + string(hook, "method") + string(hook, "descriptor"));
                     }
                 }
+                if (!platform.equals("pc") && !hooks.isEmpty()) throw new IOException("Lua return hooks require PC: " + id);
                 return new Manifest(id, version, target, side, entry, deps, hooks);
             } catch (JSONException e) {
                 throw new IOException("Invalid Lua mod manifest: " + e.getMessage(), e);

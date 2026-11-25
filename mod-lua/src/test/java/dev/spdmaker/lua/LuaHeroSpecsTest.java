@@ -195,7 +195,10 @@ public class LuaHeroSpecsTest {
             for (String key : List.of("food", "potion", "scroll", "identified", "wand", "artifact")) assertEquals("6", state.get(key));
             assertEquals(18, talent.onMeleeAttack.apply(ctx, hero, enemy, 10, 2));
             assertEquals(10, talent.onMeleeAttack.apply(ctx, hero, null, 10, 2));
-            for (int points = 1; points <= 4; points++) assertEquals(10, talent.onDamageTaken.apply(ctx, hero, enemy, 10, points));
+            for (int points = 1; points <= 3; points++) assertEquals(10, talent.onDamageTaken.apply(ctx, hero, enemy, 10, points));
+            ScriptRuntime.setTimeoutMillis(200);
+            try { assertEquals(10, talent.onDamageTaken.apply(ctx, hero, enemy, 10, 4)); }
+            finally { ScriptRuntime.setTimeoutMillis(-1); }
             talent.onKill.run(ctx, hero, enemy, 2);
             assertEquals("8", state.get("kill"));
             assertEquals(QUALIFIED + "astral:2", talent.description.get(null, hero, 2));
@@ -259,7 +262,6 @@ public class LuaHeroSpecsTest {
                 "spd.hero('a', {base='rat'})",
                 "spd.hero('a', {spritesheet='../hero.png'})",
                 "spd.hero('a', {avatar='face.jpg'})",
-                "spd.hero('a', {stats={base_health=20}})",
                 "spd.hero('a', {kit={items={[2]={id='x'}}}})",
                 "spd.hero('a', {kit={weapon={id='x', quantity=2}}})",
                 "spd.hero('a', {kit={items={{id='x', quickslot=6}}}})",
@@ -267,7 +269,7 @@ public class LuaHeroSpecsTest {
                 "spd.hero('a', {}); spd.hero('a', {})",
                 "spd.talent('t', {max_points=5})",
                 "spd.talent('t', {icon='icons/t.jpg'})",
-                "spd.talent('t', {on_upgrade=assert})",
+                "spd.talent('t', {on_upgrade={}})",
                 "spd.talent('t', {active_skill={targeting='item', on_cast=function() end}})",
                 "spd.subclass('s', {active_skill={}})",
                 "spd.subclass('s', {tier3_talents={'a','b','c','d'}})",

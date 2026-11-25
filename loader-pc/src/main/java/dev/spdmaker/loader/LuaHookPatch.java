@@ -1,7 +1,5 @@
 package dev.spdmaker.loader;
 
-import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
-
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -10,6 +8,7 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -24,6 +23,8 @@ import java.util.function.Function;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 import net.fabricmc.loader.impl.game.patch.GamePatch;
 import net.fabricmc.loader.impl.launch.FabricLauncher;
@@ -47,7 +48,11 @@ import org.objectweb.asm.tree.VarInsnNode;
 
 /** Adds opt-in, startup-only dispatch sites; Lua code is never loaded in the provider. */
 final class LuaHookPatch extends GamePatch implements Opcodes {
-    private static final int MAX_MANIFEST_BYTES = 64 * 1024;
+    private static final int MAX_MANIFEST_BYTES = 8 * 1024 * 1024;
+    private static final long MAX_LUA_BYTES = 16 * 1024 * 1024;
+    private static final long MAX_PACK_BYTES = 128 * 1024 * 1024;
+    private static final int MAX_PATH_DEPTH = 32;
+    private static final String METADATA = "spd.mod.json";
     private static final String GAME_PACKAGE = "com.shatteredpixel.shatteredpixeldungeon.";
     private static final String IDENTIFIER = "[A-Za-z_$][A-Za-z0-9_$]*";
     private static final Pattern BINARY_NAME = Pattern.compile(IDENTIFIER + "(?:\\." + IDENTIFIER + ")++");
@@ -116,36 +121,69 @@ final class LuaHookPatch extends GamePatch implements Opcodes {
         Map<String, Manifest> manifests = new TreeMap<>();
         Set<String> duplicates = new HashSet<>();
         if (!Files.isDirectory(mods)) return manifests;
-        List<Path> dirs;
+        List<Path> packages;
         try (Stream<Path> children = Files.list(mods)) {
-            dirs = children.filter(path -> Files.isDirectory(path, NOFOLLOW_LINKS)).sorted().collect(Collectors.toList());
+            packages = children.filter(path -> !path.getFileName().toString().startsWith("."))
+                    .sorted().collect(Collectors.toList());
         } catch (IOException | UncheckedIOException e) {
             Log.warn(LogCategory.GAME_PATCH, "Cannot scan Lua hook manifests in " + mods, e);
             return manifests;
         }
-        for (Path dir : dirs) {
-            Path file = dir.resolve("spd.mod.json");
-            if (!Files.isRegularFile(file, NOFOLLOW_LINKS)) continue;
+        for (Path path : packages) {
             try {
-                Manifest manifest = readManifest(dir, file);
+                Manifest manifest = installedManifest(path);
                 if (manifest != null && manifests.putIfAbsent(manifest.id, manifest) != null
                         && duplicates.add(manifest.id)) {
                     Log.warn(LogCategory.GAME_PATCH, "Ignoring hooks for duplicate Lua mod ID %s", manifest.id);
                 }
             } catch (IOException | IllegalArgumentException | IllegalStateException e) {
-                Log.warn(LogCategory.GAME_PATCH, "Ignoring Lua hooks in %s: %s", file, e.getMessage());
+                Log.warn(LogCategory.GAME_PATCH, "Ignoring Lua hooks in %s: %s", path, e.getMessage());
             }
         }
         duplicates.forEach(manifests::remove);
         return manifests;
     }
 
-    private static Manifest readManifest(Path dir, Path file) throws IOException {
-        byte[] bytes;
-        try (InputStream in = Files.newInputStream(file, NOFOLLOW_LINKS)) {
-            bytes = in.readNBytes(MAX_MANIFEST_BYTES + 1);
+    private static Manifest installedManifest(Path path) throws IOException {
+        BasicFileAttributes attributes = Files.readAttributes(path, BasicFileAttributes.class);
+        if (attributes.isDirectory()) {
+            Path dir = path.toRealPath();
+            Path file = dir.resolve(METADATA);
+            if (!Files.isRegularFile(file)) return null;
+            try (InputStream input = Files.newInputStream(file)) {
+                return readManifest(input, entry -> isLuaEntry(dir, entry));
+            }
         }
-        if (bytes.length > MAX_MANIFEST_BYTES) throw new IOException("manifest exceeds 64 KiB");
+        if (!attributes.isRegularFile() || !path.getFileName().toString().endsWith(".jar")) return null;
+        if (attributes.size() > MAX_PACK_BYTES) throw new IOException("Lua JAR exceeds 128 MiB");
+        try (ZipFile zip = new ZipFile(path.toFile())) {
+            ZipEntry file = archiveFile(zip, METADATA);
+            if (file == null) return null;
+            try (InputStream input = zip.getInputStream(file)) {
+                return readManifest(input, entry -> {
+                    ZipEntry script = archiveFile(zip, entry);
+                    return script != null && script.getSize() <= MAX_LUA_BYTES;
+                });
+            }
+        }
+    }
+
+    private static ZipEntry archiveFile(ZipFile zip, String name) throws IOException {
+        ZipEntry entry = zip.getEntry(name);
+        if (entry == null || entry.isDirectory() || !name.equals(entry.getName())) return null;
+        if (zip.stream().filter(file -> name.equals(file.getName())).limit(2).count() > 1) {
+            throw new IOException("Duplicate JAR entry " + name);
+        }
+        return entry;
+    }
+
+    private interface EntryCheck {
+        boolean check(String entry) throws IOException;
+    }
+
+    private static Manifest readManifest(InputStream input, EntryCheck entries) throws IOException {
+        byte[] bytes = input.readNBytes(MAX_MANIFEST_BYTES + 1);
+        if (bytes.length > MAX_MANIFEST_BYTES) throw new IOException("manifest exceeds 8 MiB");
         String id = null, entry = null, environment = null, platform = null, version = null;
         Map<String, Hook> hooks = new TreeMap<>();
         Set<String> fields = new HashSet<>();
@@ -172,10 +210,10 @@ final class LuaHookPatch extends GamePatch implements Opcodes {
         if ((!"client".equals(environment) && !"both".equals(environment))
                 || (!"pc".equals(platform) && !"universal".equals(platform))) return null;
         if (id == null || id.length() > 64 || !MOD_ID.matcher(id).matches()) throw new IOException("invalid mod ID");
-        if (version == null || fields.contains("entrypoints") || fields.contains("mixins")) {
-            throw new IOException("invalid pure Lua manifest");
+        if (version == null) throw new IOException("missing Lua mod version");
+        if (!validEntryPath(entry) || !entries.check(entry)) {
+            throw new IOException("lua_entry must name a .lua file in the mod package");
         }
-        if (!isLuaEntry(dir, entry)) throw new IOException("lua_entry must point to a .lua file inside the mod directory");
         List<Hook> qualified = new ArrayList<>(hooks.size());
         for (Hook target : hooks.values()) {
             qualified.add(new Hook(id + ':' + target.key, target.key, target.owner, target.method, target.descriptor));
@@ -220,18 +258,26 @@ final class LuaHookPatch extends GamePatch implements Opcodes {
         return null;
     }
 
-    private static boolean isLuaEntry(Path dir, String entry) {
-        if (entry == null || entry.length() > 240 || !entry.endsWith(".lua") || entry.indexOf(':') >= 0
+    private static boolean validEntryPath(String entry) {
+        if (entry == null || entry.length() > 1024 || !entry.endsWith(".lua") || entry.indexOf(':') >= 0
                 || entry.indexOf('\\') >= 0 || entry.chars().anyMatch(Character::isISOControl)) return false;
         String[] parts = entry.split("/", -1);
-        if (parts.length > 9) return false;
-        for (int i = 0; i < parts.length; i++) {
-            String part = parts[i];
-            if (part.isEmpty() || part.startsWith(".")) return false;
-            dir = dir.resolve(part);
-            if (i + 1 != parts.length && !Files.isDirectory(dir, NOFOLLOW_LINKS)) return false;
+        if (parts.length > MAX_PATH_DEPTH) return false;
+        for (String part : parts) if (part.isEmpty() || part.startsWith(".")) return false;
+        return true;
+    }
+
+    private static boolean isLuaEntry(Path dir, String entry) throws IOException {
+        Set<Path> ancestors = new HashSet<>();
+        ancestors.add(dir);
+        String[] parts = entry.split("/");
+        for (int i = 0; i + 1 < parts.length; i++) {
+            dir = dir.resolve(parts[i]).toRealPath();
+            if (!ancestors.add(dir)) throw new IOException("Cyclic Lua entry directory: " + dir);
+            if (!Files.isDirectory(dir)) return false;
         }
-        return Files.isRegularFile(dir, NOFOLLOW_LINKS);
+        BasicFileAttributes script = Files.readAttributes(dir.resolve(parts[parts.length - 1]), BasicFileAttributes.class);
+        return script.isRegularFile() && script.size() <= MAX_LUA_BYTES;
     }
 
     private static boolean validDescriptor(String descriptor) {

@@ -4,4 +4,5 @@ dependencies {
     // Provided by the desktop game on PC and the platform on Android.
     compileOnly 'org.json:json:20170516'
     testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20170516'
 }

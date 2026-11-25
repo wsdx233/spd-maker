@@ -14,5 +14,11 @@
         </activity>
         <activity android:name="dev.spdmaker.android.RestartActivity"
             android:exported="false" android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" />
+        <provider android:name="dev.spdmaker.android.FrameTraceProvider"
+            android:authorities="${applicationId}.frame-trace" android:process=":game"
+            android:enabled="${spdFrameTrace}" android:exported="false" android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/spd_frame_trace_paths" />
+        </provider>
     </application>
 </manifest>

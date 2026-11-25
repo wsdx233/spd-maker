@@ -30,6 +30,7 @@ import dev.spdmaker.api.Events;
 import dev.spdmaker.api.ModContext;
 import dev.spdmaker.api.TitleMenuItemSpec;
 import dev.spdmaker.bridge.Authority;
+import dev.spdmaker.bridge.FrameTrace;
 import dev.spdmaker.bridge.HeroArchetypes;
 import dev.spdmaker.bridge.NativeHeroSelect;
 import dev.spdmaker.bridge.NativePlay;
@@ -49,7 +50,6 @@ import java.net.URI;
 import java.util.Enumeration;
 import java.util.List;
 import java.util.Objects;
-import java.util.Random;
 import java.util.function.Consumer;
 
 import static dev.spdmaker.mp.client.RoomUi.*;
@@ -672,8 +672,8 @@ public final class RoomScene extends PixelScene {
             case "Cannot reach the room": return t("unreachable");
             case "Room connection timed out": return t("timeout");
             case "The reconnect window has expired": return t("reconnect_expired");
-            case "Validating room Lua and resources": return t("validating");
-            case "Invalid room protocol or unsupported Lua pack": return t("incompatible_pack");
+            case "Validating room presentation assets": return t("validating");
+            case "Invalid room protocol or unsupported presentation pack": return t("incompatible_pack");
             case "Expected tcp://host:port or ws://host:port/spd": return t("invalid_address");
             case "Invalid local room command": return t("invalid_command");
             case "Invalid room message": return t("invalid_room_message");
@@ -760,15 +760,40 @@ public final class RoomScene extends PixelScene {
         }
 
         void tick() {
-            tick(client, server);
+            if (FrameTrace.sampling()) {
+                FrameTrace.set(FrameTrace.Value.ROOM_MODE, client == null ? 0 : client.local() ? 1 : 2);
+            }
+            tick(-1);
+        }
+
+        void tick(int localPresentedRevision) {
+            tick(client, server, localPresentedRevision);
         }
 
         static void tick(RoomClient client, RoomServer server) {
+            tick(client, server, -1);
+        }
+
+        static void tick(RoomClient client, RoomServer server, int localPresentedRevision) {
             if (server != null) {
-                if (client != null) client.tick(); // Admit HELLO/ACKs before the authority drains its inbox.
-                server.tick();
+                if (client != null) tickClient(client); // Admit HELLO/ACKs before the authority drains its inbox.
+                long start = FrameTrace.begin();
+                try {
+                    server.tick(localPresentedRevision);
+                } finally {
+                    FrameTrace.end(FrameTrace.Phase.HOST_TICK, start);
+                }
             }
-            if (client != null) client.tick(); // Install this tick's authoritative response, including deltas.
+            if (client != null) tickClient(client); // Install this tick's authoritative response, including deltas.
+        }
+
+        private static void tickClient(RoomClient client) {
+            long start = FrameTrace.begin();
+            try {
+                client.tick();
+            } finally {
+                FrameTrace.end(FrameTrace.Phase.CLIENT_TICK, start);
+            }
         }
 
         void host() {
@@ -778,12 +803,11 @@ public final class RoomScene extends PixelScene {
             final boolean useWs = websocket, useLan = lan;
             final Wire.Mode floorMode = mode;
             final String version = Game.version;
-            final long seed = new Random().nextLong();
             Thread worker = new Thread(() -> {
                 String lanAddress = useLan ? firstLanAddress() : null;
                 try {
                     RoomServer bound = RoomServer.listen(new InetSocketAddress(useLan ? "0.0.0.0" : "127.0.0.1", PORT),
-                            useWs, version, seed, floorMode);
+                            useWs, version, floorMode);
                     app.postRunnable(() -> finishHost(bound, useWs, useLan, lanAddress));
                 } catch (IOException | RuntimeException e) {
                     app.postRunnable(() -> {

@@ -111,6 +111,7 @@ public final class ModRuntime {
         Map<String, GlyphSpec> glyphs = new LinkedHashMap<>();
         List<LootRule> loot = new ArrayList<>();
         List<ShopRule> shop = new ArrayList<>();
+        List<HudOverlay.Entry> overlays = new ArrayList<>();
         for (ModContext context : contexts.values()) {
             listeners.addAll(context.listeners);
             menus.add(context.titleMenu);
@@ -120,12 +121,15 @@ public final class ModRuntime {
             glyphs.putAll(context.glyphs);
             loot.addAll(context.lootRules);
             shop.addAll(context.shopRules);
+            context.hudOverlays.forEach((id, overlay) -> overlays.add(new HudOverlay.Entry(id, overlay)));
         }
-        return new Presentation(assets, Collections.unmodifiableList(menus), new EventBus(listeners),
+        EventBus events = new EventBus(listeners);
+        return new Presentation(assets, Collections.unmodifiableList(menus), events,
                 Collections.unmodifiableMap(items), Collections.unmodifiableMap(recipes),
                 Collections.unmodifiableMap(enchantments), Collections.unmodifiableMap(glyphs),
                 Collections.unmodifiableList(loot), Collections.unmodifiableList(shop),
-                new HeroDefinitions(contexts), new LevelDefinitions(contexts), new GameplayDefinitions(contexts));
+                new HeroDefinitions(contexts), new LevelDefinitions(contexts), new GameplayDefinitions(contexts),
+                HudOverlay.Hooks.create(overlays, events));
     }
 
     static List<TitleMenuEdit> titleMenus() {
@@ -323,6 +327,12 @@ public final class ModRuntime {
         return r == null ? EventBus.EMPTY : r.presentation.events;
     }
 
+    /** Host render hooks from a single presentation revision, or null when no hooks are registered. */
+    public static HudOverlay.Hooks hudHooks() {
+        Registry r = registry;
+        return r == null ? null : r.presentation.hudHooks;
+    }
+
     /** Whether the active registry can construct an item with this grant ID. */
     public static boolean isRegisteredItem(String id) {
         Registry r = registry;
@@ -370,7 +380,7 @@ public final class ModRuntime {
         Presentation old = current.presentation;
         current.presentation = new Presentation(old.vfs.withSource(owner, previous, replacement), old.menus, old.events,
                 old.items, old.recipes, old.enchantments, old.glyphs, old.loot, old.shop,
-                old.heroDefinitions, old.levelDefinitions, old.gameplay);
+                old.heroDefinitions, old.levelDefinitions, old.gameplay, old.hudHooks);
     }
 
     private static Registry current() {
@@ -392,12 +402,13 @@ public final class ModRuntime {
         final HeroDefinitions heroDefinitions;
         final LevelDefinitions levelDefinitions;
         final GameplayDefinitions gameplay;
+        final HudOverlay.Hooks hudHooks;
 
         Presentation(Vfs.Snapshot vfs, List<TitleMenuEdit> menus, EventBus events,
                      Map<String, ItemSpec> items, Map<String, RecipeSpec> recipes,
                      Map<String, EnchantmentSpec> enchantments, Map<String, GlyphSpec> glyphs,
                      List<LootRule> loot, List<ShopRule> shop, HeroDefinitions heroDefinitions,
-                     LevelDefinitions levelDefinitions, GameplayDefinitions gameplay) {
+                     LevelDefinitions levelDefinitions, GameplayDefinitions gameplay, HudOverlay.Hooks hudHooks) {
             this.vfs = vfs;
             this.menus = menus;
             this.events = events;
@@ -410,6 +421,7 @@ public final class ModRuntime {
             this.heroDefinitions = heroDefinitions;
             this.levelDefinitions = levelDefinitions;
             this.gameplay = gameplay;
+            this.hudHooks = hudHooks;
         }
     }
 

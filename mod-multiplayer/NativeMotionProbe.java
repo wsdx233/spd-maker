@@ -12,6 +12,7 @@ import com.shatteredpixel.shatteredpixeldungeon.Dungeon;
 import com.shatteredpixel.shatteredpixeldungeon.actors.blobs.Blob;
 import com.shatteredpixel.shatteredpixeldungeon.actors.blobs.ToxicGas;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Mob;
+import com.shatteredpixel.shatteredpixeldungeon.effects.EmoIcon;
 import com.shatteredpixel.shatteredpixeldungeon.effects.Ripple;
 import com.shatteredpixel.shatteredpixeldungeon.effects.particles.LeafParticle;
 import com.shatteredpixel.shatteredpixeldungeon.items.Heap;
@@ -40,13 +41,15 @@ import com.watabou.utils.PointF;
 import dev.spdmaker.bridge.NativePlay;
 import dev.spdmaker.bridge.MirrorTerrain;
 import dev.spdmaker.bridge.RoomEffects;
+import dev.spdmaker.bridge.RoomStepTweener;
 import dev.spdmaker.mp.protocol.Wire;
 
 /** Drives the real sprites and their tweeners without a device or a GL backend. */
 public final class NativeMotionProbe {
     public static void run(Wire.Mirror[] packets, int start, int door, int grass, int dark, int lit, int stash,
                            int casualtyCell, int heroId, int ratId, int ratHp, int heroHp, int guardId,
-                           int casualtyId, int allyId, int allyFrom, int allyTo, Wire.Mirror[][] crowds) throws Exception {
+                           int casualtyId, int allyId, int allyFrom, int allyTo, Wire.Mirror[][] crowds,
+                           Wire.Mirror[] handoff) throws Exception {
         NativePlay.Controller controller = proxy(NativePlay.Controller.class, (api, method, args) -> {
             if (method.getName().equals("releaseAssets")) return null;
             throw new AssertionError("unexpected room callback " + method.getName());
@@ -89,6 +92,7 @@ public final class NativeMotionProbe {
             mirror.install(state);
             CharSprite hero = new HeroSprite();
             art.add(hero);
+            roomCamera(hero, start);
             byte[] grid = state.section(dev.spdmaker.mp.protocol.MirrorGrid.SEGMENT);
             check(dev.spdmaker.mp.protocol.MirrorGrid.terrain(grid, door) == MirrorTerrain.UNKNOWN
                             && dev.spdmaker.mp.protocol.MirrorGrid.terrain(grid, grass) == MirrorTerrain.UNKNOWN,
@@ -102,7 +106,7 @@ public final class NativeMotionProbe {
             visuals(door, grass, stash, 0);
 
             state = MirrorState.apply(state, packets[1]);
-            NativeMirror.Frame frame = begin(mirror, effects, scene, state);
+            NativeMirror.Frame frame = beginAwakening(mirror, effects, scene, state, guardId);
             check(Dungeon.level.map[door] == Terrain.OPEN_DOOR && Dungeon.level.heroFOV[grass]
                     && Dungeon.hero.fieldOfView[grass], "door or fog was still stale at takeoff");
             visuals(door, grass, stash, 1);
@@ -124,6 +128,9 @@ public final class NativeMotionProbe {
                     && Dungeon.level.heaps.get(casualtyCell) == null, "combat cues or drop timing changed: guard="
                     + frame.actor(guardId).HP + ", casualty=" + frame.actor(casualtyId).HP);
             finish(mirror, effects, frame, scene);
+            CharSprite awake = mirror.actor(guardId).sprite;
+            awake.update();
+            check(field(CharSprite.class, "emo").get(awake) == null, "the deferred hide did not clear the alert");
             check(mirror.actor(casualtyId) == null && Dungeon.level.heaps.get(casualtyCell) != null,
                     "death and drop were not committed");
 
@@ -191,7 +198,8 @@ public final class NativeMotionProbe {
             check(mirror.actor(ratId) == null && ratArt.parent == null, "departed rat remained visible");
 
             check(mirror.partySprite(2) == null && MirrorTerrain.unknown(allyTo), "teammate fixture is not hidden");
-            frame = begin(mirror, effects, scene, MirrorState.apply(state, packets[5]));
+            state = MirrorState.apply(state, packets[5]);
+            frame = begin(mirror, effects, scene, state);
             HeroSprite ally = mirror.partySprite(2);
             check(ally != null && ally.ch == frame.actor(allyId) && Dungeon.level.heroFOV[allyTo]
                     && Dungeon.level.map[allyTo] == Terrain.GRASS && Dungeon.level.heaps.get(allyTo) != null,
@@ -199,28 +207,40 @@ public final class NativeMotionProbe {
             tween(effects, frame, scene, ally, "motion", allyFrom, allyTo);
             finish(mirror, effects, frame, scene);
             check(mirror.partySprite(2) == ally, "teammate sprite was not retained at commit");
-            consecutiveWalks(packets, scene, art, door, grass);
+            Group oldSprites = new Group();
+            oldSprites.add(ally);
+            oldSprites.destroy(); // A fresh GameScene retains mirror data, not these sprite bindings.
+            mirror.update(state, scene);
+            HeroSprite reattached = mirror.partySprite(2);
+            check(reattached != null && reattached != ally && reattached.parent == art && reattached.isVisible()
+                            && reattached.ch == mirror.actor(allyId) && at(reattached, reattached.worldToCamera(allyTo)),
+                    "the visible teammate was not rebound in the new scene on the same floor");
             boolean serial = Boolean.getBoolean("spd.probe.serialBaseline");
             GameScene cueScene = new GameScene();
             Group emitters = new Group(), ripples = new Group(), mobs = new Group();
-            Group healthIndicators = new Group();
+            Group healthIndicators = new Group(), icons = new Group();
+            icons.camera = Camera.main;
             field(GameScene.class, "emitters").set(cueScene, emitters);
             field(GameScene.class, "ripples").set(cueScene, ripples);
             field(GameScene.class, "mobs").set(cueScene, mobs);
             field(GameScene.class, "healthIndicators").set(cueScene, healthIndicators);
+            field(GameScene.class, "emoicons").set(cueScene, icons);
             sceneField.set(null, cueScene);
             try {
+                consecutiveWalks(packets, scene, art, door, grass);
                 for (int i = 0; i < crowds.length; i++) {
                     boolean repeat = i == 3;
                     crowd(crowds[i], scene, art, emitters, ripples, repeat ? 1 : i + 1, repeat, serial, false);
                 }
                 if (!serial) crowd(crowds[2], scene, art, emitters, ripples, 3, false, false, true);
+                if (!serial) trailingJump(handoff, scene, art);
             } finally {
                 sceneField.set(null, oldScene);
                 emitters.destroy();
                 ripples.destroy();
                 mobs.destroy();
                 healthIndicators.destroy();
+                icons.destroy();
             }
         } finally {
             NativePlay.beforeSceneCreate(new Scene());
@@ -229,7 +249,7 @@ public final class NativeMotionProbe {
             Game.elapsed = elapsed;
             Game.timeTotal = clock;
         }
-        System.out.println("PASS native motion: ground cues, hidden geometry, same-step reveal, grey static memory, and causal combat");
+        System.out.println("PASS native motion: causal combat, same-step reveal, grey static memory, wake-up icon and teammate scene reset");
     }
 
     private static void crowd(Wire.Mirror[] pair, NativePlay.SceneAccess scene, Group art, Group emitters,
@@ -360,7 +380,7 @@ public final class NativeMotionProbe {
                                          int door, int grass) throws Exception {
         // The unsupported fixture URI is rejected before Netty opens a socket. Feed the queue directly.
         try (RoomClient client = new RoomClient(java.net.URI.create("fixture://replay"), Game.version, "Walker", 0)) {
-            NativeRoom room = new NativeRoom(client, () -> { });
+            NativeRoom room = new NativeRoom(client, revision -> { });
             MirrorState initial = MirrorState.apply(null, packets[0]);
             NativeMirror mirror = (NativeMirror) field(NativeRoom.class, "objects").get(room);
             mirror.install(initial);
@@ -383,6 +403,7 @@ public final class NativeMotionProbe {
                 room.update(null, scene); // HEAD, followed by the native scene's tweener update.
                 Tweener walking = (Tweener) motion.get(hero);
                 if (walking != null) walking.update();
+                room.finishUpdate(scene);
                 if (at(hero, junction)) {
                     if (reached) deadFrames++;
                     reached = true;
@@ -391,6 +412,108 @@ public final class NativeMotionProbe {
             System.out.println("Queued walk: stationary frames at the junction=" + deadFrames);
             check(reached && at(hero, hero.worldToCamera(grass)) && deadFrames == 0,
                     "two ready steps did not interpolate back-to-back");
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void trailingJump(Wire.Mirror[] packets, NativePlay.SceneAccess scene, Group art) throws Exception {
+        Field reset = field(Game.class, "requestedReset");
+        boolean oldReset = reset.getBoolean(Game.instance);
+        try (RoomClient client = new RoomClient(java.net.URI.create("fixture://handoff"), Game.version, "Walker", 0)) {
+            reset.setBoolean(Game.instance, false);
+            NativeRoom room = new NativeRoom(client, revision -> { });
+            MirrorState baseline = MirrorState.apply(null, packets[0]);
+            room.installFloor(baseline, 0, false);
+            HeroSprite hero = new HeroSprite();
+            art.add(hero);
+            Mob rat = Dungeon.level.mobs.iterator().next();
+            scene.addMob(rat);
+            int hp = rat.HP;
+            Field walk = field(CharSprite.class, "motion"), jumpField = field(CharSprite.class, "jumpTweener");
+            Field applied = field(NativeRoom.class, "applied");
+
+            MirrorState first = MirrorState.apply(baseline, packets[1]);
+            MirrorState second = MirrorState.apply(first, packets[2]);
+            java.util.Deque<MirrorState> queue = (java.util.Deque<MirrorState>) field(RoomClient.class, "visualQueue").get(client);
+            queue.add(first);
+            queue.add(second);
+            field(RoomClient.class, "mirror").set(client, second);
+            room.update(null, scene);
+            Tweener jump = (Tweener) jumpField.get(rat.sprite);
+            check(jump != null && walk.get(hero) != null, "handoff fixture did not start concurrent movement");
+            Game.elapsed = .02f;
+            for (int i = 0; i < 10 && walk.get(hero) != null; i++) {
+                Game.timeTotal += Game.elapsed;
+                ((Tweener) walk.get(hero)).update();
+                jump.update();
+                room.finishUpdate(scene);
+            }
+            check(walk.get(hero) == null && applied.get(room) == first && jumpField.get(rat.sprite) == jump,
+                    "guest did not commit at TAIL, or snapped an unrelated trailing jump");
+
+            room.update(null, scene);
+            check(walk.get(hero) != null && jumpField.get(rat.sprite) == jump && rat.HP == hp,
+                    "the next hero stride stalled or hit the rat before its arrival");
+            for (int i = 0; i < 10 && walk.get(hero) != null; i++) {
+                Game.timeTotal += Game.elapsed;
+                ((Tweener) walk.get(hero)).update();
+                jump.update();
+                room.finishUpdate(scene);
+            }
+            room.update(null, scene);
+            check(rat.HP == hp && applied.get(room) == first, "dependent impact overtook an airborne mob");
+            for (int i = 0; i < 10 && jumpField.get(rat.sprite) == jump; i++) {
+                Game.timeTotal += Game.elapsed;
+                jump.update();
+            }
+            room.update(null, scene);
+            check(rat.HP == hp - 1 && applied.get(room) == second, "impact did not apply at the mob's landing");
+        } finally {
+            reset.setBoolean(Game.instance, oldReset);
+        }
+        System.out.println("PASS guest landing: unrelated jump continues across the commit and next stride; impact waits");
+    }
+
+    private static void roomCamera(CharSprite hero, int cell) throws Exception {
+        Field scene = field(Game.class, "scene");
+        Object previous = scene.get(Game.instance);
+        Camera camera = Camera.main;
+        float delta = Game.elapsed;
+        try {
+            scene.set(Game.instance, new GameScene());
+            Camera.main = new Camera(0, 0, 320, 240, 1f);
+            hero.place(cell); // Corrective placement must keep the walking follow intensity.
+            Camera.main.scroll.set(hero.x - 180f, hero.y - 144f);
+            float x = Camera.main.scroll.x, y = Camera.main.scroll.y;
+            RoomStepTweener step = new RoomStepTweener(hero, new PointF(hero.x + 16f, hero.y + 16f), .06f);
+            RoomStepTweener.beginFrame();
+            Game.elapsed = .07f;
+            step.update();
+            Camera.main.update();
+            float alpha = (float) (1 - Math.exp(-20f * .02f));
+            check(Math.abs(step.elapsed - .02f) < .00001f && Math.abs(Camera.main.scroll.x - x
+                    - (hero.x + hero.width() / 2 - x - 160) * alpha) < .001f
+                    && Math.abs(Camera.main.scroll.y - y - (hero.y + hero.height() / 2 - y - 120) * alpha) < .001f,
+                    "camera did not share the slow frame's bounded hero step and follow intensity");
+
+            RoomStepTweener.beginFrame();
+            Game.elapsed = .03f;
+            step.update();
+            RoomStepTweener.beginFrame();
+            Game.elapsed = .02f;
+            RoomStepTweener.blendGuestLanding();
+            step.update();
+            check(Math.abs(step.elapsed - .055f) < .00001f && step.alive,
+                    "a late guest continuation did not keep moving inside the confirmed stride");
+            RoomStepTweener.beginFrame();
+            step.update();
+            check(!step.alive && step.elapsed == step.interval, "guest smoothing delayed the landing for more than one frame");
+        } finally {
+            scene.set(Game.instance, previous);
+            Camera.main = camera;
+            Game.elapsed = delta;
+            RoomStepTweener.beginFrame();
+            hero.place(cell);
         }
     }
 
@@ -446,6 +569,36 @@ public final class NativeMotionProbe {
         return bitmap.getPixel((cell % width) * 2, (cell / width) * 2) & 0xff;
     }
 
+    private static NativeMirror.Frame beginAwakening(NativeMirror mirror, NativeEffects effects,
+                                                     NativePlay.SceneAccess scene, MirrorState state, int guardId) throws Exception {
+        GameScene cueScene = new GameScene();
+        Group icons = new Group(), health = new Group();
+        icons.camera = Camera.main;
+        field(GameScene.class, "emoicons").set(cueScene, icons);
+        field(GameScene.class, "healthIndicators").set(cueScene, health);
+        Field sceneField = field(GameScene.class, "scene");
+        Object old = sceneField.get(null);
+        sceneField.set(null, cueScene);
+        try {
+            NativeMirror.Frame frame = begin(mirror, effects, scene, state);
+            Mob guard = (Mob) frame.actor(guardId);
+            check(guard.state == guard.SLEEPING, "the notice fixture did not stage the sleeping mob");
+            Field emotion = field(CharSprite.class, "emo");
+            Object shown = emotion.get(guard.sprite);
+            check(shown instanceof EmoIcon.Alert, "coalesced hide removed the alert before rendering");
+            EmoIcon icon = (EmoIcon) shown;
+            Game.elapsed = 1f / 60;
+            guard.sprite.update();
+            check(emotion.get(guard.sprite) == icon && icon.parent == icons && icon.alive && icon.isVisible(),
+                    "stale sleep state obscured the alert during playback");
+            return frame;
+        } finally {
+            sceneField.set(null, old);
+            icons.destroy();
+            health.destroy();
+        }
+    }
+
     private static NativeMirror.Frame begin(NativeMirror mirror, NativeEffects effects, NativePlay.SceneAccess scene,
                                             MirrorState state) throws Exception {
         NativeMirror.Frame frame = mirror.frame(state);
@@ -476,8 +629,10 @@ public final class NativeMotionProbe {
         check(effects.playing() && field.get(sprite) == motion && !at(sprite, start) && !at(sprite, end),
                 "motion did not interpolate or was cancelled mid-step");
         Game.elapsed = motion.interval;
-        Game.timeTotal += Game.elapsed;
-        motion.update();
+        for (int i = 0; i < 32 && field.get(sprite) == motion; i++) {
+            Game.timeTotal += Game.elapsed;
+            motion.update();
+        }
         effects.replay(frame, scene, 1f);
         check(field.get(sprite) == null && at(sprite, end), "motion failed to complete at the destination");
     }

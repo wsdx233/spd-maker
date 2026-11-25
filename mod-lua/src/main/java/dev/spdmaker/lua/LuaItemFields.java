@@ -7,10 +7,10 @@ import dev.spdmaker.api.world.ItemHandle;
 import dev.spdmaker.api.world.Targeting;
 import org.squiddev.cobalt.LuaError;
 import org.squiddev.cobalt.LuaNumber;
+import org.squiddev.cobalt.LuaString;
 import org.squiddev.cobalt.LuaTable;
 import org.squiddev.cobalt.LuaValue;
 import org.squiddev.cobalt.function.LuaFunction;
-import org.squiddev.cobalt.function.LuaInterpretedFunction;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -20,7 +20,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
-/** Strict, entry-only decoder. Only immutable structural values enter the hot reload identity. */
+/** Entry-only decoder. Only known immutable structural values enter the hot reload identity. */
 final class LuaItemFields {
     private final String modId, label;
     private final Set<String> resources;
@@ -134,8 +134,7 @@ final class LuaItemFields {
     LuaFunction callback(String key) throws LuaError {
         LuaValue value = value(key);
         if (value.isNil()) return null;
-        if (!(value instanceof LuaInterpretedFunction)) throw new LuaError(key + " must be a Lua function");
-        return (LuaFunction) value;
+        return callbacks.callable(value, key + " must be a Lua function or callable value");
     }
 
     LuaValue invoke(LuaFunction fn, ActionContext context, Object... args) {
@@ -173,10 +172,15 @@ final class LuaItemFields {
         for (;;) {
             key = fields.next(key).first();
             if (key.isNil()) return Collections.unmodifiableMap(new LinkedHashMap<>(shape));
-            String name = LuaSandbox.utf8(key, 64, label + " key");
-            if (!shape.containsKey(name)) throw new LuaError("unknown " + label + " field: " + name);
-            if (shape.get(name) == null && fields.rawget(name) instanceof LuaNumber) {
-                structure(name, fields.rawget(name).toDouble());
+            String name = key instanceof LuaString && ((LuaString) key).length() <= 128 ? key.toString() : null;
+            if (name == null || !shape.containsKey(name)) {
+                LuaMods.warn(modId + ' ' + label, "unknown " + label + " field: "
+                        + (name == null ? "<" + key.typeName() + " key>" : name));
+                continue;
+            }
+            LuaValue value = fields.rawget(key);
+            if (shape.get(name) == null && value instanceof LuaNumber) {
+                structure(name, value.toDouble());
             }
         }
     }

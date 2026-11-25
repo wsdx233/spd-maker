@@ -33,10 +33,10 @@ import java.util.zip.Inflater;
  * DTO lists are immutable and detached from caller-owned list storage.</p>
  */
 public final class Wire {
-    public static final int VERSION = 29;
+    public static final int VERSION = 31; // Room packs are presentation-only ZIPs.
     public static final int MAX_FRAME = 128 * 1024;
     public static final int CHUNK_SIZE = 32 * 1024;
-    public static final int MAX_PACK = 8 * 1024 * 1024;
+    public static final int MAX_PACK = 64 * 1024 * 1024;
     public static final int MAX_PLAYERS = 4;
     public static final int MODDED_HERO = 6;
     public static final int DECISION_MILLIS = 5000;
@@ -570,13 +570,13 @@ public final class Wire {
                         byte[] tiles, List<Entity> entities, List<Stack> inventory,
                         int theme, byte[] visible, List<Member> members) {
             this(revision, round, depth, branch, mode, stair, width, height, combat, remainingMillis,
-                    tiles, entities, inventory, theme, visible, members, false);
+                    tiles, entities, inventory, theme, visible, members, false, null);
         }
 
         private Snapshot(int revision, int round, int depth, int branch, Mode mode, Stair stair,
                          int width, int height, boolean combat, int remainingMillis,
                          byte[] tiles, List<Entity> entities, List<Stack> inventory,
-                         int theme, byte[] visible, List<Member> members, boolean ownsLists) {
+                         int theme, byte[] visible, List<Member> members, boolean ownsLists, Snapshot previous) {
             this.revision = revision;
             this.round = round;
             this.depth = depth;
@@ -588,11 +588,26 @@ public final class Wire {
             this.combat = combat;
             this.remainingMillis = remainingMillis;
             this.tiles = tiles;
-            this.entities = freeze(entities, ownsLists);
-            this.inventory = freeze(inventory, ownsLists);
+            this.entities = previous != null && entities == previous.entities ? entities : freeze(entities, ownsLists);
+            this.inventory = previous != null && inventory == previous.inventory ? inventory : freeze(inventory, ownsLists);
             this.theme = theme;
             this.visible = visible;
-            this.members = freeze(members, ownsLists);
+            this.members = previous != null && members == previous.members ? members : freeze(members, ownsLists);
+        }
+
+        /** Use only with fresh lists or lists already frozen by the preceding projection. */
+        public static Snapshot projected(int revision, int round, int depth, int branch, Mode mode, Stair stair,
+                                         int width, int height, boolean combat, int remainingMillis,
+                                         byte[] tiles, List<Entity> entities, List<Stack> inventory,
+                                         int theme, byte[] visible, List<Member> members, Snapshot previous) {
+            return new Snapshot(revision, round, depth, branch, mode, stair, width, height, combat, remainingMillis,
+                    tiles, entities, inventory, theme, visible, members, true, previous);
+        }
+
+        /** Mutable arrays need private ownership at the in-process transport boundary. */
+        public Snapshot detachedCopy() {
+            return new Snapshot(revision, round, depth, branch, mode, stair, width, height, combat, remainingMillis,
+                    tiles.clone(), entities, inventory, theme, visible.clone(), members, true, this);
         }
 
         private static <T> List<T> freeze(List<T> items, boolean ownsList) {
@@ -1408,7 +1423,7 @@ public final class Wire {
         List<Member> members = new ArrayList<>(memberCount);
         for (int i = 0; i < memberCount; i++) members.add(readMember(r, depth, branch, tileCount));
         return new Snapshot(revision, round, depth, branch, mode, stair, width, height, combat,
-                remainingMillis, tiles, entities, inventory, theme, visible, members, true);
+                remainingMillis, tiles, entities, inventory, theme, visible, members, true, null);
     }
 
     private static void writeMember(Writer w, Member m, int depth, int branch, int tiles) throws IOException {

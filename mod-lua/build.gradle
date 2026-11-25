@@ -9,7 +9,7 @@ dependencies {
     compileOnly files(configurations.cobalt)
     testImplementation project(':spd-api')
     testImplementation 'junit:junit:4.13.2'
-    testRuntimeOnly files(configurations.cobalt)
+    testImplementation files(configurations.cobalt)
     testRuntimeOnly 'org.json:json:20170516'
 }
 

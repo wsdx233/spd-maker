@@ -7,6 +7,7 @@ import com.shatteredpixel.shatteredpixeldungeon.actors.Actor;
 import com.shatteredpixel.shatteredpixeldungeon.actors.Char;
 import com.shatteredpixel.shatteredpixeldungeon.actors.blobs.Blob;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Barrier;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Bleeding;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Degrade;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.EnhancedRings;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Buff;
@@ -17,7 +18,9 @@ import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Invisibility;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Levitation;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Light;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Paralysis;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Momentum;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Regeneration;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Poison;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.ScrollEmpower;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.TimeStasis;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Belongings;
@@ -29,12 +32,14 @@ import com.shatteredpixel.shatteredpixeldungeon.actors.hero.abilities.mage.WildM
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.spells.ClericSpell;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.spells.DivineIntervention;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.spells.GuidingLight;
+import com.shatteredpixel.shatteredpixeldungeon.actors.hero.spells.Stasis;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Mob;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.CrystalGuardian;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.CrystalSpire;
 import com.shatteredpixel.shatteredpixeldungeon.effects.TargetedCell;
 import com.shatteredpixel.shatteredpixeldungeon.items.Dewdrop;
 import com.shatteredpixel.shatteredpixeldungeon.items.Generator;
+import com.shatteredpixel.shatteredpixeldungeon.items.Gold;
 import com.shatteredpixel.shatteredpixeldungeon.items.Heap;
 import com.shatteredpixel.shatteredpixeldungeon.items.Item;
 import com.shatteredpixel.shatteredpixeldungeon.items.KindOfWeapon;
@@ -43,6 +48,7 @@ import com.shatteredpixel.shatteredpixeldungeon.items.armor.Armor;
 import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.Artifact;
 import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.CloakOfShadows;
 import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.DriedRose;
+import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.HornOfPlenty;
 import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.TimekeepersHourglass;
 import com.shatteredpixel.shatteredpixeldungeon.items.bags.Bag;
 import com.shatteredpixel.shatteredpixeldungeon.items.bombs.Bomb;
@@ -50,9 +56,11 @@ import com.shatteredpixel.shatteredpixeldungeon.items.potions.Potion;
 import com.shatteredpixel.shatteredpixeldungeon.items.quest.EscapeCrystal;
 import com.shatteredpixel.shatteredpixeldungeon.items.rings.Ring;
 import com.shatteredpixel.shatteredpixeldungeon.items.scrolls.Scroll;
+import com.shatteredpixel.shatteredpixeldungeon.items.wands.Wand;
 import com.shatteredpixel.shatteredpixeldungeon.items.wands.WandOfMagicMissile;
 import com.shatteredpixel.shatteredpixeldungeon.items.weapon.Weapon;
 import com.shatteredpixel.shatteredpixeldungeon.items.weapon.enchantments.Blocking;
+import com.shatteredpixel.shatteredpixeldungeon.items.weapon.melee.MagesStaff;
 import com.shatteredpixel.shatteredpixeldungeon.items.weapon.melee.MeleeWeapon;
 import com.shatteredpixel.shatteredpixeldungeon.journal.Notes;
 import com.shatteredpixel.shatteredpixeldungeon.levels.*;
@@ -64,6 +72,8 @@ import com.shatteredpixel.shatteredpixeldungeon.plants.Plant;
 import com.shatteredpixel.shatteredpixeldungeon.scenes.GameScene;
 import com.shatteredpixel.shatteredpixeldungeon.scenes.InterlevelScene;
 import com.shatteredpixel.shatteredpixeldungeon.sprites.CharSprite;
+import com.shatteredpixel.shatteredpixeldungeon.sprites.ItemSprite;
+import com.shatteredpixel.shatteredpixeldungeon.sprites.ItemSpriteSheet;
 import com.shatteredpixel.shatteredpixeldungeon.sprites.HeroSprite;
 import com.shatteredpixel.shatteredpixeldungeon.sprites.CrystalGuardianSprite;
 import com.shatteredpixel.shatteredpixeldungeon.sprites.CrystalSpireSprite;
@@ -83,6 +93,7 @@ import com.watabou.utils.PathFinder;
 import dev.spdmaker.api.Names;
 import dev.spdmaker.api.level.FloorSpec;
 import dev.spdmaker.bridge.ContentBundles;
+import dev.spdmaker.bridge.FrameTrace;
 import dev.spdmaker.bridge.HeroArchetypes;
 import dev.spdmaker.bridge.LevelFeatures;
 import dev.spdmaker.bridge.MirrorBundles;
@@ -97,6 +108,7 @@ import dev.spdmaker.bridge.RegisteredLevel;
 import dev.spdmaker.bridge.RegisteredWeapon;
 import dev.spdmaker.bridge.RoomEffects;
 import dev.spdmaker.bridge.RoomEffects.SpritePresentation;
+import dev.spdmaker.bridge.RoomItemArt;
 import dev.spdmaker.bridge.RoomMusic;
 import dev.spdmaker.bridge.RoomVisuals;
 import dev.spdmaker.bridge.SentryPresentation;
@@ -108,11 +120,11 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
+import java.lang.reflect.Field;
 import java.security.CodeSource;
 import java.security.ProtectionDomain;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -207,7 +219,10 @@ final class NativeMirror {
 
     boolean requiresScene(MirrorState state) throws IOException {
         MapData next = snapshot(state).map;
+        // A resumed baseline must replace the projection even on the same floor: disconnect
+        // can interrupt a frame after it has already staged geometry, actors or cues.
         return installed == null || installed.depth != state.depth || installed.branch != state.branch
+                || installed.baselineRevision != state.baselineRevision
                 || next.width != geometry.width || next.height != geometry.height || !next.meta.type.equals(geometry.meta.type)
                 || next.meta.variance != geometry.meta.variance || next.meta.theme != geometry.meta.theme
                 || !Objects.equals(next.meta.tiles, geometry.meta.tiles) || !Objects.equals(next.meta.water, geometry.meta.water);
@@ -222,6 +237,7 @@ final class NativeMirror {
     void install(MirrorState state) throws IOException {
         Snapshot snapshot = snapshot(state);
         MapData map = snapshot.map;
+        long start = FrameTrace.begin();
         try {
             BossHealthBar.assignBoss(null);
             playing = null;
@@ -277,6 +293,8 @@ final class NativeMirror {
             throw failure;
         } catch (Exception failure) {
             throw new IOException("Could not install native mirror", failure);
+        } finally {
+            FrameTrace.end(FrameTrace.Phase.MIRROR_COMMIT, start);
         }
     }
 
@@ -286,7 +304,12 @@ final class NativeMirror {
 
     Frame frame(MirrorState state) throws IOException {
         if (requiresScene(state) || Dungeon.level != level) throw invalid("floor changed during update");
-        return new Frame(snapshot(state));
+        long start = FrameTrace.begin();
+        try {
+            return new Frame(snapshot(state));
+        } finally {
+            FrameTrace.end(FrameTrace.Phase.MIRROR_FRAME, start);
+        }
     }
 
     final class Frame {
@@ -298,6 +321,54 @@ final class NativeMirror {
         private boolean heapsStaged, plantsStaged, trapsStaged, blobsStaged;
         private BitSet revealed;
         private IntMap<Saved<Mob>> entering;
+        private IntMap<Heap> cueHeaps;
+
+        /** Display the cue-time heap without touching confirmed contents or consulting the final snapshot. */
+        Heap cueHeap(int cell, RoomItemArt art, boolean hidden, boolean stacked, boolean gold, NativePlay.SceneAccess scene) {
+            if (cueHeaps == null) cueHeaps = new IntMap<>();
+            Heap previous = cueHeaps.remove(cell);
+            if (previous != null) remove(previous.sprite);
+            suppressHeap(cell, true);
+            Heap visual = new Heap();
+            cueHeaps.put(cell, visual); // even empty: suppress the previously installed sprite
+            if (art != null) {
+                visual.pos = cell;
+                visual.seen = true;
+                visual.hidden = hidden;
+                visual.items.add(gold ? new Gold() : art);
+                if (stacked) visual.items.add(art);
+                scene.addHeap(visual);
+                if (gold && art.image() != ItemSpriteSheet.GOLD && visual.sprite != null) {
+                    visual.sprite.view(art).place(cell);
+                    visual.sprite.alpha(hidden ? .1f : 1f);
+                }
+            }
+            return visual;
+        }
+
+        private void suppressHeap(int cell, boolean suppress) {
+            Saved<Heap> saved = heaps.get(cell);
+            if (saved != null && saved.object.sprite != null) {
+                ((RoomItemArt.SpritePresentation) saved.object.sprite).spdBridge$roomSuppressHeap(suppress);
+            }
+        }
+
+        void takeCueHeap(int cell, ItemSprite sprite) {
+            Heap current = cueHeaps == null ? null : cueHeaps.get(cell);
+            if (current != null && current.sprite == sprite) {
+                cueHeaps.remove(cell);
+                suppressHeap(cell, false);
+            }
+        }
+
+        void clearCueHeaps() {
+            if (cueHeaps == null) return;
+            for (IntMap.Entry<Heap> entry : cueHeaps) {
+                remove(entry.value.sprite);
+                suppressHeap(entry.key, false);
+            }
+            cueHeaps = null;
+        }
 
         Frame(Snapshot snapshot) {
             this.snapshot = snapshot;
@@ -308,6 +379,21 @@ final class NativeMirror {
         }
 
         boolean[] nextFov() { return geometryApplied ? null : map.fov; }
+
+        boolean retainsMotion(RoomEffects.Event cue, CharSprite sprite) {
+            Saved<Mob> saved = mobs.get(cue.actor);
+            if (saved == null || saved.object.sprite != sprite || saved.object.pos != cue.to
+                    || saved.object.HP <= 0 || !map.fov[cue.to]) return false;
+            if (entities == null) return saved.record.optInt("pos", -1) == cue.to;
+            for (int i = 0; i < entities.mobs.length(); i++) {
+                JSONObject record = entities.mobs.optJSONObject(i);
+                if (record.optInt("id") != cue.actor) continue;
+                // Keep only identical actor/art state at the motion's final cell.
+                return record.optInt("pos", -1) == cue.to && record.optInt("HP") == saved.object.HP
+                        && jsonEqualsExcept(saved.record, record, MOTION_FIELDS);
+            }
+            return false;
+        }
 
         Char actor(int id) {
             Saved<Mob> arrival = entering == null ? null : entering.get(id);
@@ -337,6 +423,7 @@ final class NativeMirror {
                     revealed = cells;
                     if (!cells.isEmpty()) {
                         applyHeaps(step.heaps, scene, cells);
+                        if (cueHeaps != null) for (IntMap.Entry<Heap> entry : cueHeaps) suppressHeap(entry.key, true);
                         heapsStaged = true;
                     }
                     featureDirty.clear();
@@ -429,9 +516,12 @@ final class NativeMirror {
         Snapshot snapshot = frame.snapshot;
         boolean heroChanged = snapshot.heroChanged(lastHero, lastInventory, lastJournal);
         boolean changedEntities = frame.entities != null;
+        long start = FrameTrace.begin();
         try {
             EntityData actors = frame.entities;
             frame.geometry(scene);
+            if (effects != null) effects.beforeHeapCommit();
+            frame.clearCueHeaps();
             if (heroChanged) {
                 try (MirrorBundles scope = snapshot.heroScope()) { applyHero(snapshot, scope); }
             }
@@ -441,6 +531,7 @@ final class NativeMirror {
                     applyHeaps(snapshot.heaps.data, scene, changedHeaps ? null : frame.revealed);
                 }
             }
+            if (effects != null) effects.afterHeapCommit();
             boolean changedFeatures = state.changed(installed, MirrorSections.FEATURES);
             if (frame.plantsStaged || frame.trapsStaged || changedFeatures) {
                 FeatureData next = snapshot.features.data;
@@ -479,6 +570,8 @@ final class NativeMirror {
             throw failure;
         } catch (Exception failure) {
             throw new IOException("Could not update native mirror", failure);
+        } finally {
+            FrameTrace.end(FrameTrace.Phase.MIRROR_COMMIT, start);
         }
     }
 
@@ -558,23 +651,29 @@ final class NativeMirror {
     void updateAlchemyInventory(MirrorState state) throws IOException {
         Snapshot snapshot = snapshot(state);
         if (!snapshot.heroChanged(lastHero, lastInventory, lastJournal)) return;
+        long start = FrameTrace.begin();
         try (MirrorBundles scope = snapshot.heroScope()) {
             applyHero(snapshot, scope);
         } catch (IOException failure) {
             throw failure;
         } catch (Exception failure) {
             throw new IOException("Could not update alchemy mirror inventory", failure);
+        } finally {
+            FrameTrace.end(FrameTrace.Phase.MIRROR_COMMIT, start);
         }
     }
 
     private Snapshot snapshot(MirrorState state) throws IOException {
         if (validated != null && validated.state == state) return validated;
+        long start = FrameTrace.begin();
         try {
             Snapshot candidate = new Snapshot(state, validated);
             validated = candidate; // All parts, budgets and cross-part constraints passed.
             return candidate;
         } catch (JSONException failure) {
             throw new IOException("Invalid native room snapshot", failure);
+        } finally {
+            FrameTrace.end(FrameTrace.Phase.MIRROR_FRAME, start);
         }
     }
 
@@ -613,7 +712,7 @@ final class NativeMirror {
             MapData oldMap = previous == null ? null : previous.map;
             boolean changedMap = state.changed(old, MirrorSections.MAP);
             boolean changedGrid = state.changed(old, MirrorGrid.SEGMENT);
-            MapMetadata meta = changedMap ? new MapMetadata(json(state.section(MirrorSections.MAP))) : previous.metadata.data;
+            MapMetadata meta = changedMap ? new MapMetadata(json(state.text(MirrorSections.MAP))) : previous.metadata.data;
             map = changedMap || changedGrid ? new MapData(meta, state.section(MirrorGrid.SEGMENT), oldMap) : oldMap;
             // Preserve the old charge for the four grid arrays and their leaves.
             remaining = MAX_NODES - 4 * (1 + map.cells);
@@ -647,7 +746,7 @@ final class NativeMirror {
         private <T> Part<T> part(int id, Part<T> retained, PartReader<T> reader) throws IOException, JSONException {
             if (retained == null) {
                 Check check = new Check(map, remaining);
-                JSONObject raw = id == MirrorSections.MAP ? map.meta.raw : json(state.section(id));
+                JSONObject raw = id == MirrorSections.MAP ? map.meta.raw : json(state.text(id));
                 check.tree(raw, 0, id == MirrorSections.INVENTORY);
                 retained = new Part<>(reader.read(check, raw), check);
             }
@@ -784,13 +883,22 @@ final class NativeMirror {
     }
 
     private static final Set<String> MOTION_HERO = Set.of("pos", "prev_pos", "HP", "time", "buffs");
-    private static final Set<String> HUNGER_TICK = Set.of("time", "level", "partialDamage");
-    private static final Set<String> REGEN_TICK = Set.of("time", Regeneration.PARTIAL_REGEN);
+    private static final Map<Class<?>, BuffTick> BUFF_TICKS = Map.of(
+            Hunger.class, new BuffTick(scalar(Hunger.class, "level"), scalar(Hunger.class, "partialDamage")),
+            Regeneration.class, new BuffTick(scalar(Regeneration.class, Regeneration.PARTIAL_REGEN, "partialRegen")),
+            Poison.class, new BuffTick(scalar(Poison.class, "left")),
+            Burning.class, new BuffTick(scalar(Burning.class, "left"), scalar(Burning.class, "acted"),
+                    scalar(Burning.class, "burnIncrement"), scalar(Burning.class, "next_dmg", "nextHit")),
+            Momentum.class, new BuffTick(scalar(Momentum.class, "stacks", "momentumStacks"),
+                    scalar(Momentum.class, "freerun_turns", "freerunTurns"),
+                    scalar(Momentum.class, "freerun_CD", "freerunCooldown")),
+            // Keep the source for a fading bleed. The scalar also feeds the incoming-damage HUD.
+            Bleeding.class, new BuffTick(scalar(Bleeding.class, "level")));
     private static final Set<String> BUFF_TIME = Set.of("time");
     private int restoredViewDistance;
     private final BitSet tickedBuffs = new BitSet();
 
-    private boolean applyHeroMotion(JSONObject next, Hero hero) throws JSONException {
+    private boolean applyHeroMotion(JSONObject next, Hero hero, MirrorBundles scope) throws JSONException {
         JSONObject before = lastHero.record;
         if (((NativePlay.HeroBuffCache) hero).roomBuffRevision() != buffRevision
                 || level.viewDistance != restoredViewDistance || !jsonEqualsExcept(before, next, MOTION_HERO)) return false;
@@ -806,31 +914,100 @@ final class NativeMirror {
             if (jsonEquals(was, now)) continue;
             Buff live = savedBuffs[i];
             if (live == null || live.target != hero || !attachedBuffs.contains(live)) return false;
-            Class<?> type = live.getClass();
-            Set<String> fields;
-            if (type == Hunger.class || type == Regeneration.class) {
-                // These two vanilla restores assign scalars only. Actor.restoreFromBundle can
-                // allocate a new ID on collision: only update the exact, unscheduled actor.
-                int id = now.optInt("id");
-                if (id <= 0 || live.id() != id || Actor.findById(id) != null) return false;
-                fields = type == Hunger.class ? HUNGER_TICK : REGEN_TICK;
-            } else if (!now.has(ContentBundles.ID) && type.getName().equals(now.opt(TYPE))) {
-                // A validated vanilla record's time is Actor's scheduling field. Do not
-                // rebuild buffs (e.g. the warrior's seal) just to copy that timestamp.
-                fields = BUFF_TIME;
-            } else return false;
-            if (!jsonEqualsExcept(was, now, fields)) return false;
+            if (!exactVanilla(now, live, scope)) return false;
+            BuffTick tick = BUFF_TICKS.get(live.getClass());
+            // Other exact vanilla buffs may only change Actor's timestamp. In all cases
+            // leave the ID, attachment, FX, and any non-serialized state alone.
+            if (tick == null ? !jsonEqualsExcept(was, now, BUFF_TIME) : !tick.accepts(was, now)) return false;
             tickedBuffs.set(i);
         }
         // Commit only after checking the entire record (including equipment, classes and IDs).
         for (int i = tickedBuffs.nextSetBit(0); i >= 0; i = tickedBuffs.nextSetBit(i + 1)) {
             JSONObject record = incoming.getJSONObject(i);
             Buff live = savedBuffs[i];
-            if (live instanceof Hunger || live instanceof Regeneration) live.restoreFromBundle(MirrorBundles.wrap(record));
-            else ((NativePlay.MotionTime) live).roomTime((float) record.optDouble("time", 0));
+            ((NativePlay.MotionTime) live).roomTime((float) record.optDouble("time", 0));
+            BuffTick tick = BUFF_TICKS.get(live.getClass());
+            if (tick != null) for (Scalar scalar : tick.scalars) scalar.copy(live, record);
         }
         applyHeroScalars(next, hero);
         return true;
+    }
+
+    private static boolean exactVanilla(JSONObject record, Object live, MirrorBundles scope) {
+        return !record.has(ContentBundles.ID) && !record.has(ContentBundles.KIND)
+                && live.getClass().getName().equals(record.opt(TYPE)) && scope.objectType(record) == live.getClass();
+    }
+
+    private static final class BuffTick {
+        final Set<String> keys = new HashSet<>();
+        final Scalar[] scalars;
+
+        BuffTick(Scalar... scalars) {
+            this.scalars = scalars;
+            keys.add("time");
+            for (Scalar scalar : scalars) keys.add(scalar.key);
+        }
+
+        boolean accepts(JSONObject before, JSONObject after) {
+            if (!jsonEqualsExcept(before, after, keys)) return false;
+            for (Scalar scalar : scalars) if (!scalar.accepts(after)) return false;
+            return true;
+        }
+    }
+
+    private static final class Scalar {
+        final String key;
+        final Field field;
+
+        Scalar(String key, Field field) {
+            this.key = key;
+            this.field = field;
+        }
+
+        boolean accepts(JSONObject record) {
+            return isScalar(record.opt(key), field.getType());
+        }
+
+        void copy(Object target, JSONObject record) {
+            Object value = record.opt(key);
+            try {
+                if (field.getType() == float.class) field.setFloat(target, ((Number) value).floatValue());
+                else if (field.getType() == boolean.class) field.setBoolean(target, (Boolean) value);
+                else field.setInt(target, ((Number) value).intValue());
+            } catch (IllegalAccessException failure) {
+                throw new IllegalStateException("Cannot copy native mirror scalar " + field, failure);
+            }
+        }
+    }
+
+    private static boolean isScalar(Object value, Class<?> type) {
+        if (type == float.class) return value instanceof Number && Float.isFinite(((Number) value).floatValue());
+        if (type == boolean.class) return value instanceof Boolean;
+        return value instanceof Integer || value instanceof Long && ((Long) value).longValue() == ((Long) value).intValue();
+    }
+
+    private static Scalar scalar(Class<?> owner, String name) { return scalar(owner, name, name); }
+
+    private static Scalar scalar(Class<?> owner, String key, String name) {
+        return new Scalar(key, nativeField(owner, name));
+    }
+
+    private static Field nativeField(Class<?> owner, String name) {
+        try {
+            Field field = owner.getDeclaredField(name);
+            field.setAccessible(true);
+            return field;
+        } catch (NoSuchFieldException failure) {
+            throw new IllegalStateException("Missing native mirror field " + owner.getName() + "." + name, failure);
+        }
+    }
+
+    private static Object nativeValue(Field field, Object target) {
+        try {
+            return field.get(target);
+        } catch (IllegalAccessException failure) {
+            throw new IllegalStateException("Cannot read native mirror field " + field, failure);
+        }
     }
 
     private static void applyHeroScalars(JSONObject next, Hero hero) throws JSONException {
@@ -907,7 +1084,7 @@ final class NativeMirror {
         boolean newPlaceholders = labelsChanged || changedInventory && (lastInventory == null
                 || changedRecords(lastInventory.raw, bag.raw, "placeholders") || changedRecords(lastInventory.raw, bag.raw, "placements"));
         boolean repaint = GameScene.updateItemDisplays || potions || rings || scrolls || newPlaceholders
-                || changedInventory || self.gold != Dungeon.gold || self.energy != Dungeon.energy
+                || self.gold != Dungeon.gold || self.energy != Dungeon.energy
                 || lastHero == null || self != lastHero && anyChanged(lastHero.record, self.record, ITEM_HERO_FIELDS);
         int strength = repaint ? 0 : hero.STR(), flags = repaint ? 0 : itemBuffFlags(hero);
         int charges = repaint ? 0 : weaponCharges(hero), boost = repaint ? 0 : wandBoost(hero);
@@ -926,19 +1103,26 @@ final class NativeMirror {
         }
         boolean changedArt = NativePlay.localHeroArt(self.sheet, self.portrait);
 
-        boolean simple = lastHero != null && !labelsChanged && (!changedInventory || canRebind(bag))
-                && applyHeroMotion(self.record, hero);
+        boolean simple = lastHero != null && !labelsChanged && (!changedInventory || canRebind(bag, scope, newPlaceholders))
+                && applyHeroMotion(self.record, hero, scope);
         int oldBuffStates = 0;
         if (!simple) {
             Set<Buff> oldBuffs = hero.buffs();
             if (sprite != null) oldBuffStates = refreshHeroBuffFx(oldBuffs, false);
-            repaint = restoreHeroInventory(self, bag, hero, oldBuffs, scope, labelsChanged, newPlaceholders, repaint);
+            repaint = restoreHeroInventory(self, bag, hero, oldBuffs, scope, labelsChanged, newPlaceholders,
+                    repaint || changedInventory);
             restoredViewDistance = level.viewDistance;
             attachedBuffs = hero.buffs(); // Includes non-serialized equipment passives, in UI order.
             buffRevision = ((NativePlay.HeroBuffCache) hero).roomBuffRevision();
         } else if (changedInventory) {
-            rebindBackpack(bag, hero, scope);
-            repaint = bindInventory(bag, hero, scope, newPlaceholders, repaint, Dungeon.quickslot);
+            repaint = applyCharges(bag, repaint || !unchangedInventoryLayout);
+            if (unchangedInventoryLayout) {
+                // Advance the baseline, including enclosing bag records, without rebinding slots or items.
+                for (int i = 0; i < bag.ids.length; i++) inventory.get(bag.ids[i]).record = bag.items.get(i);
+            } else {
+                rebindBackpack(bag, hero, scope);
+                repaint = bindInventory(bag, hero, scope, newPlaceholders, repaint, Dungeon.quickslot);
+            }
         }
         hero.resting = self.resting;
         hero.fieldOfView = level.heroFOV;
@@ -985,29 +1169,125 @@ final class NativeMirror {
     private static final Set<String> STACK_FIELDS = Set.of("quickslotpos", "quantity");
     private static final Set<String> BAG_FIELDS = Set.of("quickslotpos", "inventory");
 
-    private boolean canRebind(InventoryData next) {
-        for (int i = 0; i < EQUIPMENT.length; i++) {
-            int id = next.equipped[i];
-            if (id != lastInventory.equipped[i] || id != 0
-                    && !jsonEqualsExcept(lastInventory.raw.optJSONObject(EQUIPMENT[i]), next.raw.optJSONObject(EQUIPMENT[i]), ITEM_SLOT)) {
-                return false;
-            }
-        }
-        // Unchanged equipment and active items remain attached. Changes to an active cloak,
-        // an artifact or a registered proxy take the full vanilla restoration path.
+    private static final Set<String> WAND_CHARGE = Set.of("curCharges", "curChargeKnown", "partialCharge");
+    private static final Set<String> PACK_WAND_CHARGE = Set.of("quickslotpos", "curCharges", "curChargeKnown", "partialCharge");
+    private static final Set<String> STAFF_CHARGE = Set.of("quickslotpos", "wand");
+    private static final Set<String> ARTIFACT_CHARGE = Set.of("quickslotpos", "charge", "partialcharge");
+    private static final Field STAFF_WAND = nativeField(MagesStaff.class, "wand");
+    private static final Scalar ARTIFACT_COUNT = scalar(Artifact.class, "charge");
+    private static final Scalar ARTIFACT_PARTIAL = scalar(Artifact.class, "partialcharge", "partialCharge");
+    private static final Field ROSE_GHOST = nativeField(DriedRose.class, "ghost");
+    private static final Field ROSE_GHOST_ID = nativeField(DriedRose.class, "ghostID");
+    private static final Field ARTIFACT_COOLDOWN = nativeField(Artifact.class, "cooldown");
+    private final BitSet chargedItems = new BitSet();
+    private boolean unchangedInventoryLayout;
+
+    private boolean canRebind(InventoryData next, MirrorBundles scope, boolean newPlaceholders) {
+        if (!Arrays.equals(lastInventory.equipped, next.equipped)) return false;
+        int equipped = 0;
+        for (int id : next.equipped) if (id != 0) equipped++;
+        chargedItems.clear();
+        // Preorder item IDs plus each bag's child count describe the full layout.
+        unchangedInventoryLayout = !newPlaceholders && Arrays.equals(lastInventory.ids, next.ids);
         for (int i = 0; i < next.ids.length; i++) {
             JSONObject record = next.items.get(i);
             Saved<Item> saved = inventory.get(next.ids[i]);
-            if (saved != null && jsonEqualsExcept(saved.record, record, saved.object instanceof Bag ? BAG_FIELDS : ITEM_SLOT)) continue;
-            if (activeCloak(record) || record.has(ContentBundles.ID)
+            if (saved != null) {
+                boolean bag = saved.object instanceof Bag;
+                if (unchangedInventoryLayout) {
+                    JSONArray children = record.optJSONArray("inventory");
+                    unchangedInventoryLayout = !changedRecords(saved.record, record, "quickslotpos")
+                            && (!bag || children != null && saved.record.optJSONArray("inventory").length() == children.length());
+                }
+                if (jsonEqualsExcept(saved.record, record, bag ? BAG_FIELDS : ITEM_SLOT)) continue;
+                if (canCopyCharges(saved, record, scope)) {
+                    chargedItems.set(i);
+                    continue;
+                }
+            }
+            unchangedInventoryLayout = false;
+            // Do not relink equipment/ghost gear, restore an arbitrary artifact or proxy in place,
+            // or change an active cloak's nested buff (including its timer) on the incremental path.
+            if (i < equipped || activeCloak(record) || record.has(ContentBundles.ID)
                     || saved != null && (activeCloak(saved.record) || saved.object instanceof Artifact
                     || saved.record.has(ContentBundles.ID))) return false;
         }
+        if (unchangedInventoryLayout) return true;
         for (Map.Entry<Integer, Saved<Item>> entry : inventory.entrySet()) {
             JSONObject record = entry.getValue().record;
             if ((activeCloak(record) || record.has(ContentBundles.ID)) && !next.idSet.contains(entry.getKey())) return false;
         }
         return true;
+    }
+
+    private static boolean canCopyCharges(Saved<Item> saved, JSONObject record, MirrorBundles scope) {
+        Item item = saved.object;
+        // A charge target must be a validated vanilla instance, not merely assignable to a base class.
+        if (record.has("inventory") || !exactVanilla(record, item, scope)) return false;
+        if (item instanceof Wand) return wandChargeRecord(saved.record, record, PACK_WAND_CHARGE);
+        if (item.getClass() == MagesStaff.class && jsonEqualsExcept(saved.record, record, STAFF_CHARGE)) {
+            Wand wand = (Wand) nativeValue(STAFF_WAND, item);
+            JSONObject before = saved.record.optJSONObject("wand"), after = record.optJSONObject("wand");
+            return wand != null && after != null && exactVanilla(after, wand, scope)
+                    && wandChargeRecord(before, after, WAND_CHARGE);
+        }
+        return item instanceof Artifact && jsonEqualsExcept(saved.record, record, ARTIFACT_CHARGE)
+                && ARTIFACT_COUNT.accepts(record) && ARTIFACT_PARTIAL.accepts(record);
+    }
+
+    private static boolean wandChargeRecord(JSONObject before, JSONObject after, Set<String> fields) {
+        return jsonEqualsExcept(before, after, fields) && isScalar(after.opt("curCharges"), int.class)
+                && isScalar(after.opt("curChargeKnown"), boolean.class) && isScalar(after.opt("partialCharge"), float.class);
+    }
+
+    private boolean applyCharges(InventoryData next, boolean repaint) {
+        for (int i = chargedItems.nextSetBit(0); i >= 0; i = chargedItems.nextSetBit(i + 1)) {
+            Item item = inventory.get(next.ids[i]).object;
+            JSONObject record = next.items.get(i);
+            if (item instanceof Artifact) {
+                repaint = copyArtifactCharge((Artifact) item, record, repaint);
+            } else {
+                Wand wand = item instanceof Wand ? (Wand) item : (Wand) nativeValue(STAFF_WAND, item);
+                if (item != wand) record = record.optJSONObject("wand");
+                boolean known = record.optBoolean("curChargeKnown");
+                int count = record.optInt("curCharges");
+                repaint = repaint || wand.levelKnown && (wand.curChargeKnown != known || known && wand.curCharges != count);
+                wand.curCharges = count;
+                wand.curChargeKnown = known;
+                wand.partialCharge = ((Number) record.opt("partialCharge")).floatValue();
+            }
+        }
+        return repaint;
+    }
+
+    private static boolean copyArtifactCharge(Artifact item, JSONObject record, boolean repaint) {
+        int next = record.optInt("charge");
+        boolean changed = (int) nativeValue(ARTIFACT_COUNT.field, item) != next;
+        boolean rose = item.getClass() == DriedRose.class;
+        // DriedRose.status() can resolve a live actor and rewrite its link. Do not call it here.
+        String oldStatus = changed && !repaint && !rose ? item.status() : null;
+        ARTIFACT_COUNT.copy(item, record);
+        ARTIFACT_PARTIAL.copy(item, record);
+        if (!changed) return repaint;
+        repaint = repaint || (rose ? roseChargeVisible(item) : !Objects.equals(oldStatus, item.status()));
+        if (item.getClass() == HornOfPlenty.class) {
+            // The horn's fill level also changes the icon, even if the charge text is hidden.
+            int image = next >= 8 ? ItemSpriteSheet.ARTIFACT_HORN4 : next >= 5 ? ItemSpriteSheet.ARTIFACT_HORN3
+                    : next >= 2 ? ItemSpriteSheet.ARTIFACT_HORN2 : ItemSpriteSheet.ARTIFACT_HORN1;
+            repaint |= item.image != image;
+            item.image = image;
+        }
+        return repaint;
+    }
+
+    private static boolean roseChargeVisible(Artifact rose) {
+        if (!rose.isIdentified() || rose.cursed || (int) nativeValue(ARTIFACT_COOLDOWN, rose) != 0
+                || nativeValue(ROSE_GHOST, rose) != null) return false;
+        int ghostId = (int) nativeValue(ROSE_GHOST_ID, rose);
+        if (ghostId == 0) return true;
+        Actor linked = Actor.findById(ghostId);
+        return !(linked instanceof DriedRose.GhostHero)
+                && (linked != null || !(Stasis.getStasisAlly() instanceof DriedRose.GhostHero));
     }
 
     private void rebindBackpack(InventoryData next, Hero hero, MirrorBundles scope) throws IOException, JSONException {
@@ -1031,7 +1311,8 @@ final class NativeMirror {
         List<Item> items = bag == null ? null : new ArrayList<>(records.length());
         for (int i = 0; i < records.length(); i++) {
             JSONObject record = records.getJSONObject(i);
-            Saved<Item> saved = inventory.get(next.ids[index++]);
+            int ordinal = index++;
+            Saved<Item> saved = inventory.get(next.ids[ordinal]);
             Item item;
             JSONArray children = record.optJSONArray("inventory");
             boolean rebuildChildren = saved != null && saved.object instanceof Bag
@@ -1043,7 +1324,8 @@ final class NativeMirror {
                 // Bind surviving children before native restore of a new bag. An item moved
                 // into a newly acquired bag still has its original identity and quickslot.
                 if (children != null) index = rebuildBag(null, children, next, index, scope);
-                if (children == null && saved != null && jsonEqualsExcept(saved.record, record, ITEM_SLOT)) item = saved.object;
+                if (children == null && saved != null && (chargedItems.get(ordinal)
+                        || jsonEqualsExcept(saved.record, record, ITEM_SLOT))) item = saved.object;
                 else if (saved != null && saved.object.stackable && !(saved.object instanceof Dewdrop)
                         && jsonEqualsExcept(saved.record, record, STACK_FIELDS)) item = saved.object.quantity(record.getInt("quantity"));
                 else item = load(record, Item.class);
@@ -1203,8 +1485,15 @@ final class NativeMirror {
             for (IntMap.Entry<Saved<Mob>> entry : mobs) {
                 Mob old = entry.value.object;
                 Saved<Mob> replacement = nextMobs.get(entry.key);
-                if (old.sprite == null || replacement != null && replacement.object == old) continue;
+                if (old.sprite == null) continue;
                 Mob incoming = replacement == null ? null : replacement.object;
+                if (incoming != null && effects != null && effects.cancelTerminal(old.sprite)) {
+                    for (Buff buff : old.buffs()) buff.fx(false);
+                    old.sprite = null;
+                    if (replacement.object == old) old.HP = replacement.record.getInt("HP");
+                    continue;
+                }
+                if (incoming == old) continue;
                 if (incoming != null && incoming.getClass() == old.getClass()
                         && incoming.spriteClass == old.spriteClass
                         && !changedRecords(entry.value.record, replacement.record, ContentBundles.ID)
@@ -1417,8 +1706,9 @@ final class NativeMirror {
             Ally ally = allies.get(data.id);
             // Keep the same sprite if this ally was introduced during motion playback.
             if (ally == null || ally.seat != data.seat || ally.hero.heroClass != data.heroClass || ally.tier != data.tier
+                    || ally.sprite.parent == null || !ally.sprite.alive || ally.hero.sprite != ally.sprite
                     || !Objects.equals(ally.sheet, data.sheet)) {
-                if (ally != null) remove(ally.sprite);
+                if (ally != null && ally.hero.sprite == ally.sprite) remove(ally.sprite);
                 ally = addAlly(data, data.pos, data.hp, scene);
             }
             if (ally.hero.pos != data.pos) {
@@ -1437,7 +1727,8 @@ final class NativeMirror {
             boolean retained = false;
             for (AllyData data : allyData) if (data.id == entry.getKey()) { retained = true; break; }
             if (!retained) {
-                remove(entry.getValue().sprite);
+                Ally ally = entry.getValue();
+                if (ally.hero.sprite == ally.sprite) remove(ally.sprite);
                 it.remove();
             }
         }
@@ -2249,6 +2540,9 @@ final class NativeMirror {
                     if (Weapon.class.isAssignableFrom(owner) && data.has("enchantment")) {
                         type(object(data.opt("enchantment"), "weapon enchantment"), Weapon.Enchantment.class);
                     }
+                    if (owner == MagesStaff.class && data.has("wand")) {
+                        type(object(data.opt("wand"), "staff wand"), Wand.class);
+                    }
                     if (DriedRose.class.isAssignableFrom(owner)) {
                         if (data.has("weapon")) type(object(data.opt("weapon"), "ghost weapon"), MeleeWeapon.class);
                         if (data.has("armor")) type(object(data.opt("armor"), "ghost armor"), Armor.class);
@@ -2493,9 +2787,8 @@ final class NativeMirror {
         return domain == null ? null : domain.getCodeSource();
     }
 
-    private static JSONObject json(byte[] bytes) throws IOException, JSONException {
-        String text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
-        // The platform JSON parser recurses. Bound nesting before giving it remote text.
+    private static JSONObject json(String text) throws IOException, JSONException {
+        // The platform JSON parser recurses. Bound nesting before giving it either transport's text.
         boolean quoted = false, escape = false;
         int nesting = 0;
         for (int i = 0; i < text.length(); i++) {

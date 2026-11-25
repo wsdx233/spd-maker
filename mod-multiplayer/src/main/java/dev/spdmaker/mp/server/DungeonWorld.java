@@ -80,6 +80,7 @@ import dev.spdmaker.bridge.BuffHooks;
 import dev.spdmaker.bridge.ContentBundles;
 import dev.spdmaker.bridge.FloorRoutes;
 import dev.spdmaker.bridge.FloorTransition;
+import dev.spdmaker.bridge.FrameTrace;
 import dev.spdmaker.bridge.GameEvents;
 import dev.spdmaker.bridge.HeroArchetypes;
 import dev.spdmaker.bridge.ItemRoomConfirmations;
@@ -160,6 +161,7 @@ public final class DungeonWorld implements AutoCloseable {
         Char target;
         int highestAscent;
         final IdentityHashMap<Item, Integer> ids = new IdentityHashMap<>();
+        final IdentityHashMap<Item, Boolean> seenItems = new IdentityHashMap<>();
         int nextItem = 1;
         final WorldMirror.PlayerSections sections = new WorldMirror.PlayerSections();
         int[] mirrorItemIds = new int[0];
@@ -198,6 +200,8 @@ public final class DungeonWorld implements AutoCloseable {
         }
     }
 
+    enum WalkPace { CLOCK, REPLAYING, LANDED }
+
     private static final class AutoAction {
         final HeroAction cellAction;
         final int target;
@@ -232,6 +236,7 @@ public final class DungeonWorld implements AutoCloseable {
         }
 
         boolean approachingGrave() { return grave != null && turnsLeft < 0; }
+        boolean walking() { return cellAction != null || approachingGrave(); }
     }
 
     private static final class PendingPrompt {
@@ -556,7 +561,7 @@ public final class DungeonWorld implements AutoCloseable {
         return ((Authority.HeroAccess) hero).authorityInterrupts();
     }
 
-    Wire.Action nextAutomaticStep(int seat, int round, int depth, int branch, long now) {
+    Wire.Action nextAutomaticStep(int seat, int round, int depth, int branch, long now, WalkPace pace) {
         Player player = players.get(seat);
         AutoAction automatic = player.automatic;
         if (automatic == null) return null;
@@ -564,7 +569,8 @@ public final class DungeonWorld implements AutoCloseable {
             stopAutomaticAction(player);
             return null;
         }
-        if (now - automatic.nextStepAt < 0) return null;
+        if (automatic.walking() && pace == WalkPace.REPLAYING) return null;
+        if ((!automatic.walking() || pace != WalkPace.LANDED) && now - automatic.nextStepAt < 0) return null;
         Wire.Command command = automatic.approachingGrave() ? Wire.Command.NATIVE_CELL
                 : automatic.grave != null ? Wire.Command.REVIVE
                 : automatic.cellAction == null ? Wire.Command.REST : Wire.Command.NATIVE_CELL;
@@ -572,26 +578,26 @@ public final class DungeonWorld implements AutoCloseable {
     }
 
     boolean isAutomaticStep(int seat, Wire.Action action) { return players.get(seat).queuedStep == action; }
-    private void continueAfterStep(Player player, AutoAction automatic, int beforeInterrupts) {
-        continueAfterStep(player, automatic, beforeInterrupts, 0);
+    private void continueAfterStride(Player player, AutoAction automatic, int beforeInterrupts, long now, int from) {
+        // Use the speed captured at liftoff (before terrain and other actors can change it).
+        float speed = Authority.effects().strideSpeed(player, from, player.hero.pos);
+        continueAfterStep(player, automatic, beforeInterrupts, now, speed);
     }
 
-    private void continueAfterStep(Player player, AutoAction automatic, int beforeInterrupts, long pickupApproachStart) {
-        // Native getCloser updates pos synchronously; the displayed stride runs while this
-        // deadline is pending. Never add another wait for its completion on the client.
-        automatic.nextStepAt = pickupApproachStart != 0 ? pickupApproachStart + AUTO_STEP_INTERVAL
-                : nextStepDeadline(System.nanoTime(), automatic.nextStepAt, automatic.cellAction != null || automatic.approachingGrave());
+    private void continueAfterStep(Player player, AutoAction automatic, int beforeInterrupts, long now, float speed) {
+        automatic.nextStepAt = nextStepDeadline(now, automatic.nextStepAt, automatic.walking(), speed);
         automatic.interrupts = beforeInterrupts;
         automatic.pos = player.hero.pos;
         automatic.hp = player.hero.HP;
         if (canContinue(player, automatic)) player.automatic = automatic;
     }
 
-    static long nextStepDeadline(long now, long previous, boolean walking) {
+    static long nextStepDeadline(long now, long previous, boolean walking, float speed) {
+        long interval = walking ? Math.round(AUTO_STEP_INTERVAL / (double) speed) : AUTO_STEP_INTERVAL;
         // Keep a steady beat across normal tick jitter, but never accumulate catch-up
         // steps after waiting for votes, a slow frame, or starting a fresh route.
         long late = now - previous;
-        return (walking && previous != 0 && late >= 0 && late <= AUTO_STEP_INTERVAL / 3 ? previous : now) + AUTO_STEP_INTERVAL;
+        return (walking && previous != 0 && late >= 0 && late <= interval / 3 ? previous : now) + interval;
     }
 
     Wire.Prompt prompt(int seat) {
@@ -1170,19 +1176,22 @@ public final class DungeonWorld implements AutoCloseable {
 
     /** Group votes authorize one party transfer; split floors resolve only their own occupants. */
     public void resolve(LevelWorldContext floor, Map<Integer, Wire.Action> actions, boolean combatRound) {
-        resolve(floor, actions, combatRound, false);
+        resolve(floor, actions, combatRound, false, System.nanoTime());
     }
 
     /** A peaceful window can retain its tokens only if this resolution didn't enter combat. */
-    boolean resolve(LevelWorldContext floor, Map<Integer, Wire.Action> actions, boolean combatRound, boolean checkCombat) {
+    boolean resolve(LevelWorldContext floor, Map<Integer, Wire.Action> actions, boolean combatRound, boolean checkCombat, long now) {
         if (closed || finished()) return false;
+        long start = FrameTrace.begin();
         try (Authority.Scope world = authority.enter(); Authority.Scope mounted = mount(floor)) {
-            resolveMounted(floor, actions, combatRound);
+            resolveMounted(floor, actions, combatRound, now);
             return checkCombat && !finished() && inCombat();
+        } finally {
+            FrameTrace.end(FrameTrace.Phase.HOST_RESOLVE, start);
         }
     }
 
-    private void resolveMounted(LevelWorldContext floor, Map<Integer, Wire.Action> actions, boolean combatRound) {
+    private void resolveMounted(LevelWorldContext floor, Map<Integer, Wire.Action> actions, boolean combatRound, long now) {
         try (Authority.Scope travel = authority.travelWith(this::requestTravel);
              Authority.Scope transit = authority.transitWith(this::requestTransit);
              Authority.Scope escape = RoomVault.captureEscape(this::requestVaultEscape)) {
@@ -1246,13 +1255,19 @@ public final class DungeonWorld implements AutoCloseable {
                     forced.remove(nextPlayer);
                     // A preceding mob/buff can change control even after a packet was accepted.
                     if (incapacitated(nextPlayer) ? forcedTurn(nextPlayer)
-                            : submittedTurn(nextPlayer, actions.get(nextPlayer.seat.id))) {
+                            : submittedTurn(nextPlayer, actions.get(nextPlayer.seat.id), now)) {
+                        FrameTrace.add(FrameTrace.Value.TURNS, 1);
                         advanced.add(nextPlayer);
                         // Opening a selector or declining a prompt does not advance sleeping allies.
                         advancingForced = true;
                     }
                 } else {
-                    simulate(next);
+                    long start = FrameTrace.begin();
+                    try {
+                        simulate(next);
+                    } finally {
+                        FrameTrace.end(FrameTrace.Phase.HOST_ACTOR_SIM, start);
+                    }
                 }
                 // The next actor, its effects, and movement reveal records all consume this
                 // boundary. Do not defer a real sight change until publication.
@@ -1358,7 +1373,7 @@ public final class DungeonWorld implements AutoCloseable {
         return access.authorityTime() > time;
     }
 
-    private boolean submittedTurn(Player player, Wire.Action action) {
+    private boolean submittedTurn(Player player, Wire.Action action, long now) {
         boolean automaticStep = player.queuedStep == action;
         AutoAction continuation = automaticStep ? player.automatic : null;
         player.queuedStep = null;
@@ -1372,7 +1387,7 @@ public final class DungeonWorld implements AutoCloseable {
         } else {
             stopAutomaticAction(player);
         }
-        if (semantic(action.command)) return semanticTurn(player, action, continuation);
+        if (semantic(action.command)) return semanticTurn(player, action, continuation, now);
         Hero hero = player.hero;
         float time = access(hero).authorityTime();
         int pos = hero.pos;
@@ -1387,7 +1402,7 @@ public final class DungeonWorld implements AutoCloseable {
                 || command == Wire.Command.REVIVE;
     }
 
-    private boolean semanticTurn(Player player, Wire.Action action, AutoAction continuation) {
+    private boolean semanticTurn(Player player, Wire.Action action, AutoAction continuation, long now) {
         Hero hero = player.hero;
         Authority.ActorAccess access = access(hero);
         try (Authority.Scope member = authority.route(player)) {
@@ -1413,9 +1428,9 @@ public final class DungeonWorld implements AutoCloseable {
                 switch (action.command) {
                     case NATIVE_CELL:
                         Grave grave = continuation == null ? graveAt(player, action.target) : continuation.grave;
-                        if (grave == null) nativeCell(player, action.target, continuation);
+                        if (grave == null) nativeCell(player, action.target, continuation, now);
                         else if (atGrave(player, grave)) confirmRevival(player, grave);
-                        else approachGrave(player, continuation == null ? new AutoAction(grave, true) : continuation);
+                        else approachGrave(player, continuation == null ? new AutoAction(grave, true) : continuation, now);
                         break;
                     case ITEM_ACTION:
                         String token = offeredAction(player, action, owned);
@@ -1438,7 +1453,7 @@ public final class DungeonWorld implements AutoCloseable {
                         if (continuation == null) hero.rest(action.target == 1);
                         else hero.act(); // Vanilla spends subsequent rest ticks and can interrupt them.
                         if (hero.resting) {
-                            continueAfterStep(player, continuation != null ? continuation : new AutoAction(null, 1, null, 0), restInterrupts);
+                            continueAfterStep(player, continuation != null ? continuation : new AutoAction(null, 1, null, 0), restInterrupts, now, 1f);
                         }
                         break;
                     case SEARCH:
@@ -1508,7 +1523,7 @@ public final class DungeonWorld implements AutoCloseable {
         return best < 0 ? null : PathFinder.find(player.hero.pos, best, passable);
     }
 
-    private void approachGrave(Player player, AutoAction approach) {
+    private void approachGrave(Player player, AutoAction approach, long now) {
         if (!visibleGrave(player, approach.grave)) return;
         PathFinder.Path path = gravePath(player, approach.grave);
         if (path == null) {
@@ -1517,11 +1532,11 @@ public final class DungeonWorld implements AutoCloseable {
         }
         Hero hero = player.hero;
         if (approach.nextStepAt == 0) hero.checkVisibleMobs();
-        int interruptsBefore = interrupts(hero), hpBefore = hero.HP;
+        int from = hero.pos, interruptsBefore = interrupts(hero), hpBefore = hero.HP;
         int step = path.getFirst();
         hero.curAction = new HeroAction.Move(step);
         ((Authority.HeroAccess) hero).authorityContinueAction();
-        if (hero.pos == step && hero.HP >= hpBefore) continueAfterStep(player, approach, interruptsBefore);
+        if (hero.pos != from && hero.pos == step && hero.HP >= hpBefore) continueAfterStride(player, approach, interruptsBefore, now, from);
     }
 
     private boolean canRevive(Player player, Grave grave) {
@@ -1544,7 +1559,7 @@ public final class DungeonWorld implements AutoCloseable {
         // A ritual costs one real turn even under effects that replace Hero.spendConstant.
         player.hero.fixTime(-Actor.TICK);
         automatic.turnsLeft--;
-        continueAfterStep(player, automatic, interrupts(player.hero));
+        continueAfterStep(player, automatic, interrupts(player.hero), System.nanoTime(), 1f);
     }
 
     private void revive(Player rescuer, Grave grave) {
@@ -1587,7 +1602,7 @@ public final class DungeonWorld implements AutoCloseable {
         player.prompt.openerId = openerId;
     }
 
-    private void nativeCell(Player player, int cell, AutoAction continuation) {
+    private void nativeCell(Player player, int cell, AutoAction continuation, long now) {
         Hero hero = player.hero;
         Level level = Dungeon.level;
         if (continuation == null) hero.checkVisibleMobs();
@@ -1632,7 +1647,6 @@ public final class DungeonWorld implements AutoCloseable {
         Heap.Type heapType = heap == null ? null : heap.type;
         Item heapItem = heap == null ? null : heap.peek();
         int terrain = continuation == null ? Dungeon.level.map[cell] : 0;
-        long approachStart = selected instanceof HeroAction.PickUp && before != cell ? System.nanoTime() : 0;
         if (continuation == null) hero.act();
         else ((Authority.HeroAccess) hero).authorityContinueAction();
         if (teammate != null && teammate != player && hero.pos == cell && teammate.hero.pos == before) {
@@ -1642,10 +1656,9 @@ public final class DungeonWorld implements AutoCloseable {
         // don't resolve the click again, even when interacting moved the hero.
         if (hero.curAction == selected && hero.pos != before
                 && (!(selected instanceof HeroAction.Move) || hero.pos != cell)) {
-            long pickupApproachStart = hero.pos == cell ? approachStart : 0;
-            if (continuation != null) continueAfterStep(player, continuation, beforeInterrupts, pickupApproachStart);
+            if (continuation != null) continueAfterStride(player, continuation, beforeInterrupts, now, before);
             else if (heap == null || heap.type == heapType && heap.peek() == heapItem) {
-                continueAfterStep(player, new AutoAction(selected, cell, heap, terrain), beforeInterrupts, pickupApproachStart);
+                continueAfterStride(player, new AutoAction(selected, cell, heap, terrain), beforeInterrupts, now, before);
             }
         }
     }
@@ -1755,6 +1768,7 @@ public final class DungeonWorld implements AutoCloseable {
             float time = access.authorityTime();
             access.authorityBegin();
             try {
+                FrameTrace.add(FrameTrace.Value.ACTORS_RUN, 1);
                 access.authorityAct();
                 if (access.authorityTime() <= time && Actor.findById(actor.id()) == actor) {
                     // Some actors spend the routed hero's cooldown. An idle teammate may be
@@ -2469,6 +2483,15 @@ public final class DungeonWorld implements AutoCloseable {
     }
 
     private void refreshVisionIfNeeded(LevelWorldContext floor, boolean forced) {
+        long start = FrameTrace.begin();
+        try {
+            refreshVisionMounted(floor, forced);
+        } finally {
+            FrameTrace.end(FrameTrace.Phase.HOST_VISION, start);
+        }
+    }
+
+    private void refreshVisionMounted(LevelWorldContext floor, boolean forced) {
         // Sample even when forced, so subsequent automatic actors compare with the
         // floor we actually observed, including arrivals, revivals and talent upgrades.
         if (!sightInputs.changed(floor) && !forced) {
@@ -2487,6 +2510,7 @@ public final class DungeonWorld implements AutoCloseable {
             }
             return;
         }
+        FrameTrace.add(FrameTrace.Value.VISION_REFRESHES, 1);
         observeFloor(floor);
     }
 
@@ -2530,8 +2554,14 @@ public final class DungeonWorld implements AutoCloseable {
     }
 
     private WorldMirror mirrorMounted(Player player) {
-        return WorldMirror.capture(player, floorMembers(), player.fog.remembered, player.fog.statics,
-                player.fog.metadata, player.mirrorItemIds);
+        long start = FrameTrace.begin();
+        try {
+            FrameTrace.add(FrameTrace.Value.MIRROR_CAPTURES, 1);
+            return WorldMirror.capture(player, floorMembers(), player.fog.remembered, player.fog.statics,
+                    player.fog.metadata, player.mirrorItemIds);
+        } finally {
+            FrameTrace.end(FrameTrace.Phase.HOST_MIRROR_CAPTURE, start);
+        }
     }
 
     private static void prepareMirrorItemIds(Player player) {
@@ -2577,14 +2607,14 @@ public final class DungeonWorld implements AutoCloseable {
 
     Publication publication(int seat, int revision, int round, boolean combat, int remainingMillis,
                             Map<Integer, Wire.Decision> decisions, Map<Integer, Integer> waitRounds,
-                            Map<Integer, Wire.Action> actions, boolean captureMirror, int lastPromptId) {
+                            Map<Integer, Wire.Action> actions, boolean captureMirror, int lastPromptId, Wire.Snapshot previous) {
         Player player = players.get(seat);
         if (closed || player == null) throw new IllegalArgumentException("Unknown seat");
         try (Authority.Scope world = authority.enter(); Authority.Scope mounted = mount(player.floor);
              Authority.Scope member = authority.route(player)) {
             boolean prepareMirror = captureMirror || authority.hasPendingEffects(player);
             Wire.Snapshot snapshot = snapshotMounted(player, revision, round, combat, remainingMillis, decisions, waitRounds,
-                    actions, prepareMirror);
+                    actions, prepareMirror, previous);
             if (!prepareMirror && authority.hasPendingEffects(player)) {
                 prepareMirrorItemIds(player);
                 prepareMirror = true;
@@ -2602,14 +2632,41 @@ public final class DungeonWorld implements AutoCloseable {
         if (closed || player == null) throw new IllegalArgumentException("Unknown seat");
         try (Authority.Scope world = authority.enter(); Authority.Scope mounted = mount(player.floor);
              Authority.Scope member = authority.route(player)) {
-            return snapshotMounted(player, revision, round, combat, remainingMillis, decisions, waitRounds, actions, false);
+            return snapshotMounted(player, revision, round, combat, remainingMillis, decisions, waitRounds, actions, false, null);
         }
     }
 
     private Wire.Snapshot snapshotMounted(Player player, int revision, int round, boolean combat, int remainingMillis,
                                           Map<Integer, Wire.Decision> decisions, Map<Integer, Integer> waitRounds,
-                                          Map<Integer, Wire.Action> actions, boolean prepareMirror) {
+                                          Map<Integer, Wire.Action> actions, boolean prepareMirror, Wire.Snapshot previous) {
+        long start = FrameTrace.begin();
+        try {
+            return projectSnapshot(player, revision, round, combat, remainingMillis, decisions, waitRounds,
+                    actions, prepareMirror, previous);
+        } finally {
+            FrameTrace.end(FrameTrace.Phase.HOST_SNAPSHOT, start);
+        }
+    }
+
+    private Wire.Snapshot projectSnapshot(Player player, int revision, int round, boolean combat, int remainingMillis,
+                                          Map<Integer, Wire.Decision> decisions, Map<Integer, Integer> waitRounds,
+                                          Map<Integer, Wire.Action> actions, boolean prepareMirror, Wire.Snapshot previous) {
         Level level = Dungeon.level;
+        boolean reuseWorld = previous != null && !prepareMirror;
+        List<Wire.Entity> entities = reuseWorld ? previous.entities : snapshotEntities(player, level);
+        List<Wire.Stack> inventory = reuseWorld ? previous.inventory : snapshotInventory(player, prepareMirror,
+                previous == null ? List.of() : previous.inventory);
+        Wire.Stair stairs = reuseWorld ? previous.stair : partyWon || !player.alive() ? Wire.Stair.NONE : stair(player.hero);
+        byte[] remembered = player.fog.remembered;
+        byte[] tiles = previous != null && (reuseWorld || Arrays.equals(remembered, previous.tiles))
+                ? previous.tiles : remembered.clone();
+        byte[] visible = reuseWorld ? previous.visible : snapshotVisibility(player.fov(), previous == null ? null : previous.visible);
+        return Wire.Snapshot.projected(revision, round, Dungeon.depth, Dungeon.branch, mode, stairs,
+                level.width(), level.height(), combat, remainingMillis, tiles, entities, inventory,
+                Math.min(4, (Dungeon.depth - 1) / 5), visible, snapshotMembers(player, decisions, waitRounds, actions), previous);
+    }
+
+    private List<Wire.Entity> snapshotEntities(Player player, Level level) {
         List<Wire.Entity> entities = new ArrayList<>();
         for (Player other : floorMembers()) {
             Hero hero = other.hero;
@@ -2638,23 +2695,59 @@ public final class DungeonWorld implements AutoCloseable {
             entities.add(new Wire.Entity(heap.pos + 1, Wire.Kind.HEAP, wireName(name), heap.pos,
                     0, 0, heap.type.name(), heapImage(heap)));
         }
-        List<Wire.Stack> inventory = new ArrayList<>();
-        int mirrorCount = 0;
-        for (Item item : player.hero.belongings) {
-            int quantity = item.quantity();
-            if (quantity <= 0 && !prepareMirror) continue;
-            int id = itemId(player, item);
-            if (prepareMirror) addMirrorItemId(player, mirrorCount++, id);
-            if (quantity <= 0 || inventory.size() >= 256) continue;
-            String content = ContentBundles.id(item);
-            inventory.add(new Wire.Stack(id, wireName(item.name()), quantity,
-                    item.isEquipped(player.hero), content == null ? "" : content, nativeImage(item)));
+        return entities;
+    }
+
+    private static List<Wire.Stack> snapshotInventory(Player player, boolean prepareMirror, List<Wire.Stack> previous) {
+        List<Wire.Stack> changed = null;
+        int count = 0, mirrorCount = 0;
+        boolean lost = player.hero.belongings.lostInventory();
+        IdentityHashMap<Item, Boolean> seen = player.seenItems;
+        try {
+            for (Item item : player.hero.belongings) {
+                // Match Belongings.contains' lost-inventory semantics without searching the bag per ID.
+                if (!lost || item.keptThroughLostInventory()) seen.put(item, Boolean.TRUE);
+                int quantity = item.quantity();
+                if (quantity <= 0 && !prepareMirror) continue;
+                int id = itemId(player, item);
+                if (prepareMirror) addMirrorItemId(player, mirrorCount++, id);
+                if (quantity <= 0 || count >= 256) continue;
+                String name = wireName(item.name()), content = ContentBundles.id(item);
+                if (content == null) content = "";
+                boolean equipped = item.isEquipped(player.hero);
+                int image = nativeImage(item);
+                Wire.Stack old = count < previous.size() ? previous.get(count) : null;
+                if (old == null || old.id != id || old.quantity != quantity || old.equipped != equipped
+                        || old.image != image || !old.contentId.equals(content) || !old.name.equals(name)) {
+                    if (changed == null) changed = new ArrayList<>(previous.subList(0, count));
+                    changed.add(new Wire.Stack(id, name, quantity, equipped, content, image));
+                } else if (changed != null) changed.add(old);
+                count++;
+            }
+            player.ids.keySet().retainAll(seen.keySet());
+        } finally {
+            seen.clear();
         }
         if (prepareMirror) finishMirrorItemIds(player, mirrorCount);
-        player.ids.keySet().removeIf(item -> !player.hero.belongings.contains(item));
-        Wire.Stair stairs = partyWon || !player.alive() ? Wire.Stair.NONE : stair(player.hero);
-        byte[] visible = new byte[level.length()];
-        for (int i = 0; i < visible.length; i++) visible[i] = (byte) (player.fov()[i] ? 1 : 0);
+        if (changed != null) return changed;
+        return count == previous.size() ? previous : new ArrayList<>(previous.subList(0, count));
+    }
+
+    private static byte[] snapshotVisibility(boolean[] fov, byte[] previous) {
+        int common = 0;
+        if (previous != null && previous.length == fov.length) {
+            while (common < fov.length && previous[common] == (fov[common] ? 1 : 0)) common++;
+            if (common == fov.length) return previous;
+        }
+        byte[] visible = new byte[fov.length];
+        if (common != 0) System.arraycopy(previous, 0, visible, 0, common);
+        for (int i = common; i < fov.length; i++) visible[i] = (byte) (fov[i] ? 1 : 0);
+        return visible;
+    }
+
+    private List<Wire.Member> snapshotMembers(Player player, Map<Integer, Wire.Decision> decisions,
+                                               Map<Integer, Integer> waitRounds, Map<Integer, Wire.Action> actions) {
+        int cells = Dungeon.level.length();
         List<Wire.Member> members = new ArrayList<>(players.size());
         for (Player other : players.values()) {
             Hero hero = other.hero;
@@ -2670,17 +2763,14 @@ public final class DungeonWorld implements AutoCloseable {
             }
             effects.sort(Comparator.comparingInt((Wire.Effect effect) -> effect.icon).thenComparing(effect -> effect.name));
             int hp = Math.max(0, hero.HP);
-            int cell = sameFloor ? Math.max(0, Math.min(hero.pos, level.length() - 1)) : -1;
+            int cell = sameFloor ? Math.max(0, Math.min(hero.pos, cells - 1)) : -1;
             Wire.Intent intent = sameFloor ? preview(player, other, actions.get(other.seat.id)) : null;
             members.add(new Wire.Member(other.seat.id, other.seat.name, depth, branch, cell,
                     hp, Math.max(hp, hero.HT), hero.lvl, other.seat.heroClass, hero.tier(), effects,
                     decisions.getOrDefault(other.seat.id, Wire.Decision.OFFLINE), waitRounds.getOrDefault(other.seat.id, 0),
                     other.seat.color, intent));
         }
-        int theme = Math.min(4, (Dungeon.depth - 1) / 5);
-        return new Wire.Snapshot(revision, round, Dungeon.depth, Dungeon.branch, mode, stairs,
-                level.width(), level.height(), combat, remainingMillis, player.fog.remembered.clone(), entities, inventory,
-                theme, visible, members);
+        return members;
     }
 
     private Wire.Intent preview(Player viewer, Player owner, Wire.Action action) {

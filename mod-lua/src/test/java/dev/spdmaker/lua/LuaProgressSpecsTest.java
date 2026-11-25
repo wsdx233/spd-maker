@@ -35,9 +35,10 @@ public class LuaProgressSpecsTest {
 
     @Test public void rejectsInvalidDefinitionsAndTracksStructuralChanges() throws IOException {
         assertFalse(compile(DECLARATIONS).sameRegistrations(compile(DECLARATIONS.replace("tier=2", "tier=3"))));
-        for (String declaration : List.of("challenge('x', { tier=1 })", "challenge('x', { name=' ' })",
+        assertTrue(compile("spd.badge('x', {})").sameRegistrations(compile("spd.badge('x', {unknown=true})")));
+        for (String declaration : List.of("challenge('x', { tier=1, name=false })", "challenge('x', { name=' ' })",
                 "badge('x', { tier=0 })", "badge('x', { tier=1.5 })", "badge('x', { icon='badge.jpg' })",
-                "challenge('x', { icon='../challenge.png' })", "badge('x', { unknown=true })")) {
+                "challenge('x', { icon='../challenge.png' })")) {
             assertThrows(declaration, IOException.class, () -> compile("spd." + declaration));
         }
     }

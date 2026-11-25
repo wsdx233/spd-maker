@@ -8,12 +8,14 @@ import java.util.Objects;
 /** Native instance operations. The host delivers all replies on the game's render lane. */
 public interface PlatformHostBridge {
     default boolean managesInstances() { return false; }
+    default boolean supportsRemoteDebug() { return false; }
     default boolean multiplayerBlocked() { return false; }
     void snapshot(Reply<Snapshot> callback);
     default void create(String id, String label, Reply<Void> callback) { unsupported(callback); }
     default void prepareSwitch(String id, Reply<Restart> callback) { unsupported(callback); }
     default void change(Mod mod, boolean enabled, boolean delete, Reply<Restart> callback) { unsupported(callback); }
     default void choose(boolean pack, Reply<Import> callback) { unsupported(callback); }
+    /** A nonempty key replaces the existing password verbatim; an empty key keeps it. */
     default void setPush(Push config, String key, Reply<Void> callback) { unsupported(callback); }
     default void openModsFolder(Reply<Void> callback) { unsupported(callback); }
 
@@ -54,11 +56,28 @@ public interface PlatformHostBridge {
         }
     }
     final class Push {
-        public final boolean development, enabled;
+        public final boolean development, reflection;
+        /** Effective listener state in a snapshot; requested listener state in setPush. */
+        public final boolean enabled;
         public final String bind;
         public final int port;
+        /** Local UI snapshot only. Do not include credentials in remote status or diagnostics. */
+        public final String password;
+        public final List<String> endpoints;
+
         public Push(boolean development, boolean enabled, String bind, int port) {
-            this.development = development; this.enabled = enabled; this.bind = bind; this.port = port;
+            this(development, enabled, bind, port, false, "", Collections.emptyList());
+        }
+
+        public Push(boolean development, boolean enabled, String bind, int port, boolean reflection,
+                    String password, List<String> endpoints) {
+            this.development = development;
+            this.enabled = enabled;
+            this.bind = bind;
+            this.port = port;
+            this.reflection = reflection;
+            this.password = password;
+            this.endpoints = Collections.unmodifiableList(new ArrayList<>(endpoints));
         }
     }
     final class Host {

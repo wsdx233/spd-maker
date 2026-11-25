@@ -4,12 +4,12 @@ import android.content.Context;
 import android.system.ErrnoException;
 import android.system.Os;
 import dev.spdmaker.api.Names;
+import dev.spdmaker.api.runtime.DebugConfig;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
-import java.net.InetAddress;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
@@ -21,7 +21,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 public final class InstanceStore {
-    private static final String CONFIG = "lua-push.properties";
+    private static final String CONFIG = DebugConfig.FILE;
     private final File files;
 
     public InstanceStore(Context context) throws IOException { files = context.getFilesDir().getCanonicalFile(); }
@@ -33,7 +33,7 @@ public final class InstanceStore {
     }
 
     public static boolean reservedMod(String id) {
-        return "spd".equals(id) || "spd_api".equals(id) || "spd_bridge".equals(id)
+        return "vanilla".equals(id) || "spd".equals(id) || "spd_api".equals(id) || "spd_bridge".equals(id)
                 || "spd_lua".equals(id) || "spd_android_launcher".equals(id) || "spd_multiplayer".equals(id);
     }
 
@@ -171,7 +171,7 @@ public final class InstanceStore {
     private static void checkMixinCapacity(List<Mod> installed) throws IOException {
         int count = 0;
         for (Mod mod : installed) if (mod.enabled && mod.mixin && ++count >= Tier3Archive.MAX_MODS) {
-            throw new IOException("At most four Tier 3 mods can be active.");
+            throw new IOException("At most " + Tier3Archive.MAX_MODS + " Tier 3 mods can be active.");
         }
     }
 
@@ -195,7 +195,6 @@ public final class InstanceStore {
                     for (Mod other : installed) {
                         if (other.enabled && other.id.equals(candidate)) throw new IOException("Mod ID is already enabled: " + candidate);
                     }
-                    if (!mod.dex) Imports.checkLuaCapacity(installed);
                     if (mod.mixin) {
                         Tier3Archive.requireSupported();
                         checkMixinCapacity(installed);
@@ -210,40 +209,7 @@ public final class InstanceStore {
 
     public Properties push(String id) throws IOException {
         File file = child(child(root(id), "config"), CONFIG);
-        if (!regular(file) || file.length() > 4096) return null;
-        Properties props = new Properties();
-        try (FileInputStream in = new FileInputStream(file)) { props.load(in); }
-        catch (IllegalArgumentException invalid) { return null; }
-        return props;
-    }
-
-    public static boolean development(Properties settings) {
-        return settings != null && Boolean.parseBoolean(settings.getProperty("development", "true"));
-    }
-
-    public static boolean pushEnabled(Properties settings) {
-        return development(settings) && Boolean.parseBoolean(settings.getProperty("push",
-                Boolean.toString(!settings.getProperty("bind", "").isEmpty())));
-    }
-
-    public void setPush(String id, boolean development, boolean enabled, String bind, String portText, String key)
-            throws IOException {
-        Properties settings = push(id);
-        if (settings == null) settings = new Properties();
-        if (!bind.isEmpty()) validBind(bind);
-        if (!portText.matches("[0-9]{1,5}") || Integer.parseInt(portText) < 1 || Integer.parseInt(portText) > 65535) {
-            throw new IOException("Enter a port between 1 and 65535.");
-        }
-        if (key.isEmpty()) key = settings.getProperty("key", "");
-        if ((enabled || !key.isEmpty()) && !key.matches("[0-9A-Fa-f]{64}")) {
-            throw new IOException("Enter a 64-character hexadecimal key.");
-        }
-        settings.setProperty("development", Boolean.toString(development));
-        settings.setProperty("push", Boolean.toString(enabled));
-        settings.setProperty("bind", bind);
-        settings.setProperty("port", portText);
-        if (!key.isEmpty()) settings.setProperty("key", key);
-        writePush(id, settings);
+        return regular(file) ? DebugConfig.read(file) : null;
     }
 
     public void writePush(String id, Properties settings) throws IOException {
@@ -251,13 +217,13 @@ public final class InstanceStore {
             File config = dir(ensure(id), "config");
             File file = child(config, CONFIG);
             if (settings == null) {
-                if (file.exists() && !file.delete()) throw new IOException("Cannot restore Lua development settings.");
+                if (file.exists() && !file.delete()) throw new IOException("Cannot restore remote debug settings.");
                 return;
             }
             File temp = File.createTempFile(".push-", ".tmp", config);
             try {
                 try (FileOutputStream out = new FileOutputStream(temp)) {
-                    settings.store(out, "SPD Lua development (private)");
+                    settings.store(out, "SPD remote debugging (private)");
                     out.getFD().sync();
                 }
                 rename(temp, file);
@@ -265,28 +231,6 @@ public final class InstanceStore {
         }
     }
 
-    private static void validBind(String bind) throws IOException {
-        InetAddress address = null;
-        if (bind.matches("(0|[1-9][0-9]{0,2})(\\.(0|[1-9][0-9]{0,2})){3}")) {
-            String[] octets = bind.split("\\.");
-            byte[] bytes = new byte[4];
-            for (int i = 0; i < bytes.length; i++) {
-                int value = Integer.parseInt(octets[i]);
-                if (value > 255) throw new IOException("Invalid Lua push bind address.");
-                bytes[i] = (byte) value;
-            }
-            address = InetAddress.getByAddress(bytes);
-        } else if (bind.contains(":") && bind.matches("[0-9A-Fa-f:.]+")) {
-            address = InetAddress.getByName(bind); // Numeric IPv6 only; never resolve a hostname.
-        }
-        if (address != null) {
-            byte[] bytes = address.getAddress();
-            int first = bytes[0] & 255, second = bytes[1] & 255;
-            if (address.isLoopbackAddress() || (bytes.length == 4 && (first == 10 || (first == 172 && second >= 16 && second <= 31)
-                    || (first == 192 && second == 168))) || (bytes.length == 16 && (first & 254) == 252)) return;
-        }
-        throw new IOException("Enter a numeric private or loopback IP address, not a wildcard or hostname.");
-    }
 
     Lease game(String id) throws IOException {
         Lease lease = Lease.open(child(files, ".spd-session.lock"), true);

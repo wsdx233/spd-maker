@@ -28,8 +28,10 @@ import com.watabou.gltextures.TextureCache;
 import com.watabou.noosa.Game;
 import com.watabou.noosa.Image;
 import com.watabou.utils.RectF;
+import dev.spdmaker.bridge.FrameTrace;
 import dev.spdmaker.bridge.NativePlay;
 import dev.spdmaker.bridge.RoomEffects.Event;
+import dev.spdmaker.bridge.RoomStepTweener;
 import dev.spdmaker.mp.RoomRules;
 import dev.spdmaker.mp.protocol.Wire;
 
@@ -38,6 +40,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.IntConsumer;
 import java.util.function.IntFunction;
 
 /** The room controller never creates a replacement scene or gameplay HUD. */
@@ -45,7 +48,7 @@ final class NativeRoom implements NativePlay.Controller {
     private final NativeMirror objects = new NativeMirror();
     private final NativeEffects effects = new NativeEffects();
     private final RoomClient client;
-    private final Runnable tick;
+    private final IntConsumer tick;
     private final NativePromptView prompts;
     // Item IDs and asset paths may refer to the same validated PNG array.
     private final Map<byte[], SmartTexture> roomTextures = new IdentityHashMap<>();
@@ -69,7 +72,7 @@ final class NativeRoom implements NativePlay.Controller {
     private boolean leaving;
     private long floorChangeSeen;
 
-    NativeRoom(RoomClient client, Runnable tick) {
+    NativeRoom(RoomClient client, IntConsumer tick) {
         this.client = client;
         this.tick = tick;
         prompts = new NativePromptView(client, objects);
@@ -119,7 +122,13 @@ final class NativeRoom implements NativePlay.Controller {
         });
     }
 
-    @Override public void updateInterlevel() { tick.run(); }
+    @Override public void updateInterlevel() {
+        try {
+            tick.accept(-1);
+        } finally {
+            samplePresentation(applied, false);
+        }
+    }
 
     private boolean returnToLobby() {
         if (!client.inLobby() && !client.stopped()) return false;
@@ -203,23 +212,91 @@ final class NativeRoom implements NativePlay.Controller {
     Event partyMotion(HeroSprite sprite) { return effects.motion(sprite); }
 
     @Override public void update(GameScene scene, NativePlay.SceneAccess access) {
-        if (leaving) return;
-        tick.run();
-        if (followLifecycle() || !present(access, true)) return;
+        try {
+            updatePlay(access);
+        } finally {
+            samplePresentation(applied, true);
+        }
+    }
 
-        // UI callbacks only submit to the inbox. Fresh clicks were handled by the tick above.
-        // A click blocked by the preceding animation becomes admissible only after its commit.
-        if (bufferedInput != null && client.prompt() != null) bufferedInput = null;
-        if (bufferedInput != null && canSubmit()) {
+    @Override public void finishUpdate(NativePlay.SceneAccess access) {
+        if (presenting == null || leaving || Game.switchingScene()) return;
+        MirrorState landing = presenting.state, latest = client.mirror();
+        // Commit a landed guest frame even if its next stride is already queued. Never
+        // commit across a full baseline reset or floor switch, or start new cues at TAIL.
+        if (latest == null || landing.baselineRevision != latest.baselineRevision
+                || landing.depth != latest.depth || landing.branch != latest.branch
+                || !effects.canCommit(presenting)) return;
+        long start = FrameTrace.begin();
+        try {
+            commitPresented(access);
+            syncInputReady();
+        } catch (IOException | RuntimeException e) {
+            roomError(e);
+        } finally {
+            FrameTrace.end(FrameTrace.Phase.ROOM_LANDING_COMMIT, start);
+            FrameTrace.end(FrameTrace.Phase.ROOM_UPDATE, start);
+            samplePresentation(applied, true);
+        }
+    }
+
+    private void updatePlay(NativePlay.SceneAccess access) {
+        if (leaving) return;
+        boolean local = client.local();
+        if (local) {
+            // A click unblocked by the preceding landing must enter the inbox before the
+            // only authority tick, ahead of the previous route's automatic continuation.
+            if (presenting != null && effects.readyToReplay() && !present(access, false)) return;
+            dispatchBuffered();
+        }
+        tick.accept(local ? hostPresentedRevision() : -1);
+        if (followLifecycle() || !present(access, true)) return;
+        if (!local) {
+            dispatchBuffered();
+            if (waitingForGuestStride()) RoomStepTweener.blendGuestLanding();
+        }
+        syncHud();
+    }
+
+    private void dispatchBuffered() {
+        if (bufferedInput == null) return;
+        if (client.prompt() != null) {
+            bufferedInput = null;
+        } else if (canSubmit()) {
             Runnable pending = bufferedInput;
             bufferedInput = null;
             dispatch(pending);
-            if (client.local()) {
-                tick.run();
-                if (followLifecycle() || !present(access, false)) return;
-            }
         }
-        syncHud();
+    }
+
+    private boolean waitingForGuestStride() {
+        if (bufferedInput != null || presenting == null || presenting.state != client.mirror()
+                || client.prompt() != null || !effects.loneWalk()) return false;
+        Wire.Snapshot view = client.snapshot();
+        if (view == null || view.combat || view.depth != presenting.state.depth || view.branch != presenting.state.branch) return false;
+        Wire.Member self = client.member();
+        return self != null && self.cell == Dungeon.hero.pos && self.intent != null
+                && self.intent.kind == Wire.IntentKind.MOVE && !self.intent.route.isEmpty();
+    }
+
+    private void samplePresentation(MirrorState cursor, boolean queuedPlayback) {
+        if (!FrameTrace.sampling()) return;
+        FrameTrace.set(FrameTrace.Value.ROOM_MODE, client.local() ? 1 : 2);
+        Wire.Snapshot snapshot = client.snapshot();
+        int flags = (presenting != null ? 1 : 0) | (effects.playing() ? 2 : 0)
+                | (bufferedInput != null ? 4 : 0) | (snapshot != null && snapshot.combat ? 8 : 0);
+        FrameTrace.set(FrameTrace.Value.ROOM_FLAGS, flags);
+        MirrorState latest = client.mirror();
+        FrameTrace.set(FrameTrace.Value.APPLIED_REV, cursor == null ? 0 : cursor.revision);
+        FrameTrace.set(FrameTrace.Value.RECEIVED_REV, latest == null ? 0 : latest.revision);
+        int backlog = queuedPlayback ? client.pendingVisualBacklog(cursor) : (latest != null && latest != cursor ? 1 : 0);
+        FrameTrace.set(FrameTrace.Value.BACKLOG, backlog);
+    }
+
+    private int hostPresentedRevision() {
+        // A buffered click gets first refusal when the previous stride lands.
+        return bufferedInput == null && presenting == null && applied != null && applied == client.mirror()
+                && !Game.switchingScene() ? applied.revision : 0;
     }
 
     /** Drain already-ready visuals until a scene switch or the next native animation barrier. */
@@ -250,7 +327,12 @@ final class NativeRoom implements NativePlay.Controller {
                     }
                     if (presenting == null && next != null && next != applied) {
                         presenting = objects.frame(next);
-                        effects.prepare(presenting);
+                        long start = FrameTrace.begin();
+                        try {
+                            effects.prepare(presenting);
+                        } finally {
+                            FrameTrace.end(FrameTrace.Phase.MIRROR_FRAME, start);
+                        }
                     }
                     // Housekeeping runs once per render tick, never between adjacent motion cues.
                     if (housekeeping && i == 0) {
@@ -258,16 +340,10 @@ final class NativeRoom implements NativePlay.Controller {
                     }
                     if (presenting == null) break;
                     int backlog = client.visualBacklog();
-                    float rate = 1f + Math.min(1f, .12f * Math.max(0, backlog - 1));
-                    if (bufferedInput != null) rate = Math.max(1.12f, rate);
+                    float rate = 1f + Math.min(.5f, .08f * Math.max(0, backlog - 2));
                     effects.replay(presenting, access, rate);
-                    if (effects.playing()) break; // super.update() advances this barrier in the current frame.
-                    objects.commit(presenting, access, effects);
-                    effects.committed();
-                    effects.syncVaultLocks(objects.vaultLocks());
-                    applied = presenting.state;
-                    presenting = null;
-                    NativePlay.refreshTargeting();
+                    if (!effects.canCommit(presenting)) break; // Native tweens advance later in this frame.
+                    commitPresented(access);
                     if (applied == latest) break;
                     next = client.nextVisualMirror(applied);
                 }
@@ -279,10 +355,27 @@ final class NativeRoom implements NativePlay.Controller {
         return true;
     }
 
+    private void commitPresented(NativePlay.SceneAccess access) throws IOException {
+        objects.commit(presenting, access, effects);
+        effects.committed();
+        effects.syncVaultLocks(objects.vaultLocks());
+        applied = presenting.state;
+        presenting = null;
+        NativePlay.refreshTargeting();
+    }
+
     private void syncHud() {
+        long start = FrameTrace.begin();
+        try {
+            syncHudContents();
+        } finally {
+            FrameTrace.end(FrameTrace.Phase.ROOM_HUD, start);
+        }
+    }
+
+    private void syncHudContents() {
         boolean mirrorCurrent = applied == client.mirror() && presenting == null;
-        // Vanilla widgets must receive input during cosmetic playback; dispatch is buffered below.
-        Dungeon.hero.ready = client.deciding() && Dungeon.hero.isAlive();
+        syncInputReady();
         if (appliedDefeat) {
             syncDefeatWindow();
             return;
@@ -308,9 +401,22 @@ final class NativeRoom implements NativePlay.Controller {
         }
     }
 
+    private void syncInputReady() {
+        // Vanilla widgets must receive input during cosmetic playback; dispatch is buffered.
+        Dungeon.hero.ready = client.deciding() && Dungeon.hero.isAlive();
+    }
+
     @Override public void updateAlchemy(AlchemyScene scene) {
+        try {
+            updateAlchemyRoom(scene);
+        } finally {
+            samplePresentation(alchemyApplied, false);
+        }
+    }
+
+    private void updateAlchemyRoom(AlchemyScene scene) {
         if (leaving || Game.switchingScene()) return;
-        tick.run();
+        tick.accept(-1);
         if (followLifecycle()) return;
         MirrorState next = client.mirror();
         Wire.Prompt current = client.prompt();
@@ -342,6 +448,7 @@ final class NativeRoom implements NativePlay.Controller {
     @Override public void alchemyPopulate(List<Item> ingredients) { prompts.alchemyPopulate(ingredients); }
 
     @Override public void cell(int cell) {
+        FrameTrace.add(FrameTrace.Value.CELL_REQUESTS, 1);
         if (!client.joined() || !client.playing() || client.prompt() != null) return;
         Wire.Snapshot view = client.snapshot();
         if (view == null || view.depth != Dungeon.depth || view.branch != Dungeon.branch

@@ -1,8 +1,12 @@
 package dev.spdmaker.bridge.mixin;
 
+import com.shatteredpixel.shatteredpixeldungeon.Dungeon;
 import com.shatteredpixel.shatteredpixeldungeon.actors.Char;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Hero;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Talent;
+import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Mob;
+import com.shatteredpixel.shatteredpixeldungeon.levels.Level;
+import com.shatteredpixel.shatteredpixeldungeon.levels.Terrain;
 import com.shatteredpixel.shatteredpixeldungeon.levels.features.Chasm;
 import dev.spdmaker.bridge.Authority;
 import dev.spdmaker.bridge.NativePlay;
@@ -45,6 +49,16 @@ abstract class RoomCharEffectsMixin implements NativePlay.MotionOrigin {
     @Inject(method = "die(Ljava/lang/Object;)V", at = @At(value = "INVOKE",
             target = "Lcom/shatteredpixel/shatteredpixeldungeon/actors/Char;destroy()V"))
     private void spdBridge$captureDeath(Object cause, CallbackInfo ci) {
-        if (cause != Chasm.class) RoomEffects.death((Char) (Object) this);
+        if (!Authority.active()) return;
+        Char actor = (Char) (Object) this;
+        Level level = Dungeon.level;
+        // Authority's Chasm.mobFall already goes through die(Chasm.class). Char.die also
+        // drops non-flying mobs killed over chasm by a different source; send just the fall.
+        if (actor instanceof Mob && (cause == Chasm.class || !actor.flying && level != null
+                && actor.pos >= 0 && actor.pos < level.length() && level.map[actor.pos] == Terrain.CHASM)) {
+            RoomEffects.fall(actor);
+        } else if (cause != Chasm.class) {
+            RoomEffects.death(actor);
+        }
     }
 }

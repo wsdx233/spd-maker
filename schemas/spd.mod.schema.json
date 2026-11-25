@@ -13,7 +13,7 @@
     "environment": { "enum": ["client", "server", "both"], "description": "Intended loader side. Pure Lua and pure Core API packages currently load in the client game runtime (client or both); multiplayer gameplay authority is separate from this field." },
     "platform": { "enum": ["universal", "pc", "android"], "description": "Target loader platform. Universal means either platform; it does not make JVM or Mixin code Android-compatible." },
     "depends": {
-      "description": "Required mod IDs mapped to version constraints. Omit or use an empty object for no dependencies.",
+      "description": "Required mod IDs mapped to version constraints (exact, wildcard or a supported range). Omit or use an empty object for no dependencies.",
       "type": "object",
       "propertyNames": { "$ref": "#/$defs/modId" },
       "additionalProperties": { "$ref": "#/$defs/nonBlank" }
@@ -29,18 +29,18 @@
       }
     },
     "mixins": {
-      "description": "Mod-relative Mixin configuration JSON resources for the PC Fabric path. Pure Core API packages cannot declare nonempty mixins; pure Lua packages must omit this property entirely.",
+      "description": "Mod-relative Mixin configuration JSON resources for PC Fabric packages. Android Tier 3 uses a separate spd.mixin.json manifest.",
       "type": "array",
       "uniqueItems": true,
       "items": { "$ref": "#/$defs/resourcePath", "pattern": "\\.json$" }
     },
     "lua_entry": {
-      "description": "Mod-relative Lua entry script. A pure Lua package must omit entrypoints and mixins, even when empty. For content and callback signatures see devkit/lua/spd.lua.",
+      "description": "Mod-relative Lua entry script. An archive may also have an API entrypoint and a platform-specific Mixin manifest. For API signatures see devkit/lua/spd.lua.",
       "$ref": "#/$defs/resourcePath",
       "pattern": "\\.lua$"
     },
     "lua_hooks": {
-      "description": "PC developer-mode return hooks keyed by local ID. Each key must have a matching spd.hook declaration and an exact supported JVM method signature. Nonempty hooks are not supported for room packs; omit this property for portable gameplay mods.",
+      "description": "PC startup return hooks keyed by local ID. Each key must have a matching spd.hook declaration and exact supported JVM method signature. Do not use nonempty hooks in portable gameplay mods.",
       "type": "object",
       "propertyNames": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]*$", "maxLength": 128 },
       "additionalProperties": {
@@ -60,14 +60,9 @@
     {
       "if": { "required": ["lua_entry"] },
       "then": {
-        "not": { "anyOf": [{ "required": ["entrypoints"] }, { "required": ["mixins"] }] },
         "properties": {
           "id": { "maxLength": 64 },
-          "environment": { "enum": ["client", "both"] },
-          "depends": {
-            "propertyNames": { "enum": ["spd_api", "spd_lua"] },
-            "additionalProperties": { "enum": ["1.0.0", "=1.0.0", "*"] }
-          }
+          "environment": { "enum": ["client", "both"] }
         }
       }
     },

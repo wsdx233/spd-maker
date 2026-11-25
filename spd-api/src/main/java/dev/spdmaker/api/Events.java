@@ -37,6 +37,16 @@ public final class Events {
 
     public static final class GameInit implements Event { }
 
+    /** Fires once before drawing each scene frame on the render thread; not a simulation callback. */
+    public static final class FrameTick implements Event {
+        public final HudFrame frame;
+
+        public FrameTick(HudFrame frame) { this.frame = frame; }
+
+        @Override public World world() { return null; }
+        @Override public ActionContext context(String modId) { return null; }
+    }
+
     public interface Cancellable extends Event {
         boolean cancelled();
         void cancel();

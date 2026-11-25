@@ -10,7 +10,7 @@ import socket
 import struct
 from time import monotonic
 
-PROTOCOL = 29
+PROTOCOL = 31
 MOVE, ATTACK, WAIT, DESCEND, ASCEND, NATIVE_CELL = 0, 1, 2, 6, 8, 10
 WALKABLE = {1, 2, 3, 5, 6, 7, 8, 9, 11, 14, 15, 19, 20, 22, 29, 30, 32, 37}
 MARK_CELL, MAP_MARK, PING, PONG = 20, 21, 12, 13

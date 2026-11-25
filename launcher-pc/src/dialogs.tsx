@@ -124,9 +124,8 @@ export function PushDialog({ instance, mod, onDismiss, onSent }: PushProps) {
       await request;
       onDismiss();
       onSent();
-    } catch {
-      // A backend error might include the key. Never render or log the raw error here.
-      setError('Push failed. Check that the device is reachable, Lua receiving is enabled, and the key is correct.');
+    } catch (cause) {
+      setError(errorMessage(cause));
       setBusy(false);
     } finally {
       input.value = '';
@@ -143,9 +142,9 @@ export function PushDialog({ instance, mod, onDismiss, onSent }: PushProps) {
             This sends the mod to <strong>{destination.address}</strong> on port <strong>{destination.port}</strong> and may reload it on that device. Continue only if you trust both the mod and the recipient.
           </p>
           <label>
-            Device key
-            <input type="password" ref={keyInput} required pattern="[0-9A-Fa-f]{64}" maxLength={64} autoComplete="off" spellCheck={false} disabled={busy} aria-describedby="push-key-help" />
-            <small id="push-key-help">Enter the 64-character hexadecimal key configured on the device.</small>
+            Remote debug password
+            <input type="password" ref={keyInput} required minLength={16} autoComplete="off" spellCheck={false} disabled={busy} aria-describedby="push-key-help" />
+            <small id="push-key-help">Enter the password configured in the game’s remote debugger.</small>
           </label>
           <label className="check-row">
             <input type="checkbox" checked={consent} required disabled={busy} onChange={(event) => setConsent(event.target.checked)} />

@@ -22,7 +22,10 @@ import com.watabou.noosa.Game;
 import com.watabou.noosa.Group;
 import com.watabou.noosa.Scene;
 import com.watabou.utils.RectF;
+import dev.spdmaker.api.runtime.ModDiagnostics;
 import dev.spdmaker.lua.LuaMods;
+import java.io.PrintWriter;
+import java.io.Writer;
 import java.text.DateFormat;
 import java.util.Arrays;
 import java.util.Collections;
@@ -131,7 +134,7 @@ public final class ModsScene extends PixelScene {
         private Exception loadError;
         private ScrollPane page;
         private Tab selected;
-        private String[] notices = new String[0];
+        private List<ModDiagnostics.Entry> notices = Collections.emptyList();
         private int luaCount;
         private long lastReload;
         private boolean luaDevelopment;
@@ -186,11 +189,11 @@ public final class ModsScene extends PixelScene {
         }
 
         private boolean updateLua() {
-            String[] latest = LuaMods.notices();
+            List<ModDiagnostics.Entry> latest = ModDiagnostics.since(0);
             int count = LuaMods.activeCount();
             long stamp = LuaMods.lastReloadMillis();
             boolean development = LuaMods.development();
-            boolean changed = !Arrays.equals(latest, notices) || count != luaCount || stamp != lastReload
+            boolean changed = !latest.equals(notices) || count != luaCount || stamp != lastReload
                     || luaDevelopment != development;
             notices = latest;
             luaCount = count;
@@ -350,20 +353,30 @@ public final class ModsScene extends PixelScene {
             pos = label(body, text("last_reload", time), 7, MUTED, 6, pos, inner).bottom() + 2;
             pos = label(body, text(luaDevelopment ? "push_runtime_on" : "push_runtime_off"), 7,
                     luaDevelopment ? OK : MUTED, 6, pos, inner).bottom() + 2;
-            if (host.managesInstances()) {
+            if (host.supportsRemoteDebug()) {
                 Push push = snapshot == null ? null : snapshot.push;
                 String status;
                 if (push == null) status = text(loadError == null ? "loading" : "load_error");
                 else if (!push.enabled) status = text("push_inactive");
                 else {
-                    String address = push.bind.contains(":") ? "[" + push.bind + "]" : push.bind;
+                    String bind = push.bind == null || push.bind.isEmpty() ? "0.0.0.0" : push.bind;
+                    String address = bind.contains(":") ? "[" + bind + "]" : bind;
                     status = text("push_address", address + ":" + push.port);
                 }
                 pos = label(body, status, 7, push != null && push.enabled ? OK : MUTED, 6, pos, inner).bottom() + 4;
+                if (push != null && push.enabled) {
+                    pos = label(body, text("push_lan_warning"), 7, WARNING, 6, pos, inner).bottom() + 4;
+                }
                 if (push != null || loadError != null) {
                     String key = push == null ? "retry" : "push_edit";
                     body.rowButton(text(key), text(key), Icons.PREFS,
                             push == null ? this::refresh : () -> editPush(push), 6, pos, inner, BUTTON);
+                    pos += BUTTON + 2;
+                }
+                if (push == null && loadError != null) {
+                    Exception error = loadError;
+                    body.rowButton(text("log_details"), text("log_details"), null,
+                            () -> details("push_title", trace(error, "", "")), 6, pos, inner, BUTTON);
                     pos += BUTTON + 2;
                 }
             } else {
@@ -373,11 +386,23 @@ public final class ModsScene extends PixelScene {
             body.card(top, Chrome.Type.TOAST_TR_HEAVY);
             top = body.pos;
             pos = label(body, text("logs"), 8, Window.TITLE_COLOR, 6, top + 5, inner).bottom() + 4;
-            if (notices.length == 0) pos = label(body, text("no_logs"), 7, MUTED, 6, pos, inner).bottom() + 3;
-            for (int i = notices.length - 1; i >= 0; i--) {
-                String notice = notices[i];
-                pos = label(body, localNotice(notice), 7, noticeColor(notice), 6, pos, inner).bottom() + 4;
+            if (notices.isEmpty()) pos = label(body, text("no_logs"), 7, MUTED, 6, pos, inner).bottom() + 3;
+            String password = snapshot == null || snapshot.push == null ? "" : snapshot.push.password;
+            int first = Math.max(0, notices.size() - 32);
+            for (int i = notices.size() - 1; i >= first; i--) {
+                ModDiagnostics.Entry notice = notices.get(i);
+                String summary = safeText(localNotice(notice.message), 240, password);
+                pos = label(body, summary, 7, noticeColor(notice.message), 6, pos, inner).bottom() + GAP;
+                if (!notice.stacktrace.isEmpty() || notice.message.length() > 240) {
+                    body.rowButton(text("log_details"), text("log_details"), null, () -> {
+                        String detail = notice.stacktrace.isEmpty() ? localNotice(notice.message) : notice.stacktrace;
+                        details("logs", safeText(detail, TRACE_LIMIT, password));
+                    }, 6, pos, inner, BUTTON);
+                    pos += BUTTON + GAP;
+                }
             }
+            if (first > 0) pos = label(body, text("log_newest", notices.size() - first), 7, MUTED,
+                    6, pos, inner).bottom() + GAP;
             body.pos = pos + 2;
             body.card(top, Chrome.Type.TOAST_TR);
             if (full) toolbar("reload", null, this::reload, "clear_logs", null, this::clearLogs);
@@ -539,16 +564,26 @@ public final class ModsScene extends PixelScene {
             show(new PushDialog(push, this::show, this::savePush));
         }
 
-        private void savePush(Push push, String key) {
+        private void savePush(PushDialog dialog, Push push, String key, String previousPassword) {
             this.<Void>run("push_title", "push_saving", reply -> host.setPush(push, key, reply), (value, error) -> {
                 if (error != null) {
-                    // A platform validation exception is not a safe place to get user-visible key-field details.
-                    message("push_title", text("push_save_error"), ERROR);
+                    String detail = safeText(error.getMessage(), 800, key, previousPassword);
+                    String summary = text("push_save_error", detail.isEmpty() ? text("unknown_error") : detail);
+                    show(new Choice(text("push_title"), summary, Collections.emptyList(), ERROR,
+                            text("log_details"), () -> details("push_title", trace(error, key, previousPassword)),
+                            text("close"), null, false));
                 } else {
+                    dialog.hide();
                     refresh();
                     message("push_title", text("push_saved"), OK);
                 }
             });
+        }
+
+        private void details(String title, String detail) {
+            show(new Choice(text(title), detail, Collections.emptyList(), Window.TITLE_COLOR,
+                    text("log_copy"), () -> Gdx.app.getClipboard().setContents(detail),
+                    text("close"), null, false));
         }
 
         private <T> void run(String title, String detail, Consumer<Reply<T>> action, Reply<T> result) {
@@ -595,5 +630,41 @@ public final class ModsScene extends PixelScene {
         String detail = error.getMessage();
         if (detail == null || detail.isEmpty()) return text("unknown_error");
         return detail.substring(0, Math.min(detail.length(), 800)).replaceAll("\\p{Cntrl}", " ");
+    }
+
+    private static final int TRACE_LIMIT = 8192;
+
+    private static String trace(Throwable error, String key, String previousPassword) {
+        // Capture only what the dialog can show, plus enough lookahead to redact a password at the boundary.
+        int limit = TRACE_LIMIT + Math.max(key.length(), previousPassword.length()) + 1;
+        StringBuilder out = new StringBuilder();
+        error.printStackTrace(new PrintWriter(new Writer() {
+            @Override public void write(char[] data, int offset, int count) {
+                out.append(data, offset, Math.min(count, limit - out.length()));
+            }
+            @Override public void flush() { }
+            @Override public void close() { }
+        }));
+        return safeText(out.toString(), TRACE_LIMIT, key, previousPassword);
+    }
+
+    private static String safeText(String value, int limit, String... secrets) {
+        if (value == null) return "";
+        int length = Math.min(value.length(), limit);
+        if (length < value.length() && Character.isHighSurrogate(value.charAt(length - 1))) length--;
+        // Find credentials in the original string so overlapping old/new values are both fully removed.
+        char[] safe = new char[length];
+        value.getChars(0, length, safe, 0);
+        for (String secret : secrets) {
+            if (secret == null || secret.isEmpty()) continue;
+            for (int at = 0; at < length; at++) {
+                if (value.startsWith(secret, at)) Arrays.fill(safe, at, Math.min(length, at + secret.length()), '*');
+            }
+        }
+        for (int i = 0; i < safe.length; i++) {
+            char c = safe[i];
+            if (c != '\n' && (Character.isISOControl(c) || Character.getType(c) == Character.FORMAT)) safe[i] = ' ';
+        }
+        return length == value.length() ? new String(safe) : new String(safe) + "\n" + text("log_truncated");
     }
 }

@@ -64,6 +64,7 @@ final class WorldMirror {
             MirrorSections.INVENTORY, MirrorSections.JOURNAL, MirrorSections.HEAPS, MirrorSections.FEATURES};
 
     private final String[] sections;
+    private final LocalMirror.Text[] measured = new LocalMirror.Text[JSON_SEGMENTS.length];
     private final byte[] grid;
     private byte[] effects;
     final int depth, branch;
@@ -238,8 +239,10 @@ final class WorldMirror {
             put(data, "traps", records(traps, visible));
         }
 
-        private void publish(DungeonWorld.Player player, Bundle entities, byte[] effects) {
-            if (effects != null && reveal != null && reveal.playable(effects)) reveal.write(payload(entities), player.fov());
+        private void publish(DungeonWorld.Player player, Bundle entities, RoomEffects.Batch effects) {
+            if (effects != null && reveal != null && effects.hasMotion(reveal.actor, reveal.from, reveal.to)) {
+                reveal.write(payload(entities), player.fov());
+            }
             reveal = null;
             if (publishedSight == null) publishedSight = new boolean[player.fov().length];
             System.arraycopy(player.fov(), 0, publishedSight, 0, publishedSight.length);
@@ -258,17 +261,6 @@ final class WorldMirror {
             this.actor = actor;
             this.from = from;
             this.to = to;
-        }
-
-        boolean playable(byte[] effects) {
-            try {
-                for (RoomEffects.Event event : RoomEffects.decode(effects, sight.length)) {
-                    if (RoomEffects.motion(event.kind) && event.actor == actor && event.from == from && event.to == to) return true;
-                }
-                return false;
-            } catch (IOException failure) {
-                throw new IllegalStateException("Could not find the mirror's motion cue", failure);
-            }
         }
 
         void write(JSONObject entities, boolean[] finalSight) {
@@ -477,57 +469,113 @@ final class WorldMirror {
         String inventory = player.sections.inventory(player.hero.belongings, itemIds);
         String journal = player.sections.journal();
         RoomEffects room = Authority.effects();
-        byte[] effects = room == null ? null : room.drain(player);
+        RoomEffects.Batch effects = room == null ? null : room.drainBatch(player);
         statics.publish(player, entities, effects);
         return new WorldMirror(new String[]{map, entities.toString(), self.toString(), inventory, journal,
-                statics.heaps(), statics.features()}, grid, effects);
+                statics.heaps(), statics.features()}, grid, effects == null ? null : effects.encode());
     }
 
-    Wire.Mirror packet(WorldMirror previous, int sequence, int baseRevision) throws IOException {
+    /** Compare on the owner against the last admitted baseline, never against queued world state. */
+    Delta delta(WorldMirror previous, int sequence, int baseRevision) throws IOException {
         boolean reset = previous == null || previous.depth != depth || previous.branch != branch;
         byte[] batch = effects;
-        effects = null;
-        return packet(previous, sequence, baseRevision, reset, Deflater.BEST_SPEED, batch);
-    }
-
-    private Wire.Mirror packet(WorldMirror previous, int sequence, int baseRevision, boolean reset, int compression,
-                               byte[] batch) throws IOException {
-        List<Wire.MirrorSegment> replacements = new ArrayList<>();
-        long compressed = 0, plain = 0;
+        effects = null; // One-shot, even when the recipient later disconnects.
+        Object[] replacements = null;
+        long plain = 0, retained = grid.length;
         for (int i = 0; i < sections.length; i++) {
-            if (!reset && sections[i].equals(previous.sections[i])) continue;
-            Wire.MirrorSegment section = segment(JSON_SEGMENTS[i], sections[i].getBytes(StandardCharsets.UTF_8), compression);
-            replacements.add(section);
-            compressed += section.data.length;
-            plain += section.uncompressedLength;
+            boolean changed = reset || !sections[i].equals(previous.sections[i]);
+            LocalMirror.Text text = changed ? new LocalMirror.Text(sections[i]) : previous.measured[i];
+            if (text.utf8Bytes == 0) throw new IOException("Empty native room section");
+            measured[i] = text;
+            retained += text.utf8Bytes;
+            if (retained > Wire.MAX_MIRROR_UNCOMPRESSED_BYTES) throw new IOException("Native room state too large");
+            if (changed) {
+                if (replacements == null) replacements = new Object[MirrorSections.FEATURES];
+                replacements[JSON_SEGMENTS[i] - 1] = text;
+                plain += text.utf8Bytes;
+            } else {
+                sections[i] = previous.sections[i];
+            }
         }
-        Wire.MirrorSegment cells = null;
         if (reset || !Arrays.equals(grid, previous.grid)) {
-            cells = segment(MirrorGrid.SEGMENT, grid, compression);
-            compressed += cells.data.length;
+            if (replacements == null) replacements = new Object[MirrorSections.FEATURES];
+            replacements[MirrorGrid.SEGMENT - 1] = grid;
             plain += grid.length;
         }
-        if (plain > Wire.MAX_MIRROR_UNCOMPRESSED_BYTES) throw new IOException("Native mirror replacements too large");
-        Wire.MirrorSegment event = !reset && batch != null && plain + batch.length <= Wire.MAX_MIRROR_UNCOMPRESSED_BYTES
-                ? segment(RoomEffects.SEGMENT, batch, compression) : null;
-        if (compression == Deflater.BEST_SPEED && compressed + (event == null ? 0 : event.data.length) > Wire.MAX_MIRROR_COMPRESSED_BYTES) {
-            // Dense floors and effect batches that fit before the fast path must still fit.
-            return packet(previous, sequence, baseRevision, reset, Deflater.DEFAULT_COMPRESSION, batch);
+        if (!reset && batch != null && plain + batch.length <= Wire.MAX_MIRROR_UNCOMPRESSED_BYTES) {
+            if (batch.length == 0 || batch.length > RoomEffects.MAX_BYTES) throw new IOException("Invalid room effect section");
+            if (replacements == null) replacements = new Object[MirrorSections.FEATURES];
+            replacements[RoomEffects.SEGMENT - 1] = batch;
+            plain += batch.length;
         }
-        if (compressed > Wire.MAX_MIRROR_COMPRESSED_BYTES) throw new IOException("Compressed native state too large");
-        if (event != null && compressed + event.data.length <= Wire.MAX_MIRROR_COMPRESSED_BYTES) {
-            replacements.add(event);
-        }
-        if (cells != null) replacements.add(cells);
-        replacements.sort(Comparator.comparingInt(section -> section.id));
-        return replacements.isEmpty() ? null : new Wire.Mirror(sequence, reset ? 0 : baseRevision, depth, branch, replacements);
+        return replacements == null ? null : new Delta(sequence, reset ? 0 : baseRevision, depth, branch, replacements, (int) plain);
     }
 
-    private static Wire.MirrorSegment segment(int id, byte[] plain, int compression) throws IOException {
-        if (plain.length > Wire.MAX_MIRROR_UNCOMPRESSED_BYTES) throw new IOException("Native mirror section too large");
-        ByteArrayOutputStream data = new ByteArrayOutputStream();
-        try (GZIPOutputStream zipped = new MirrorGzip(data, compression)) { zipped.write(plain); }
-        return new Wire.MirrorSegment(id, plain.length, data.toByteArray());
+    /** Pure transport data: no WorldMirror reference, world handles, or mutable game buffers. */
+    static final class Delta {
+        private final int revision, baseRevision, depth, branch;
+        private final Object[] sections;
+        final int plainBytes;
+
+        Delta(int revision, int baseRevision, int depth, int branch, Object[] sections, int plainBytes) {
+            this.revision = revision;
+            this.baseRevision = baseRevision;
+            this.depth = depth;
+            this.branch = branch;
+            this.sections = sections;
+            this.plainBytes = plainBytes;
+        }
+
+        /** One-shot local-only transfer; the owner retains its original grid for future comparisons. */
+        LocalMirror localFrame() {
+            int gridIndex = MirrorGrid.SEGMENT - 1;
+            if (sections[gridIndex] != null) sections[gridIndex] = ((byte[]) sections[gridIndex]).clone();
+            return new LocalMirror(revision, baseRevision, depth, branch, sections);
+        }
+
+        Wire.Mirror packet() throws IOException {
+            byte[][] bytes = new byte[sections.length][];
+            for (int i = 0; i < sections.length; i++) {
+                Object section = sections[i];
+                bytes[i] = section instanceof LocalMirror.Text
+                        ? ((LocalMirror.Text) section).value.getBytes(StandardCharsets.UTF_8) : (byte[]) section;
+            }
+            Wire.Mirror packet = compress(bytes, Deflater.BEST_SPEED);
+            // Dense floors and effect batches that fit before the fast path must still fit.
+            return packet == null ? compress(bytes, Deflater.DEFAULT_COMPRESSION) : packet;
+        }
+
+        private Wire.Mirror compress(byte[][] bytes, int level) throws IOException {
+            List<Wire.MirrorSegment> replacements = new ArrayList<>(bytes.length);
+            int compressed = 0, effectIndex = 0;
+            for (int i = 0; i < bytes.length; i++) {
+                byte[] plain = bytes[i];
+                if (plain == null || i + 1 == RoomEffects.SEGMENT) continue;
+                Wire.MirrorSegment section = segment(i + 1, plain, level);
+                compressed += section.data.length;
+                if (compressed > Wire.MAX_MIRROR_COMPRESSED_BYTES) {
+                    if (level == Deflater.BEST_SPEED) return null;
+                    throw new IOException("Compressed native state too large");
+                }
+                replacements.add(section);
+                if (section.id < RoomEffects.SEGMENT) effectIndex++;
+            }
+            byte[] batch = bytes[RoomEffects.SEGMENT - 1];
+            if (batch != null) {
+                Wire.MirrorSegment event = segment(RoomEffects.SEGMENT, batch, level);
+                if (compressed + event.data.length <= Wire.MAX_MIRROR_COMPRESSED_BYTES) replacements.add(effectIndex, event);
+                else if (level == Deflater.BEST_SPEED) return null;
+            }
+            // An effect-only delta is bounded by RoomEffects.MAX_BYTES and cannot exhaust the gzip budget.
+            if (replacements.isEmpty()) throw new IOException("Empty compressed mirror");
+            return new Wire.Mirror(revision, baseRevision, depth, branch, replacements);
+        }
+
+        private static Wire.MirrorSegment segment(int id, byte[] plain, int level) throws IOException {
+            ByteArrayOutputStream data = new ByteArrayOutputStream();
+            try (GZIPOutputStream zipped = new MirrorGzip(data, level)) { zipped.write(plain); }
+            return new Wire.MirrorSegment(id, plain.length, data.toByteArray());
+        }
     }
 
     private static final class MirrorGzip extends GZIPOutputStream {

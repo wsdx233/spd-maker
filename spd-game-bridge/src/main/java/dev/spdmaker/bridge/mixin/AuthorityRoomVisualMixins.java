@@ -2,6 +2,8 @@ package dev.spdmaker.bridge.mixin;
 
 import com.shatteredpixel.shatteredpixeldungeon.Dungeon;
 import com.shatteredpixel.shatteredpixeldungeon.actors.Char;
+import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Mob;
+import com.shatteredpixel.shatteredpixeldungeon.effects.EmoIcon;
 import com.shatteredpixel.shatteredpixeldungeon.effects.Flare;
 import com.shatteredpixel.shatteredpixeldungeon.effects.Ripple;
 import com.shatteredpixel.shatteredpixeldungeon.effects.SpellSprite;
@@ -14,6 +16,7 @@ import com.shatteredpixel.shatteredpixeldungeon.sprites.ItemSprite;
 import com.watabou.gltextures.SmartTexture;
 import com.watabou.gltextures.TextureCache;
 import com.watabou.noosa.Camera;
+import com.watabou.noosa.Game;
 import com.watabou.noosa.Group;
 import com.watabou.noosa.Visual;
 import com.watabou.utils.PointF;
@@ -94,13 +97,28 @@ abstract class AuthorityRoomSpellSpriteMixin {
 @Mixin(value = CharSprite.class, remap = false)
 abstract class AuthorityRoomEmoMixin {
     @Shadow public Char ch;
+    @Shadow protected EmoIcon emo;
+    @Shadow public abstract void hideAlert();
     @Unique private Emotion spdBridge$simulatedEmotion;
+    @Unique private static final float spdBridge$MIN_ALERT_TIME = .15f;
+    @Unique private float spdBridge$alertUntil;
+    @Unique private boolean spdBridge$hideAlertPending;
 
     @Inject(method = "showAlert()V", at = @At("HEAD"), cancellable = true)
-    private void spdBridge$alert(CallbackInfo ci) { spdBridge$showEmotion(Emotion.ALERT, ci); }
+    private void spdBridge$alert(CallbackInfo ci) {
+        if (ch instanceof Mob && NativePlay.active()) {
+            spdBridge$alertUntil = Game.timeTotal + spdBridge$MIN_ALERT_TIME;
+            spdBridge$hideAlertPending = false;
+        }
+        spdBridge$showEmotion(Emotion.ALERT, ci);
+    }
 
     @Inject(method = "showSleep()V", at = @At("HEAD"), cancellable = true)
-    private void spdBridge$sleep(CallbackInfo ci) { spdBridge$showEmotion(Emotion.SLEEP, ci); }
+    private void spdBridge$sleep(CallbackInfo ci) {
+        // The MobSprite still reads the pre-notice AI state until the visual frame commits.
+        if (emo instanceof EmoIcon.Alert && ch instanceof Mob && NativePlay.active()) ci.cancel();
+        else spdBridge$showEmotion(Emotion.SLEEP, ci);
+    }
 
     @Inject(method = "showLost()V", at = @At("HEAD"), cancellable = true)
     private void spdBridge$lost(CallbackInfo ci) { spdBridge$showEmotion(Emotion.LOST, ci); }
@@ -109,7 +127,23 @@ abstract class AuthorityRoomEmoMixin {
     private void spdBridge$investigate(CallbackInfo ci) { spdBridge$showEmotion(Emotion.INVESTIGATE, ci); }
 
     @Inject(method = "hideAlert()V", at = @At("HEAD"), cancellable = true)
-    private void spdBridge$hideAlert(CallbackInfo ci) { spdBridge$hideEmotion(Emotion.ALERT, Emotion.HIDE_ALERT, ci); }
+    private void spdBridge$hideAlert(CallbackInfo ci) {
+        // Several authority turns can replay in one update. Let the alert reach the screen
+        // without making it a barrier for movement, attacks or the next decision.
+        if (emo instanceof EmoIcon.Alert && Game.timeTotal < spdBridge$alertUntil
+                && ch instanceof Mob && NativePlay.active()) {
+            spdBridge$hideAlertPending = true;
+            ci.cancel();
+        } else spdBridge$hideEmotion(Emotion.ALERT, Emotion.HIDE_ALERT, ci);
+    }
+
+    @Inject(method = "update()V", at = @At("HEAD"))
+    private void spdBridge$finishAlert(CallbackInfo ci) {
+        if (spdBridge$hideAlertPending && Game.timeTotal >= spdBridge$alertUntil) {
+            spdBridge$hideAlertPending = false;
+            hideAlert();
+        }
+    }
 
     @Inject(method = "hideSleep()V", at = @At("HEAD"), cancellable = true)
     private void spdBridge$hideSleep(CallbackInfo ci) { spdBridge$hideEmotion(Emotion.SLEEP, Emotion.HIDE_SLEEP, ci); }

@@ -14,7 +14,6 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.concurrent.ThreadLocalRandom;
 
 /** PC-only authority launcher. The backend supplies assets and a tick thread, not a Game or GL context. */
 public final class HeadlessRoom extends ApplicationAdapter {
@@ -35,7 +34,6 @@ public final class HeadlessRoom extends ApplicationAdapter {
         InetSocketAddress address = new InetSocketAddress(bind, port);
         if (address.isUnresolved()) throw new IllegalArgumentException("Unknown spd.server.bind address");
         String seedText = System.getProperty("spd.server.seed");
-        long seed = seedText == null ? ThreadLocalRandom.current().nextLong() : Long.parseLong(seedText);
         Path root = Path.of(System.getProperty("spd.gamedir"));
         Path config = Files.createDirectories(root.resolve("config"));
         Path saves = Files.createDirectories(root.resolve("saves"));
@@ -52,7 +50,8 @@ public final class HeadlessRoom extends ApplicationAdapter {
         if (modeName.equals("group")) mode = Wire.Mode.GROUP;
         else if (modeName.equals("split")) mode = Wire.Mode.SPLIT;
         else throw new IllegalArgumentException("spd.server.mode must be group or split");
-        RoomServer room = RoomServer.listen(address, ws, Game.version, seed, mode);
+        RoomServer room = seedText == null ? RoomServer.listen(address, ws, Game.version, mode)
+                : RoomServer.listen(address, ws, Game.version, Long.parseLong(seedText), mode);
         try {
             new HeadlessApplication(new HeadlessRoom(room), backend);
         } catch (RuntimeException | LinkageError e) {

@@ -6,7 +6,9 @@ import java.io.InputStream;
 import java.net.URL;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import org.objectweb.asm.ClassReader;
@@ -28,6 +30,13 @@ public final class OfflineService extends MixinServiceAbstract implements IClass
     static ZipFile classpath;
     static ZipFile platform;
 
+    final Set<String> appliedMixins = new HashSet<>();
+    private final IMixinAuditTrail audit = new IMixinAuditTrail() {
+        @Override public void onApply(String className, String mixinName) { appliedMixins.add(mixinName); }
+        @Override public void onPostProcess(String className) { }
+        @Override public void onGenerate(String className, String generatorName) { }
+    };
+
     public static void diagnostic(String kind, CharSequence message) {
         Level level;
         switch (kind) {
@@ -43,12 +52,12 @@ public final class OfflineService extends MixinServiceAbstract implements IClass
     @Override public String getName() { return "SPD Android AOT"; }
     @Override public boolean isValid() { return classes != null; }
     @Override public MixinEnvironment.Phase getInitialPhase() { return MixinEnvironment.Phase.DEFAULT; }
-    @Override public MixinEnvironment.CompatibilityLevel getMaxCompatibilityLevel() { return MixinEnvironment.CompatibilityLevel.JAVA_11; }
+    @Override public MixinEnvironment.CompatibilityLevel getMaxCompatibilityLevel() { return MixinEnvironment.CompatibilityLevel.JAVA_17; }
     @Override public IClassProvider getClassProvider() { return this; }
     @Override public IClassBytecodeProvider getBytecodeProvider() { return this; }
     @Override public ITransformerProvider getTransformerProvider() { return null; }
     @Override public IClassTracker getClassTracker() { return null; }
-    @Override public IMixinAuditTrail getAuditTrail() { return null; }
+    @Override public IMixinAuditTrail getAuditTrail() { return audit; }
     @Override public Collection<String> getPlatformAgents() { return Collections.emptyList(); }
     @Override public IContainerHandle getPrimaryContainer() { return new ContainerHandleVirtual("spd-android"); }
     @Override public InputStream getResourceAsStream(String name) {

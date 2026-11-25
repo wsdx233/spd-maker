@@ -1,10 +1,11 @@
 package dev.spdmaker.mp.client;
 
-import dev.spdmaker.api.Names;
+import dev.spdmaker.bridge.FrameTrace;
 import dev.spdmaker.bridge.HeroArchetypes;
 import dev.spdmaker.lua.LuaRoomPacks;
 import dev.spdmaker.mp.RoomRules;
 import dev.spdmaker.mp.protocol.Wire;
+import dev.spdmaker.mp.server.LocalMirror;
 import dev.spdmaker.mp.server.RoomServer;
 import dev.spdmaker.mp.transport.NettyTransport;
 import java.io.IOException;
@@ -59,6 +60,7 @@ public final class RoomClient implements AutoCloseable {
     private long lastPing;
     private long pingMillis = -1;
     private int transferBytes;
+    private LuaRoomPacks.Budget packBudget = new LuaRoomPacks.Budget();
     private Download download;
     private Wire.RoomState roomState;
     private Wire.Snapshot snapshot;
@@ -73,7 +75,7 @@ public final class RoomClient implements AutoCloseable {
     private boolean joined;
     private boolean stopped;
 
-    /** Creating a client opts into this room's temporary script/asset download. */
+    /** Creating a client opts into this room's temporary presentation asset download. */
     public RoomClient(URI endpoint, String gameVersion, String name, int heroClass) {
         this(endpoint, gameVersion, name, heroClass, null);
     }
@@ -107,6 +109,15 @@ public final class RoomClient implements AutoCloseable {
 
     // nextVisualMirror already pruned revisions through the same-floor playback cursor.
     int visualBacklog() { return visualQueue.size(); }
+
+    int pendingVisualBacklog(MirrorState applied) {
+        if (mirror == null || mirror == applied) return 0;
+        if (applied == null || mirror.depth != applied.depth || mirror.branch != applied.branch) return 1;
+        // Once playback has pruned the queue, only its last commit can still be at the head.
+        MirrorState first = visualQueue.peekFirst();
+        return visualQueue.size() - (first == applied ? 1 : 0);
+    }
+
     Wire.Prompt prompt() { return prompt; }
     public Wire.Member member() {
         if (snapshot != null) for (int i = 0; i < snapshot.members.size(); i++) {
@@ -172,8 +183,26 @@ public final class RoomClient implements AutoCloseable {
                     send(new Wire.Hello(Wire.VERSION, version, name, token, heroClass, archetypeId));
                 } else if (event.kind == Event.CLOSED) {
                     offline(now, "Disconnected");
+                } else if (event.kind == Event.LOCAL_SNAPSHOT || event.kind == Event.LOCAL_MIRROR) {
+                    if (!local() || event.peer != peer) throw new IOException("Invalid local room frame");
+                    if (event.kind == Event.LOCAL_SNAPSHOT) {
+                        accept((Wire.Snapshot) event.data, now);
+                    } else {
+                        long start = FrameTrace.begin();
+                        try {
+                            LocalMirror frame = (LocalMirror) event.data;
+                            checkMirror(frame.revision, frame.depth, frame.branch);
+                            acceptMirror(MirrorState.applyLocal(mirror, frame), frame.baseRevision);
+                            deadline = now + RoomRules.IDLE_NANOS;
+                        } finally {
+                            FrameTrace.end(FrameTrace.Phase.MIRROR_INGEST, start);
+                        }
+                    }
                 } else {
-                    accept(Wire.decode(event.data), now);
+                    long start = FrameTrace.begin();
+                    Wire.Packet packet = Wire.decode((byte[]) event.data);
+                    if (packet instanceof Wire.Mirror) FrameTrace.end(FrameTrace.Phase.MIRROR_INGEST, start);
+                    accept(packet, now);
                 }
             }
             if (attempt == null) return;
@@ -186,7 +215,7 @@ public final class RoomClient implements AutoCloseable {
             if (now >= deadline) offline(now, "Room connection timed out");
             else if (joined && now >= nextPing) ping();
         } catch (IOException | RuntimeException e) {
-            fail("Invalid room protocol or unsupported Lua pack");
+            fail("Invalid room protocol or unsupported presentation pack");
         }
     }
 
@@ -212,14 +241,13 @@ public final class RoomClient implements AutoCloseable {
             if (packet instanceof Wire.PackStart && download == null) {
                 Wire.PackStart pack = (Wire.PackStart) packet;
                 boolean textures = LuaRoomPacks.WEAPON_TEXTURES.equals(pack.id);
-                if ((!textures && !Names.isModId(pack.id)) || pack.id.length() > 64
-                        || (!textures && packIds.size() - (packIds.contains(LuaRoomPacks.WEAPON_TEXTURES) ? 1 : 0) >= LuaRoomPacks.MAX_PACKS)
+                if (!LuaRoomPacks.isPackId(pack.id) || (!textures && sharedLuaCount() >= LuaRoomPacks.MAX_PACKS)
                         || !packIds.add(pack.id) || pack.length > LuaRoomPacks.MAX_TRANSFER_BYTES - transferBytes) {
                     throw new IOException("Invalid room pack declaration");
                 }
                 transferBytes += pack.length;
-                download = new Download(pack);
-                status = "Validating room Lua and resources";
+                download = new Download(pack, packBudget);
+                status = "Validating room presentation assets";
             } else if (packet instanceof Wire.PackData && download != null && !download.validating) {
                 receive((Wire.PackData) packet);
             } else if (packet instanceof Wire.PacksDone && download == null) {
@@ -248,15 +276,14 @@ public final class RoomClient implements AutoCloseable {
                 joined = true;
                 disconnectedAt = 0;
             } else if (packet instanceof Wire.Mirror && joined) {
-                Wire.Mirror frame = (Wire.Mirror) packet;
-                if (snapshot == null || snapshot.depth != frame.depth || snapshot.branch != frame.branch
-                        || snapshot.revision != frame.revision) {
-                    throw new IOException("Native state and room snapshot do not match");
+                long start = FrameTrace.begin();
+                try {
+                    Wire.Mirror frame = (Wire.Mirror) packet;
+                    checkMirror(frame.revision, frame.depth, frame.branch);
+                    acceptMirror(MirrorState.apply(mirror, frame), frame.baseRevision);
+                } finally {
+                    FrameTrace.end(FrameTrace.Phase.MIRROR_INGEST, start);
                 }
-                mirror = MirrorState.apply(mirror, frame);
-                if (frame.baseRevision == 0) visualQueue.clear();
-                if (visualQueue.size() == VISUAL_QUEUE_LENGTH) visualQueue.removeFirst();
-                visualQueue.addLast(mirror);
             } else if (packet instanceof Wire.Prompt && joined && !inLobby()) {
                 Wire.Prompt next = (Wire.Prompt) packet;
                 prompt = !playing() || next.id == 0 ? null : next;
@@ -278,6 +305,18 @@ public final class RoomClient implements AutoCloseable {
                 }
             } else throw new IOException("Invalid server packet");
         }
+    }
+
+    private void checkMirror(int revision, int depth, int branch) throws IOException {
+        if (!joined || snapshot == null || snapshot.depth != depth || snapshot.branch != branch
+                || snapshot.revision != revision) throw new IOException("Native state and room snapshot do not match");
+    }
+
+    private void acceptMirror(MirrorState next, int baseRevision) {
+        mirror = next;
+        if (baseRevision == 0) visualQueue.clear();
+        if (visualQueue.size() == VISUAL_QUEUE_LENGTH) visualQueue.removeFirst();
+        visualQueue.addLast(mirror);
     }
 
     private void acceptRoomState(Wire.RoomState next) throws IOException {
@@ -304,7 +343,7 @@ public final class RoomClient implements AutoCloseable {
         pack.offset += wanted;
         if (pack.offset == pack.bytes.length) {
             pack.validating = true;
-            background("spd-room-lua", pack::validate);
+            background("spd-room-assets", pack::validate);
         } else send(new Wire.PackAck(pack.offset));
     }
 
@@ -412,7 +451,10 @@ public final class RoomClient implements AutoCloseable {
     }
 
     private void send(Wire.Packet packet) throws IOException {
-        if (peer != null) peer.send(Wire.encode(packet));
+        if (peer != null) {
+            peer.send(Wire.encode(packet));
+            if (packet instanceof Wire.Action) FrameTrace.add(FrameTrace.Value.ACTION_SUBMITS, 1);
+        }
     }
 
     private void addMessage(Wire.Message message) {
@@ -454,6 +496,7 @@ public final class RoomClient implements AutoCloseable {
         download = null;
         clearRunView();
         transferBytes = 0;
+        packBudget = new LuaRoomPacks.Budget();
         packIds.clear();
         loadingTextures.clear();
         loadingAssets.clear();
@@ -492,18 +535,18 @@ public final class RoomClient implements AutoCloseable {
     }
 
     private static final class Event {
-        static final int OPEN = 0, CLOSED = 1, DATA = 2;
+        static final int OPEN = 0, CLOSED = 1, DATA = 2, LOCAL_SNAPSHOT = 3, LOCAL_MIRROR = 4;
         final int kind;
         final NettyTransport.Peer peer;
-        final byte[] data;
-        Event(int kind, NettyTransport.Peer peer, byte[] data) {
+        final Object data;
+        Event(int kind, NettyTransport.Peer peer, Object data) {
             this.kind = kind;
             this.peer = peer;
             this.data = data;
         }
     }
 
-    private static final class Attempt implements NettyTransport.Listener {
+    private static final class Attempt implements RoomServer.LocalListener {
         final ArrayBlockingQueue<Event> events = new ArrayBlockingQueue<>(24);
         volatile Exception failure;
         private volatile boolean cancelled;
@@ -531,13 +574,22 @@ public final class RoomClient implements AutoCloseable {
         @Override public void opened(NettyTransport.Peer peer) { enqueue(peer, Event.OPEN, null); }
         @Override public void received(NettyTransport.Peer peer, byte[] payload) { enqueue(peer, Event.DATA, payload); }
         @Override public void closed(NettyTransport.Peer peer) { enqueue(peer, Event.CLOSED, null); }
+        @Override public boolean receivedLocalPacket(NettyTransport.Peer peer, byte[] payload) {
+            return enqueue(peer, Event.DATA, payload);
+        }
+        @Override public boolean receivedSnapshot(NettyTransport.Peer peer, Wire.Snapshot snapshot) {
+            return enqueue(peer, Event.LOCAL_SNAPSHOT, snapshot);
+        }
+        @Override public boolean receivedMirror(NettyTransport.Peer peer, LocalMirror frame) {
+            return enqueue(peer, Event.LOCAL_MIRROR, frame);
+        }
 
-        private void enqueue(NettyTransport.Peer peer, int kind, byte[] payload) {
-            if (cancelled) return;
-            if (!events.offer(new Event(kind, peer, payload))) {
-                failure = new IOException("Room inbox overflow"); // The close event may not fit either.
-                peer.close();
-            }
+        private boolean enqueue(NettyTransport.Peer peer, int kind, Object payload) {
+            if (cancelled) return false;
+            if (events.offer(new Event(kind, peer, payload))) return !cancelled;
+            failure = new IOException("Room inbox overflow"); // The close event may not fit either.
+            peer.close();
+            return false;
         }
     }
 
@@ -545,24 +597,26 @@ public final class RoomClient implements AutoCloseable {
         final String id;
         final byte[] hash;
         final byte[] bytes;
+        final LuaRoomPacks.Budget budget;
         int offset;
         boolean validating;
         volatile boolean done;
         IOException failure;
         Map<String, byte[]> textures;
 
-        Download(Wire.PackStart start) {
+        Download(Wire.PackStart start, LuaRoomPacks.Budget budget) {
             id = start.id;
             hash = start.hash;
+            this.budget = budget;
             bytes = new byte[start.length];
         }
 
         void validate() {
             try {
                 if (!MessageDigest.isEqual(hash, RoomRules.sha256(bytes))) throw new IOException("Room archive checksum mismatch");
-                textures = LuaRoomPacks.receive(id, bytes);
+                textures = LuaRoomPacks.receive(id, bytes, budget);
             } catch (IOException | RuntimeException e) {
-                failure = new IOException("Room rejected invalid Lua or resources", e);
+                failure = new IOException("Room rejected invalid presentation assets", e);
             } finally {
                 done = true;
             }

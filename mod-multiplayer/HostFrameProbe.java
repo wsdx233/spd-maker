@@ -23,7 +23,7 @@ import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Locale;
 
-/** Fixed 60 Hz headless host: measure authority + wire + native replay/commit CPU work, not GL or sleep. */
+/** Fixed 60 Hz headless fixture: elapsed authority, remote delivery and replay, without GL. */
 public final class HostFrameProbe {
     private static final int WARMUP = 8, WALK_STEPS = 40;
     public static final int GRASS = WARMUP + WALK_STEPS, BACK = GRASS + 1, APPROACH = BACK + 1,

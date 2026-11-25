@@ -3,10 +3,13 @@ package dev.spdmaker.lua;
 import dev.spdmaker.api.ModContext;
 import dev.spdmaker.api.ModRuntime;
 import dev.spdmaker.api.ResourceSource;
+import dev.spdmaker.api.SpdMod;
+import dev.spdmaker.api.runtime.ModDependencies;
+import dev.spdmaker.api.runtime.ModDiagnostics;
 import java.io.File;
 import java.io.IOException;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
@@ -24,115 +27,254 @@ import java.util.function.Predicate;
 
 /** Owns process-local revisions. Durable game objects refer only to a qualified ID and scalar state. */
 public final class LuaMods {
-    private static final int MAX_MODS = 16;
-    private static final int MAX_NOTICES = 8;
-    private static final ArrayDeque<String> notices = new ArrayDeque<>();
     private static volatile Map<String, Installed> installed = Collections.emptyMap();
     private static volatile RenderThread render;
     private static ScheduledExecutorService reloads;
     private static boolean loaded;
     private static boolean pc;
     private static volatile boolean development;
+    private static volatile boolean reflection;
+    private static volatile ClassLoader gameLoader = LuaMods.class.getClassLoader();
+    private static ScriptRuntime.Program debugProgram;
     private static volatile RoomShare roomShare;
     private static volatile long lastReloadMillis;
+    private static Map<String, String> nativeVersions = Collections.emptyMap();
+    private static Map<String, ModDependencies.Entry> nativeEntries = Collections.emptyMap();
+    private static volatile boolean rescanPending;
+    private static File modsDirectory;
+    private static Predicate<String> reservedId;
 
     private LuaMods() { }
 
-    /** Called by the platform host before ModRuntime.freeze(). A broken pack cannot prevent startup. */
-    public static synchronized void load(File mods, boolean desktop, boolean dev, Predicate<String> reserved) throws IOException {
+    /** Platform-owned Java component. Its path is the identity of the entire package. */
+    public static final class JavaPart implements ModDependencies.Entry {
+        final String id, version;
+        final File file;
+        final File payload;
+        final Map<String, String> depends;
+        final ResourceSource source;
+        final SpdMod register;
+
+        public JavaPart(String id, String version, File file, File payload, Map<String, String> depends,
+                        ResourceSource source, SpdMod register) throws IOException {
+            this.id = id;
+            this.version = version;
+            this.file = file.getCanonicalFile();
+            this.payload = payload;
+            this.depends = depends;
+            this.source = source;
+            this.register = register;
+        }
+
+        @Override public String version() { return version; }
+        @Override public Map<String, String> dependencies() { return depends; }
+    }
+
+    private static final class Candidate implements ModDependencies.Entry {
+        final JavaPart java;
+        final File path;
+        final LuaPack.Manifest manifest;
+        final boolean pinned;
+
+        Candidate(JavaPart java, File path, LuaPack.Manifest manifest, boolean pinned) {
+            this.java = java;
+            this.path = path;
+            this.manifest = manifest;
+            this.pinned = pinned || java != null;
+        }
+
+        @Override public String version() { return java == null ? manifest.version : java.version; }
+        @Override public Map<String, String> dependencies() { return java == null ? manifest.dependencies : java.depends; }
+    }
+
+    /** Called before ModRuntime.freeze(); each ID is registered once, after its dependencies. */
+    public static synchronized Map<String, String> load(File mods, boolean desktop, boolean dev,
+            Predicate<String> reserved, Map<String, String> provided, Collection<JavaPart> javaParts,
+            Map<String, File> nativePackages) throws IOException {
         if (loaded) throw new IllegalStateException("Lua mods already initialized");
         pc = desktop;
         development = dev;
-        Map<String, File> candidates = discover(mods, reserved);
-        Map<String, Installed> next = new TreeMap<>();
-        for (Map.Entry<String, File> item : candidates.entrySet()) {
-            String id = item.getKey();
-            try {
-                if (next.size() == MAX_MODS) throw new IOException("At most " + MAX_MODS + " Lua mods can be active");
-                Installed mod = read(id, item.getValue());
-                ModRuntime.load(id, mod.active.program::register, mod.active.pack);
-                next.put(id, mod);
-            } catch (IOException | RuntimeException e) {
-                report(id, e);
-            }
+        modsDirectory = mods.getCanonicalFile();
+        reservedId = reserved;
+        Map<String, JavaPart> java = new TreeMap<>();
+        for (JavaPart part : javaParts) {
+            if (java.put(part.id, part) != null) throw new IOException("Duplicate Java mod ID: " + part.id);
         }
+        Map<String, Candidate> candidates = discover(mods, reserved, java, nativePackages);
+        java.forEach((id, part) -> candidates.putIfAbsent(id, new Candidate(part, part.file, null, true)));
+        Map<String, String> active = new TreeMap<>(provided);
+        Map<String, String> nativeLoaded = new TreeMap<>(provided);
+        Map<String, ModDependencies.Entry> nativeRequirements = new TreeMap<>();
+        Map<String, Installed> next = new TreeMap<>();
+        ModDependencies.Order order = ModDependencies.order(candidates, provided);
+        order.errors.forEach(LuaMods::report);
+        for (String id : order.ids) {
+            Candidate entry = candidates.get(id);
+            try {
+                ModDependencies.check(id, entry.dependencies(), active);
+                Installed mod = entry.manifest == null ? null : read(id, entry);
+                ModRuntime.load(id, context -> {
+                    if (entry.java != null) entry.java.register.register(context);
+                    if (mod != null) mod.active.program.register(context);
+                }, mod == null ? entry.java.source : mod.active.pack);
+                active.put(id, entry.version());
+                if (entry.pinned) {
+                    nativeLoaded.put(id, entry.version());
+                    nativeRequirements.put(id, entry);
+                }
+                if (mod != null) next.put(id, mod);
+            } catch (IOException | RuntimeException | LinkageError e) { report(id, e); }
+        }
+        nativeVersions = Collections.unmodifiableMap(nativeLoaded);
+        nativeEntries = Collections.unmodifiableMap(nativeRequirements);
         installed = Collections.unmodifiableMap(next);
         loaded = true;
+        return Collections.unmodifiableMap(active);
     }
 
-    private static Map<String, File> discover(File mods, Predicate<String> reserved) throws IOException {
-        File[] directories = mods.getCanonicalFile().listFiles();
-        if (directories == null) throw new IOException("Cannot list Lua mods directory");
-        Arrays.sort(directories);
-        Map<String, File> candidates = new TreeMap<>();
+    private static Map<String, Candidate> discover(File mods, Predicate<String> reserved, Map<String, JavaPart> java,
+                                                   Map<String, File> nativePackages) throws IOException {
+        File[] files = mods.getCanonicalFile().listFiles();
+        if (files == null) throw new IOException("Cannot list Lua mods directory");
+        Arrays.sort(files);
+        Map<String, Candidate> candidates = new TreeMap<>();
         Set<String> duplicates = new HashSet<>();
-        for (File folder : directories) {
-            if (!folder.isDirectory() || folder.getName().startsWith(".")) continue;
+        Map<File, JavaPart> byPath = new java.util.HashMap<>();
+        for (JavaPart part : java.values()) byPath.put(part.file, part);
+        for (File path : files) {
+            String name = path.getName();
+            if (name.startsWith(".") || (!path.isDirectory() && !name.endsWith(".jar") && !name.endsWith(".zip"))) continue;
             try {
-                if (!folder.equals(folder.getCanonicalFile())) continue;
-                LuaPack.Manifest manifest = LuaPack.installedManifest(folder, platform());
+                File canonical = path.getCanonicalFile();
+                if (!pc && !path.equals(canonical)) continue;
+                JavaPart part = byPath.get(canonical);
+                LuaPack.Manifest manifest = LuaPack.installedManifest(part == null ? path : part.payload, platform());
                 if (manifest == null) continue;
-                if (reserved.test(manifest.id)) throw new IOException("Reserved mod ID: " + manifest.id);
-                if (candidates.put(manifest.id, folder) != null && duplicates.add(manifest.id)) {
+                if (part != null && !part.id.equals(manifest.id)) throw new IOException("Package IDs do not match");
+                boolean sameArchive = part != null;
+                File nativePackage = nativePackages.get(manifest.id);
+                boolean nativeCarrier = nativePackage != null && nativePackage.getCanonicalFile().equals(canonical);
+                if (!sameArchive && !nativeCarrier && (java.containsKey(manifest.id) || reserved.test(manifest.id))) {
+                    continue;
+                }
+                if (part != null && !part.version.equals(manifest.version)) throw new IOException("Package versions do not match");
+                if (candidates.put(manifest.id, new Candidate(part, path, manifest, nativeCarrier)) != null) {
+                    duplicates.add(manifest.id);
                     throw new IOException("Duplicate Lua mod ID: " + manifest.id);
                 }
-            } catch (IOException | RuntimeException e) {
-                report(folder.getName(), e);
-            }
+            } catch (IOException | RuntimeException e) { report(name, e); }
         }
         candidates.keySet().removeAll(duplicates);
         return candidates;
     }
 
-    private static Installed read(String id, File folder) throws IOException {
-        Map<String, LuaPack.Stamp> stamps = LuaPack.stamps(folder);
-        Revision revision = prepare(LuaPack.directory(folder, platform()));
-        if (!id.equals(revision.pack.manifest.id)) throw new IOException("Manifest changed while loading " + id);
-        return new Installed(folder, stamps, revision);
+    private static Installed read(String id, Candidate entry) throws IOException {
+        File source = entry.java == null ? entry.path : entry.java.payload;
+        Map<String, LuaPack.Stamp> stamps = LuaPack.stamps(source, platform());
+        Revision revision = prepare(LuaPack.installed(source, platform()));
+        if (!entry.manifest.same(revision.pack.manifest)) throw new IOException("Manifest changed while loading " + id);
+        return new Installed(entry.path, stamps, revision, entry.pinned);
     }
 
-    /** Parse locally installed Lua off the render thread, then publish on a quiescent menu. */
-    public static void rescan(File mods, Predicate<String> reserved) throws IOException {
+    /** Parse local Lua changes off-thread; install new registrations only on a quiescent menu. */
+    public static boolean rescan(File mods, Predicate<String> reserved) throws IOException {
+        return reconcile(mods, reserved, null, false);
+    }
+
+    public static boolean reload(String id) throws IOException {
+        return reconcile(modsDirectory, reservedId, id, true);
+    }
+
+    private static boolean reconcile(File mods, Predicate<String> reserved, String only, boolean forced) throws IOException {
         RenderThread renderer = render;
-        if (pc || renderer == null) throw new IOException("Android Lua host is not ready");
+        if (renderer == null) throw new IOException("Lua render thread is not ready");
         Map<String, Installed> old = installed;
-        Map<String, File> candidates = discover(mods, reserved);
-        if (candidates.size() > MAX_MODS) throw new IOException("At most " + MAX_MODS + " Lua mods can be active");
+        Map<String, Revision> expected = new TreeMap<>();
+        old.forEach((id, entry) -> expected.put(id, entry.active));
+        Map<String, Candidate> candidates = discover(mods, id -> reserved.test(id) || nativeVersions.containsKey(id),
+                Collections.emptyMap(), Collections.emptyMap());
+        if (only != null && !candidates.containsKey(only) && !old.containsKey(only)) throw new IOException("Unknown Lua mod: " + only);
+        if (only != null && old.containsKey(only) && old.get(only).pinned) throw new IOException("Mixed packages require a restart: " + only);
+        if (only != null) {
+            for (Map.Entry<String, Installed> active : old.entrySet()) {
+                if (!active.getValue().pinned && !active.getKey().equals(only)) {
+                    Installed entry = active.getValue();
+                    candidates.put(active.getKey(), new Candidate(null, entry.folder, entry.active.pack.manifest, false));
+                }
+            }
+            candidates.keySet().removeIf(id -> !id.equals(only) && !old.containsKey(id));
+        }
+        ModDependencies.Order order = ModDependencies.order(candidates, nativeVersions);
+        if (!order.errors.isEmpty()) throw order.errors.values().iterator().next();
+        Map<String, String> versions = new TreeMap<>(nativeVersions);
+        candidates.forEach((id, entry) -> versions.put(id, entry.version()));
+        for (Map.Entry<String, ModDependencies.Entry> entry : nativeEntries.entrySet()) {
+            ModDependencies.check(entry.getKey(), entry.getValue().dependencies(), versions);
+        }
         Map<String, Installed> next = new TreeMap<>();
         List<ModContext> additions = new ArrayList<>();
         List<Revision> revisions = new ArrayList<>();
-        for (Map.Entry<String, File> item : candidates.entrySet()) {
-            String id = item.getKey();
+        String changedId = null;
+        old.forEach((id, entry) -> { if (entry.pinned) next.put(id, entry); });
+        for (String id : order.ids) {
+            Candidate entry = candidates.get(id);
             Installed previous = old.get(id);
+            if (only != null && !only.equals(id)) { next.put(id, previous); continue; }
             Installed current = previous;
-            if (previous == null || !previous.folder.equals(item.getValue())) {
-                current = read(id, item.getValue());
+            Map<String, LuaPack.Stamp> stamps = LuaPack.stamps(entry.path, platform());
+            if ((forced && (only == null || only.equals(id))) || previous == null || !previous.folder.equals(entry.path) || !previous.stamps.equals(stamps)) {
+                current = read(id, entry);
+                if (!current.active.pack.manifest.hooks.isEmpty()
+                        && (previous == null || !previous.active.pack.manifest.hooks.equals(current.active.pack.manifest.hooks))) {
+                    throw new IOException("Lua return hook changes require restart: " + id);
+                }
                 Revision revision = current.active;
                 additions.add(ModRuntime.prepareMod(id, revision.program::register, revision.pack));
                 revisions.add(revision);
+                changedId = id;
             }
             next.put(id, current);
         }
-        if (old.equals(next)) return;
-        FutureTask<Void> publication = new FutureTask<>(() -> {
+        if (old.equals(next)) return true;
+        final String updated = changedId;
+        LuaPack.AssetChanges live = additions.size() == 1 && old.size() == next.size() && expected.containsKey(updated)
+                ? liveAssets(expected.get(updated), revisions.get(0)) : null;
+        FutureTask<Boolean> publication = new FutureTask<>(() -> {
             synchronized (LuaMods.class) {
-                if (installed != old || roomShare != null || !renderer.idleMenu()) throw new IOException("Return to the title menu before changing Lua mods");
-                for (Revision revision : revisions) revision.pack.validateImages(renderer);
+                if (installed != old) throw new IOException("Lua mod list changed; retry the update");
+                if (roomShare != null || live == null && !renderer.idleMenu()) {
+                    rescanPending = true;
+                    notice("Lua changes queued; return to the title menu to apply them.");
+                    return false;
+                }
+                for (Map.Entry<String, Installed> active : old.entrySet()) {
+                    if (active.getValue().active != expected.get(active.getKey())) {
+                        throw new IOException("Lua revision changed; retry the update");
+                    }
+                }
+                if (live == null) {
+                    for (Revision revision : revisions) revision.pack.validateImages(renderer);
+                } else for (byte[] png : live.pngs) renderer.validatePng(png);
                 Map<String, ResourceSource> removals = new TreeMap<>();
                 for (Map.Entry<String, Installed> entry : old.entrySet()) {
                     if (next.get(entry.getKey()) != entry.getValue()) removals.put(entry.getKey(), entry.getValue().active.pack);
                 }
-                ModRuntime.replaceMods(removals, additions);
+                if (live == null) ModRuntime.replaceMods(removals, additions);
+                else ModRuntime.replacePresentation(updated, expected.get(updated).pack, additions.get(0));
                 installed = Collections.unmodifiableMap(next);
                 for (String id : removals.keySet()) old.get(id).active.program.retire();
+                if (only == null) rescanPending = false;
                 lastReloadMillis = System.currentTimeMillis();
                 notice("Updated active Lua mods (" + next.size() + ')');
             }
-            refreshAssets(renderer, true, true, "Lua mods");
-            return null;
+            if (live == null) {
+                try { renderer.registryChanged(); }
+                catch (RuntimeException error) { report("Refresh Lua resources", error); }
+            } else refreshAssets(renderer, !live.pngs.isEmpty(), live.audioChanged, updated);
+            return true;
         });
         renderer.post(publication);
-        try { publication.get(10, TimeUnit.SECONDS); }
+        try { return publication.get(10, TimeUnit.SECONDS); }
         catch (InterruptedException e) {
             publication.cancel(false);
             Thread.currentThread().interrupt();
@@ -146,14 +288,43 @@ public final class LuaMods {
         }
     }
 
-    public static void setDevelopment(boolean enabled) {
-        if (pc) throw new IllegalStateException("Desktop development mode is set at launch");
-        development = enabled;
+    public static void setDevelopment(boolean enabled) { development = enabled; }
+    public static void setReflection(boolean enabled) { reflection = enabled; }
+    public static void setGameLoader(ClassLoader loader) { gameLoader = loader; }
+    static ClassLoader gameLoader() { return gameLoader; }
+    static boolean reflection() { return development && reflection && roomShare == null && !dev.spdmaker.api.Perf.isMultiplayer(); }
+
+    /** Render-lane only. A remote request cannot evaluate while development is disabled. */
+    public static org.json.JSONObject evaluate(String id, String source, dev.spdmaker.api.world.World world)
+            throws IOException, org.json.JSONException {
+        if (!development) throw new IOException("Lua development mode is disabled");
+        ScriptRuntime.Program program;
+        if (id == null) {
+            if (debugProgram == null) debugProgram = ScriptRuntime.compile("spd_debug", new byte[0]);
+            program = debugProgram;
+        } else {
+            Installed mod = installed.get(id);
+            if (mod == null) throw new IOException("No active Lua mod: " + id);
+            program = mod.active.program;
+        }
+        return program.evaluate(source, world);
     }
 
-    /** Trampolines are absent outside PC dev launches, and can run before host initialization. */
+    public static boolean rebuildPending() { return rescanPending; }
+
+    /** Woken by scene creation, never does file or VM initialization work on the render thread. */
+    public static synchronized void atIdleMenu() {
+        if (!rescanPending || reloads == null || roomShare != null) return;
+        rescanPending = false;
+        reloads.execute(() -> {
+            try { rescan(modsDirectory, reservedId); }
+            catch (IOException | RuntimeException error) { report("Queued Lua reload", error); }
+        });
+    }
+
+    /** PC trampoline dispatch; the installed manifest must declare the hook. */
     public static Object hook(String qualifiedId, Object original, Object[] arguments) {
-        if (!development || !pc) return original;
+        if (!pc) return original;
         int split = qualifiedId.indexOf(':');
         if (split < 1) return original;
         Installed mod = installed.get(qualifiedId.substring(0, split));
@@ -184,6 +355,7 @@ public final class LuaMods {
         void post(Runnable task);
         void validatePng(byte[] png) throws IOException;
         void assetsChanged(boolean texturesChanged, boolean audioChanged);
+        default void registryChanged() { assetsChanged(true, true); }
         default boolean idleMenu() { return false; }
     }
 
@@ -212,23 +384,26 @@ public final class LuaMods {
         try {
             List<LuaRoomPacks.Archive> packs = new ArrayList<>();
             Set<String> shared = new HashSet<>();
+            LuaRoomPacks.Budget budget = new LuaRoomPacks.Budget();
             int remaining = LuaRoomPacks.MAX_TRANSFER_BYTES;
             for (Installed mod : installed.values()) {
                 Revision revision = mod.active;
                 LuaPack pack = revision.pack;
                 LuaPack.Manifest info = pack.manifest;
-                if (!info.platform.equals("universal") || !info.hooks.isEmpty()) continue;
-                if (packs.size() == LuaRoomPacks.MAX_PACKS) throw new IOException("Too many room Lua packs");
-                revision.program.validateRoomItemBudget();
-                byte[] archive = pack.roomArchive();
-                if (archive.length > remaining) throw new IOException("Room Lua packs exceed 16 MiB");
+                if (!info.platform.equals("universal") || info.side.equals("client") || !info.hooks.isEmpty()) continue;
+                Map<String, byte[]> items = revision.program.roomItems(pack);
+                Map<String, byte[]> assets = pack.roomAssets();
+                if (items.isEmpty() && assets.isEmpty()) continue;
+                if (packs.size() == LuaRoomPacks.MAX_PACKS) throw new IOException("Too many room mod asset packs");
+                byte[] archive = LuaRoomPacks.pack(info.id, items, assets, budget);
+                if (archive.length > remaining) throw new IOException("Room mod assets exceed 64 MiB");
                 remaining -= archive.length;
                 packs.add(new LuaRoomPacks.Archive(info.id, archive));
-                shared.add(info.id);
+                shared.addAll(items.keySet());
             }
-            LuaRoomPacks.Archive textures = LuaRoomPacks.weaponTextures(shared);
+            LuaRoomPacks.Archive textures = LuaRoomPacks.weaponTextures(shared, budget);
             if (textures != null) {
-                if (textures.bytes.length > remaining) throw new IOException("Room packs exceed 16 MiB");
+                if (textures.bytes.length > remaining) throw new IOException("Room mod assets exceed 64 MiB");
                 packs.add(textures);
             }
             share.archives = Collections.unmodifiableList(packs);
@@ -291,47 +466,44 @@ public final class LuaMods {
 
     private static void scan(Installed mod, boolean forced) {
         if (mod.publishing || roomShare != null) return;
+        if (mod.pinned || !mod.folder.exists()) return;
         Revision previous = mod.active;
         try {
-            Map<String, LuaPack.Stamp> latest = LuaPack.stamps(mod.folder);
+            Map<String, LuaPack.Stamp> latest = LuaPack.stamps(mod.folder, platform());
             if (!forced && mod.stamps.equals(latest)) return;
-            mod.stamps = latest;
-            LuaPack pack = LuaPack.directory(mod.folder, platform());
+            LuaPack pack = LuaPack.installed(mod.folder, platform());
             if (previous.pack.sameFiles(pack)) {
+                mod.stamps = latest;
                 if (forced) notice("No script or resource changes: " + previous.pack.manifest.id);
                 return;
             }
-            queue(mod, previous, pack, false);
+            if (queue(mod, previous, pack)) mod.stamps = latest;
         } catch (IOException | RuntimeException e) {
             report(previous.pack.manifest.id, e);
         }
     }
 
-    /** Takes ownership of the bytes, not the temp file. The ACK means the revision was published. */
-    public static String acceptPush(File archive) throws IOException {
-        if (pc || !development || render == null) throw new IOException("Android Lua development session is not ready");
-        LuaPack incoming = LuaPack.archive(archive, "android");
-        if (incoming.manifest == null) throw new IOException("Expected an Android-compatible Lua mod");
-        String id = incoming.manifest.id;
-        Installed mod = installed.get(id);
-        if (mod == null) throw new IOException("Lua mod is not installed: " + id);
-        try {
-            queue(mod, mod.active, incoming, true);
-            return id;
-        } catch (IOException e) {
-            report(id, e);
-            throw e;
-        }
+    /** Validate an uploaded archive without registering or publishing it. */
+    public static String validateArchive(File archive, boolean desktop) throws IOException {
+        Revision revision = prepare(LuaPack.archive(archive, desktop ? "pc" : "android"));
+        return revision.pack.manifest.id;
     }
 
-    private static void queue(Installed mod, Revision previous, LuaPack pack, boolean wait) throws IOException {
-        if (roomShare != null) throw new IOException("Lua revisions are pinned while hosting a room");
-        if (!previous.pack.manifest.same(pack.manifest)) throw new IOException("Manifest changed; restart required");
-        Revision candidate = prepare(pack);
-        if (!previous.program.sameRegistrations(candidate.program)) {
-            throw new IOException("Content declarations changed; restart required");
+    private static LuaPack.AssetChanges liveAssets(Revision previous, Revision candidate) throws IOException {
+        if (!previous.pack.manifest.same(candidate.pack.manifest)
+                || !previous.program.sameRegistrations(candidate.program)) return null;
+        LuaPack.AssetChanges assets = candidate.pack.assetChanges(previous.pack);
+        return assets.rebuild ? null : assets;
+    }
+
+    private static boolean queue(Installed mod, Revision previous, LuaPack pack) throws IOException {
+        if (pack.manifest == null || !previous.pack.manifest.id.equals(pack.manifest.id)) {
+            throw new IOException("Lua mod ID changed: " + mod.folder.getName());
         }
-        LuaPack.AssetChanges assets = pack.assetChanges(previous.pack);
+        if (!previous.pack.manifest.hooks.equals(pack.manifest.hooks)) throw new IOException("Lua return hooks changed; restart required");
+        Revision candidate = prepare(pack);
+        LuaPack.AssetChanges assets = liveAssets(previous, candidate);
+        if (assets == null) return rescan(modsDirectory, reservedId);
         ModContext context = ModRuntime.prepareMod(pack.manifest.id, candidate.program::register, pack);
         RenderThread renderer = render;
         if (renderer == null) throw new IOException("Lua render thread is not ready");
@@ -340,13 +512,13 @@ public final class LuaMods {
             if (mod.publishing || mod.active != previous) throw new IOException("Another revision is already being published");
             mod.publishing = true;
         }
-        try {
-            renderer.post(publication);
-        } catch (RuntimeException e) {
+        try { renderer.post(publication); }
+        catch (RuntimeException error) {
             mod.publishing = false;
-            throw new IOException("Cannot schedule Lua revision", e);
+            throw new IOException("Cannot schedule Lua revision", error);
         }
-        if (wait) publication.await();
+        publication.await();
+        return true;
     }
 
     private static Revision prepare(LuaPack pack) throws IOException {
@@ -365,7 +537,7 @@ public final class LuaMods {
     public static boolean development() { return development; }
     public static int activeCount() { return installed.size(); }
     public static long lastReloadMillis() { return lastReloadMillis; }
-    public static synchronized void clearNotices() { notices.clear(); }
+    public static void clearNotices() { ModDiagnostics.clear(); }
 
     /** Snapshot of loaded local Lua IDs and manifest versions for the desktop Mod center. */
     public static Map<String, String> versions() {
@@ -374,24 +546,28 @@ public final class LuaMods {
         return result;
     }
 
-    public static synchronized String[] notices() { return notices.toArray(new String[0]); }
+    public static String[] notices() {
+        List<ModDiagnostics.Entry> entries = ModDiagnostics.since(0);
+        String[] result = new String[entries.size()];
+        for (int i = 0; i < result.length; i++) {
+            ModDiagnostics.Entry entry = entries.get(i);
+            result[i] = entry.message + (entry.stacktrace.isEmpty() ? "" : "\n" + entry.stacktrace);
+        }
+        return result;
+    }
 
     public static String status() { return installed.size() + " Lua mod(s) active"; }
 
-    public static void report(String context, Exception e) {
-        String message = e.getMessage();
-        if (message == null) message = e.getClass().getSimpleName();
-        // Keep terminal control bytes and huge compiler diagnostics out of both the UI and logs.
-        message = message.substring(0, Math.min(300, message.length())).replaceAll("\\p{Cntrl}", " ");
-        notice("Error: " + context + " — " + message);
+    public static void report(String context, Throwable error) { ModDiagnostics.error(context, error); }
+
+    static void print(String modId, String text) {
+        LuaDeveloper.print(text);
+        ModDiagnostics.info(modId + ": " + text);
     }
 
-    private static synchronized void notice(String text) {
-        if (notices.contains(text)) return;
-        if (notices.size() == MAX_NOTICES) notices.removeFirst();
-        notices.addLast(text);
-        System.err.println("[SPD Lua] " + text);
-    }
+    static void warn(String context, String text) { ModDiagnostics.warning(context + " — " + text); }
+
+    private static void notice(String text) { ModDiagnostics.info(text); }
 
     private static void refreshAssets(RenderThread renderer, boolean textures, boolean audio, String context) {
         if (!textures && !audio) return;
@@ -403,14 +579,16 @@ public final class LuaMods {
         final File folder;
         Map<String, LuaPack.Stamp> stamps;
         volatile Revision active;
+        final boolean pinned;
         volatile boolean publishing;
         boolean requested;
         int revision;
 
-        Installed(File folder, Map<String, LuaPack.Stamp> stamps, Revision active) {
+        Installed(File folder, Map<String, LuaPack.Stamp> stamps, Revision active, boolean pinned) {
             this.folder = folder;
             this.stamps = stamps;
             this.active = active;
+            this.pinned = pinned;
         }
     }
 

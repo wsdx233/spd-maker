@@ -36,6 +36,7 @@ abstract class NativeHeroSpriteMixin extends CharSprite implements RoomEffects.H
 
     @Redirect(method = {"move(II)V", "place(I)V", "jump(IIFFLcom/watabou/utils/Callback;)V"}, at = @At(value = "INVOKE", target = "Lcom/watabou/noosa/Camera;panFollow(Lcom/watabou/noosa/Visual;F)V"))
     private void spdBridge$keepLocalCamera(Camera camera, Visual target, float intensity) {
-        if (!NativePlay.active() || ch == Dungeon.hero) camera.panFollow(target, intensity);
+        if (!NativePlay.active()) camera.panFollow(target, intensity);
+        else if (ch == Dungeon.hero) camera.panFollow(target, 20f);
     }
 }

@@ -12,20 +12,33 @@ import androidx.core.app.ActivityOptionsCompat;
 import com.badlogic.gdx.Gdx;
 import com.shatteredpixel.shatteredpixeldungeon.android.AndroidLauncher;
 import com.shatteredpixel.shatteredpixeldungeon.android.BuildConfig;
+import dev.spdmaker.api.debug.RemoteDebugServer;
+import dev.spdmaker.api.runtime.DebugConfig;
+import dev.spdmaker.bridge.DebugRuntime;
+import dev.spdmaker.bridge.ui.FrameTraceWindow;
 import dev.spdmaker.bridge.ui.PlatformHostBridge;
 import dev.spdmaker.lua.LuaMods;
+import dev.spdmaker.lua.ScriptRuntime;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Locale;
 import java.util.List;
 import java.util.Properties;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutionException;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 /** Owns the native picker; all storage work is serialized off the render lane. */
-public final class GameActivity extends AndroidLauncher implements PlatformHostBridge {
+public final class GameActivity extends AndroidLauncher implements PlatformHostBridge, FrameTraceWindow.Host {
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private volatile RemoteDebugServer debugger;
+    private FrameTraceExport frameTrace;
     private final ActivityResultRegistry results = new ActivityResultRegistry() {
         @Override public <I, O> void onLaunch(int code, ActivityResultContract<I, O> contract,
                                                I input, ActivityOptionsCompat options) {
@@ -42,10 +55,15 @@ public final class GameActivity extends AndroidLauncher implements PlatformHostB
     private PendingImport pending;
 
     @Override protected void onCreate(Bundle state) {
+        if (BuildConfig.SPD_FRAME_TRACE) frameTrace = new FrameTraceExport(this);
         results.onRestoreInstanceState(state == null ? null : state.getBundle("spd.results"));
         document = results.register("spd.open", new ActivityResultContracts.OpenDocument(), this::picked);
         PlatformHostBridge.Host.install(this);
         super.onCreate(state);
+        worker.execute(() -> {
+            try { configureDebug(DebugConfig.from(new InstanceStore(this).push(AndroidHost.activeInstance()), false)); }
+            catch (IOException | RuntimeException error) { LuaMods.report("Android debug listener", error); }
+        });
     }
 
     @Override protected void onSaveInstanceState(Bundle state) {
@@ -60,7 +78,16 @@ public final class GameActivity extends AndroidLauncher implements PlatformHostB
     }
 
     @Override public boolean managesInstances() { return true; }
-    @Override public boolean multiplayerBlocked() { return !Tier3Runtime.gameMods().isEmpty(); }
+    @Override public boolean supportsRemoteDebug() { return true; }
+    @Override public boolean multiplayerBlocked() { return Tier3Runtime.multiplayerBlocked(); }
+
+    @Override public boolean frameTraceEnabled() { return BuildConfig.SPD_FRAME_TRACE; }
+    @Override public FrameTraceWindow.State frameTraceState() { return frameTrace.state(); }
+    @Override public void startFrameTrace() { frameTrace.start(); }
+    @Override public void stopFrameTrace() { frameTrace.stop(); }
+    @Override public void shareFrameTrace(Reply<Boolean> callback) {
+        frameTrace.share((found, error) -> deliver(callback, found, error));
+    }
 
     @Override public void snapshot(Reply<Snapshot> callback) {
         submit(callback, () -> {
@@ -72,15 +99,13 @@ public final class GameActivity extends AndroidLauncher implements PlatformHostB
             for (InstanceStore.Mod row : store.mods(active)) {
                 mods.add(new Mod(row.id, row.name, row.version, kind(row), row.enabled));
             }
-            Properties settings = store.push(active);
-            String bind = settings == null ? "" : settings.getProperty("bind", "");
-            int port = 8765;
-            if (settings != null) {
-                try { port = Integer.parseInt(settings.getProperty("port", "8765")); }
-                catch (NumberFormatException ignored) { /* Show the default for a damaged file. */ }
-            }
+            DebugConfig settings = DebugConfig.from(store.push(active), false);
+            List<String> endpoints;
+            try { endpoints = RemoteDebugServer.addresses(settings.bind, settings.port); }
+            catch (IllegalArgumentException invalid) { endpoints = Collections.emptyList(); }
             return new Snapshot(active, store.root(active).getPath(), instances, mods,
-                    new Push(InstanceStore.development(settings), InstanceStore.pushEnabled(settings), bind, port));
+                    new Push(settings.development, debugger != null && debugger.isRunning(), settings.bind, settings.port,
+                            settings.reflection, settings.password, endpoints));
         });
     }
 
@@ -233,26 +258,111 @@ public final class GameActivity extends AndroidLauncher implements PlatformHostB
         submit(callback, () -> {
             InstanceStore store = new InstanceStore(this);
             String active = AndroidHost.activeInstance();
-            if (config.enabled && (!config.development || config.bind.trim().isEmpty())) {
-                throw new IOException("Lua push requires development mode and a private or loopback bind address.");
-            }
             Properties previous = store.push(active);
-            store.setPush(active, config.development, config.enabled, config.bind.trim(),
-                    Integer.toString(config.port), key.trim());
+            DebugConfig before = DebugConfig.from(previous, false);
+            DebugConfig next = before.edited(config.development, config.enabled, config.bind, config.port,
+                    config.reflection, key.isEmpty() ? before.password : key);
             try {
-                LuaMods.setDevelopment(config.development);
-                AndroidHost.configurePush(this, store.push(active));
-            } catch (IOException | RuntimeException e) {
-                try {
-                    store.writePush(active, previous);
-                    LuaMods.setDevelopment(InstanceStore.development(previous));
-                    AndroidHost.configurePush(this, previous);
-                } catch (IOException | RuntimeException rollback) { e.addSuppressed(rollback); }
-                throw e;
+                configureDebug(next);
+                store.writePush(active, next.properties());
+            } catch (IOException | RuntimeException error) {
+                try { configureDebug(before); }
+                catch (IOException | RuntimeException rollback) { error.addSuppressed(rollback); }
+                throw error;
             }
             return null;
         });
     }
+
+    private synchronized void configureDebug(DebugConfig config) throws IOException {
+        if (debugger != null) { debugger.close(); debugger = null; }
+        if (closed) return;
+        if (config.enabled) {
+            debugger = RemoteDebugServer.start(config.bind, config.port, config.password, getCacheDir().getCanonicalFile(),
+                    request -> DebugRuntime.handle(debug, request));
+        }
+        LuaMods.setDevelopment(config.development);
+        LuaMods.setReflection(config.reflection);
+        ScriptRuntime.setTimeoutMillis(config.timeoutMillis());
+    }
+
+    private <T> T onWorker(Operation<T> operation) throws Exception {
+        if (closed) throw new IOException("Game is closing");
+        try { return worker.submit(operation::run).get(); }
+        catch (ExecutionException error) {
+            if (error.getCause() instanceof Exception) throw (Exception) error.getCause();
+            throw error;
+        }
+    }
+
+    private final DebugRuntime.Host debug = new DebugRuntime.Host() {
+        @Override public String platform() { return "android"; }
+        @Override public String instance() { return AndroidHost.activeInstance(); }
+
+        @Override public JSONArray mods() throws Exception {
+            return onWorker(() -> {
+                JSONArray result = new JSONArray();
+                java.util.Map<String, String> lua = LuaMods.versions();
+                for (InstanceStore.Mod mod : new InstanceStore(GameActivity.this).mods(instance())) {
+                    result.put(new JSONObject().put("id", mod.id).put("name", mod.name).put("version", mod.version)
+                            .put("kind", kind(mod).name().toLowerCase(Locale.ROOT)).put("enabled", mod.enabled)
+                            .put("loaded", mod.dex ? AndroidHost.activeMods().containsKey(mod.id) : lua.containsKey(mod.id)));
+                }
+                return result;
+            });
+        }
+
+        @Override public JSONObject push(File file, String name) throws Exception {
+            return onWorker(() -> {
+                InstanceStore store = new InstanceStore(GameActivity.this);
+                try (InputStream input = new FileInputStream(file);
+                     Imports.Staged item = Imports.stage(store, input, BuildConfig.SPD_KERNEL_VERSION, false)) {
+                    return item.installUpdate(store, instance(), (existing, enabled) -> {
+                        if (!item.trusts.isEmpty()) return DebugRuntime.action(item.label, item.includesMixins() ? "mixin" : "java", "restart_required");
+                        boolean applied = !enabled || rescan(store, instance());
+                        return DebugRuntime.action(item.label, "lua", !applied ? "queued" : existing ? "reloaded" : "installed");
+                    });
+                }
+            });
+        }
+
+        @Override public JSONObject change(String id, Boolean enabled) throws Exception {
+            return onWorker(() -> {
+                InstanceStore store = new InstanceStore(GameActivity.this);
+                String active = instance();
+                InstanceStore.Mod original = null;
+                for (InstanceStore.Mod row : store.mods(active)) if (row.id.equals(id)) {
+                    if (original != null) throw new IOException("Multiple installed mods match: " + id);
+                    original = row;
+                }
+                if (original == null) throw new IOException("Unknown installed mod: " + id);
+                String kind = kind(original).name().toLowerCase(Locale.ROOT);
+                if (enabled != null && original.enabled == enabled) return DebugRuntime.action(id, kind, "unchanged");
+                if (original.dex || !original.enabled && enabled == null) {
+                    store.change(active, original, enabled == null);
+                    return DebugRuntime.action(id, kind, original.dex ? "restart_required" : "removed");
+                }
+                store.change(active, original, false);
+                boolean applied;
+                try { applied = rescan(store, active); }
+                catch (IOException | RuntimeException error) {
+                    try { store.change(active, findChanged(store, active, original), false); }
+                    catch (IOException rollback) { error.addSuppressed(rollback); }
+                    throw error;
+                }
+                if (enabled == null) store.change(active, findChanged(store, active, original), true);
+                return DebugRuntime.action(id, kind, !applied ? "queued" : enabled == null ? "removed" : enabled ? "enabled" : "disabled");
+            });
+        }
+
+        @Override public Runnable restart(boolean force) throws Exception {
+            Restart next = onWorker(() -> prepare(new InstanceStore(GameActivity.this), instance()));
+            return () -> Gdx.app.postRunnable(() -> {
+                if (force || DebugRuntime.idle()) next.restart();
+                else dev.spdmaker.api.runtime.ModDiagnostics.warning("Remote restart canceled because the game left the title menu");
+            });
+        }
+    };
 
     private Restart prepare(InstanceStore store, String id) throws IOException {
         Tier3Runtime.prepare(this, store, id);
@@ -263,8 +373,8 @@ public final class GameActivity extends AndroidLauncher implements PlatformHostB
         });
     }
 
-    private static void rescan(InstanceStore store, String id) throws IOException {
-        LuaMods.rescan(new File(store.root(id), "mods"), AndroidHost::reserved);
+    private static boolean rescan(InstanceStore store, String id) throws IOException {
+        return LuaMods.rescan(new File(store.root(id), "mods"), AndroidHost::reserved);
     }
 
     private static Kind kind(InstanceStore.Mod mod) { return mod.mixin ? Kind.MIXIN : mod.dex ? Kind.JAVA : Kind.LUA; }
@@ -288,6 +398,7 @@ public final class GameActivity extends AndroidLauncher implements PlatformHostB
 
     @Override protected void onDestroy() {
         closed = true;
+        synchronized (this) { if (debugger != null) { debugger.close(); debugger = null; } }
         document.unregister();
         picker = null;
         worker.execute(() -> {
@@ -298,6 +409,9 @@ public final class GameActivity extends AndroidLauncher implements PlatformHostB
         boolean finished = isFinishing() && !isChangingConfigurations();
         super.onDestroy();
         // The finishing onPause has already synchronously disposed libGDX.
-        if (finished) Process.killProcess(Process.myPid());
+        if (finished) {
+            if (BuildConfig.SPD_FRAME_TRACE) frameTrace.exitProcessAfterSave();
+            else Process.killProcess(Process.myPid());
+        }
     }
 }

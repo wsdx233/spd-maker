@@ -164,10 +164,12 @@ abstract class Tier3Partition extends DefaultTask {
         if (path.startsWith('com/shatteredpixel/shatteredpixeldungeon/android/')) {
             return path.matches('.*(/AndroidLauncher|/AndroidPlatformSupport|/AndroidBackupHandler)(\\$.*)?\\.class')
         }
+        // Mods can weave these SPD bridge and game-host classes. The APK-side
+        // launcher, trust store, compiler isolation and API contracts stay parent-owned.
         return path.startsWith('com/shatteredpixel/shatteredpixeldungeon/') || path.startsWith('com/watabou/') ||
                 path.startsWith('dev/spdmaker/bridge/') ||
                 (path.startsWith('dev/spdmaker/mp/') && !path.startsWith('dev/spdmaker/mp/protocol/')) ||
-                path.matches('dev/spdmaker/android/(GameActivity|AndroidHost)(\\$.*)?\\.class')
+                path.matches('dev/spdmaker/android/(GameActivity|AndroidHost|FrameTraceExport)(\\$.*)?\\.class')
     }
 
     @TaskAction void partition() {
@@ -202,10 +204,11 @@ abstract class Tier3Partition extends DefaultTask {
         ['dev/spdmaker/android/GameActivity.class', 'dev/spdmaker/android/AndroidHost.class',
          'dev/spdmaker/bridge/ui/PlatformHostBridge.class',
          'com/shatteredpixel/shatteredpixeldungeon/ShatteredPixelDungeon.class', 'com/watabou/noosa/Game.class'].each {
-            if (!names.contains(it)) throw new GradleException("Missing dynamic runtime class: $it")
+            if (!names.contains(it) || !Tier3Partition.game(it)) throw new GradleException("Missing dynamic runtime class: $it")
         }
         ['androidx/activity/result/ActivityResultRegistry.class', 'dev/spdmaker/android/InstanceStore.class',
-         'dev/spdmaker/android/Tier3Runtime.class'].each {
+         'dev/spdmaker/android/Tier3Runtime.class', 'dev/spdmaker/android/Tier3Archive.class',
+         'dev/spdmaker/api/SpdMod.class', 'dev/spdmaker/api/ResourceSource.class'].each {
             if (!names.contains(it) || Tier3Partition.game(it)) throw new GradleException("Missing APK-side host class: $it")
         }
         // Include exactly the parent classes D8/Mixin may need for hierarchy analysis,
@@ -296,15 +299,15 @@ abstract class Tier3Partition extends DefaultTask {
     }
 
     private static byte[] mixinJavaVersion(byte[] bytes) {
-        // Mixin tests JVM compatibility against java.version. ART does not run
-        // any input class files; ASM here reads and emits Java 11 class files.
+        // ART never runs input class files; the bundled ASM and D8 process
+        // Java 17 class files offline regardless of ART's java.version.
         def node = KernelPatches.parse(bytes)
         def method = node.methods.find { it.name == 'resolveCurrentVersion' && it.desc == '()D' }
         if (method == null) throw new GradleException('Pinned Mixin JavaVersion ABI changed')
         method.instructions.clear()
         method.tryCatchBlocks.clear()
         method.localVariables?.clear()
-        method.instructions.add(new LdcInsnNode(11.0d))
+        method.instructions.add(new LdcInsnNode(17.0d))
         method.instructions.add(new InsnNode(Opcodes.DRETURN))
         method.maxStack = 2
         method.maxLocals = 0
@@ -406,6 +409,7 @@ gradle.beforeProject { p ->
     } else if (p.path == ':android') {
         p.pluginManager.withPlugin('com.android.application') {
             boolean tier3 = p.findProperty('kernelTier3') == 'true'
+            boolean frameTrace = !tier3 && p.findProperty('kernelFrameTrace') == 'true'
             p.androidComponents.finalizeDsl { dsl ->
                 dsl.defaultConfig.applicationId = 'dev.spdmaker.kernel'
                 dsl.buildTypes.getByName('debug').applicationIdSuffix = '.debug'
@@ -416,11 +420,16 @@ gradle.beforeProject { p ->
                 dsl.buildTypes.getByName('debug').buildConfigField('String', 'SPD_KERNEL_VERSION',
                         '"' + dsl.defaultConfig.versionName + '"')
                 dsl.buildTypes.getByName('debug').buildConfigField('boolean', 'SPD_TIER3', Boolean.toString(tier3))
+                dsl.buildTypes.getByName('debug').buildConfigField('boolean', 'SPD_FRAME_TRACE', Boolean.toString(frameTrace))
+                def traceRevision = p.findProperty('kernelTraceRevision') ?: 'unknown'
+                dsl.buildTypes.getByName('debug').buildConfigField('String', 'SPD_TRACE_REVISION', '"' + traceRevision + '"')
+                dsl.buildTypes.getByName('debug').manifestPlaceholders['spdFrameTrace'] = Boolean.toString(frameTrace)
                 if (tier3) {
                     dsl.defaultConfig.minSdk = 28
                     dsl.sourceSets.getByName('debug').java.srcDir(p.property('kernelTier3Host'))
                 }
                 dsl.sourceSets.getByName('debug').java.srcDir(new File(launcher, 'java'))
+                dsl.sourceSets.getByName('debug').res.srcDir(new File(launcher, 'res'))
             }
             def mixinJars = p.fileTree(p.property('kernelPcLibraries')) { include 'sponge-mixin-*.jar' }
             def callbackClasses = p.layout.buildDirectory.dir('kernel-callbacks')

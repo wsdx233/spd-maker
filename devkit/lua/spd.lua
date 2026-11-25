@@ -78,7 +78,7 @@ function spd.mob_damage(id, handler) end
 ---@param handler SpdDamageCallback
 function spd.buff_damage(id, handler) end
 
----Bind an ID declared under lua_hooks. PC development mode only.
+---Bind an ID declared under lua_hooks. PC startup weaving only.
 ---@param id string
 ---@param handler SpdReturnHook
 function spd.hook(id, handler) end
@@ -96,7 +96,7 @@ function spd.hook(id, handler) end
 ---@field png? string Mod-relative PNG path.
 
 ---@class SpdTitleBadge
----@field text string At most 12 UTF-8 bytes.
+---@field text string At most 128 UTF-8 bytes.
 ---@field color integer RGB (0x000000–0xffffff).
 
 ---@class SpdTitlePosition
@@ -106,7 +106,7 @@ function spd.hook(id, handler) end
 ---@field after? string Local or qualified ID in the same section.
 
 ---@class SpdTitlePatch Omitted fields are unchanged when modifying an item.
----@field label? SpdTitleText|fun():string At most 80 UTF-8 bytes.
+---@field label? SpdTitleText|fun():string At most 1024 UTF-8 bytes.
 ---@field icon? string|SpdTitleIcon|false false removes the icon.
 ---@field section? SpdTitleSection
 ---@field priority? integer
@@ -149,14 +149,14 @@ function spd.title_menu.hide(id) end
 function spd.title_menu.move(id, position) end
 
 ---Show a native message. Only from a menu action (not a supplier), one dialog per callback.
----@param title SpdTitleText At most 80 UTF-8 bytes.
----@param body SpdTitleText At most 512 UTF-8 bytes; may contain newlines.
+---@param title SpdTitleText At most 1024 UTF-8 bytes.
+---@param body SpdTitleText At most 16 KiB in UTF-8; may contain newlines.
 function spd.title_menu.message(title, body) end
 
 ---Show native choices. Cancellation does not call select; selections from a retired revision are ignored.
 ---@param title SpdTitleText
 ---@param body SpdTitleText
----@param choices SpdTitleText[] Dense array of 1–6 labels, each at most 80 UTF-8 bytes.
+---@param choices SpdTitleText[] Dense array of 1–128 labels, each at most 1024 UTF-8 bytes.
 ---@param select fun(index: integer) Lua indices are one-based. May open a follow-on dialog.
 function spd.title_menu.options(title, body, choices, select) end
 
@@ -697,10 +697,102 @@ function spd.shop_add(chapter, item_id, chance, price) end
 ---@param chance number 0–1, rolled independently.
 function spd.mob_loot(mob_id, item_id, chance) end
 
----Run a mod-local Lua file during entry execution in the same sandbox and budget.
+---Run a mod-local Lua file during entry in the same sandbox. It runs on every call, unlike require.
 ---@param path string Mod-relative .lua path.
 ---@return any ... Values returned by the included chunk.
 function spd.include(path) end
+
+---Load a pack-local module from `name.lua` or `name/init.lua`; dots in a simple name
+---are directory separators. An explicit relative `.lua` path also works. The first
+---return value (or true for nil) is cached per mod revision, including across callbacks.
+---@param name string
+---@return any module
+function require(name) end
+
+---Host clocks available during entry and callbacks.
+spd.time = {}
+
+---Monotonic elapsed seconds since this Lua VM was created.
+---@return number
+function spd.time.clock() end
+
+---Wall-clock milliseconds since the Unix epoch.
+---@return number
+function spd.time.millis() end
+
+---Monotonic elapsed nanoseconds since this Lua VM was created.
+---@return number
+function spd.time.nanos() end
+
+spd.json = {}
+
+---JSON null sentinel, including inside arrays and objects.
+spd.json.null = {}
+
+---Encode a scalar, a string-keyed object, or a dense one-based array as JSON.
+---An unmarked empty table is an object. Non-finite numbers and cycles are errors.
+---@param value any
+---@return string
+function spd.json.encode(value) end
+
+---Decode JSON into Lua data without evaluating code.
+---@param text string
+---@return any
+function spd.json.decode(text) end
+
+---Mark a table as an array. Use this to encode an empty array instead of `{}`.
+---@param value? table
+---@return table
+function spd.json.array(value) end
+
+---Reads mod-local resources, never host paths. Missing reads raise an error.
+spd.resource = {}
+
+---@param path string
+---@return string
+function spd.resource.read_text(path) end
+
+---@param path string
+---@return string bytes Binary Lua string.
+function spd.resource.read_bytes(path) end
+
+---@param path string
+---@return boolean
+function spd.resource.exists(path) end
+
+---@param directory? string Use an empty path to list the entire package.
+---@return string[] paths Full package-relative paths.
+function spd.resource.list(directory) end
+
+---@class SpdJavaRef Opaque reference to a Java class (for static access) or object.
+
+---Only available with development reflection enabled outside multiplayer. Use only with trusted code.
+spd.java = {}
+
+---@param name string Fully qualified class name visible to the game class loader.
+---@return SpdJavaRef
+function spd.java.find_class(name) end
+
+---@param target SpdJavaRef Pass a class for static fields, or an object for instance fields.
+---@param field string
+---@return SpdScalar|SpdJavaRef|nil
+function spd.java.get_field(target, field) end
+
+---@param target SpdJavaRef
+---@param field string
+---@param value SpdScalar|SpdJavaRef|nil
+function spd.java.set_field(target, field, value) end
+
+---@param target SpdJavaRef
+---@param method string
+---@param ... SpdScalar|SpdJavaRef|nil
+---@return SpdScalar|SpdJavaRef|nil
+function spd.java.call(target, method, ...) end
+
+---@param class SpdJavaRef
+---@param ... SpdScalar|SpdJavaRef|nil
+---@return SpdJavaRef
+function spd.java.new_instance(class, ...) end
 
 -- Floors and level generation
 ---@alias SpdFloorTheme 'sewer'|'prison'|'caves'|'city'|'halls'|'mining'|'vault'
@@ -1255,6 +1347,7 @@ function spd.active_skill(id, spec) end
 ---@field radius integer
 
 ---@alias SpdEventName
+---| 'frame_tick'
 ---| 'game_init'
 ---| 'dungeon_ready'
 ---| 'level_ready'
@@ -1327,6 +1420,7 @@ function spd.active_skill(id, spec) end
 ---@overload fun(name: 'trap_triggered', handler: fun(event: SpdTrapTriggeredEvent, ctx: SpdActionContext), priority?: integer)
 ---@overload fun(name: 'plant_triggered', handler: fun(event: SpdPlantTriggeredEvent, ctx: SpdActionContext), priority?: integer)
 ---@overload fun(name: 'search_used', handler: fun(event: SpdSearchUsedEvent, ctx: SpdActionContext), priority?: integer)
+---@overload fun(name: 'frame_tick', handler: fun(event: SpdHudFrame), priority?: integer)
 ---@param name SpdEventName
 ---@param handler fun(event: SpdEvent, ctx: SpdActionContext)
 ---@param priority? integer

@@ -20,8 +20,8 @@ public class LuaIncludeTest {
         Path root = pack("local a,b = spd.include('scripts/details.lua')\nassert(a == 'weapon' and b == 7)\n"
                 + "spd.weapon(a, 1, 'weapon.png')\nspd.weapon_damage(a, function(base) return base + b end)");
         write(root, "scripts/details.lua", "spd.include('scripts/setup.lua')\nreturn name, 7");
-        write(root, "scripts/setup.lua", "assert(io == nil and os == nil and load == nil and loadfile == nil and dofile == nil\n"
-                + "and require == nil and package == nil and debug == nil and coroutine == nil)\nname = 'weapon'");
+        write(root, "scripts/setup.lua", "assert(io == nil and os == nil and loadfile == nil and dofile == nil and package == nil)\n"
+                + "assert(type(load) == 'function' and type(require) == 'function' and type(coroutine) == 'table')\nname = 'weapon'");
         LuaPack snapshot = LuaPack.directory(root.toFile(), "pc");
         write(root, "scripts/setup.lua", "error('filesystem must not be read')");
         byte[] copy = snapshot.script("scripts/setup.lua");
@@ -50,31 +50,22 @@ public class LuaIncludeTest {
         assertTrue(unpacked.getMessage(), unpacked.getMessage().contains("requires a Lua pack"));
     }
 
-    @Test public void metersBytesInstructionsAndDeclarationsAcrossIncludes() throws IOException {
+    @Test public void permitsLargeScriptsButCapsTotalUniqueSourceAndDeclarations() throws IOException {
         String main = "spd.include('part.lua')\n";
-        Path root = pack(main);
-        write(root, "part.lua", padding(LuaSandbox.SOURCE_BYTES - main.length()));
+        Path root = pack(main + main);
+        write(root, "part.lua", padding(300_000));
         ScriptRuntime.compile(LuaPack.directory(root.toFile(), "pc"));
-        write(root, "part.lua", padding(LuaSandbox.SOURCE_BYTES - main.length() + 1));
-        invalid(root, "total Lua source exceeds 256 KiB");
+        write(root, "part.lua", padding(LuaSandbox.SOURCE_BYTES - 2 * main.length() + 1));
+        invalid(root, "total Lua source exceeds 16 MiB");
 
-        write(root, "main.lua", main + main);
-        write(root, "part.lua", padding(135_000));
-        invalid(root, "total Lua source exceeds 256 KiB");
-        write(root, "part.lua", "local v = 0; for i=1,140000 do v = v + i end; assert(v > 0)");
-        write(root, "main.lua", main);
-        ScriptRuntime.compile(LuaPack.directory(root.toFile(), "pc"));
-        write(root, "main.lua", main + main);
-        invalid(root, "instruction limit exceeded");
-
-        write(root, "main.lua", "for i=1,2046 do spd.on('game_init', function() end) end\n" + main);
+        write(root, "main.lua", "for i=1,65534 do spd.on('game_init', function() end) end\n" + main);
         write(root, "part.lua", "spd.on('scene_created',function() end)");
         ScriptRuntime.compile(LuaPack.directory(root.toFile(), "pc"));
         write(root, "part.lua", "spd.on('scene_created',function() end) spd.on('game_init',function() end)");
         invalid(root, "too many spd declarations");
     }
 
-    @Test public void declarationFunctionsRemainEntryOnlyAndStateCapIs64() throws IOException {
+    @Test public void declarationsRemainEntryOnlyAndStateHasTheNewCapacity() throws IOException {
         Path root = pack("spd.weapon('blade', 1, 'blade.png')\n"
                 + "local include = spd.include; spd.weapon_damage('blade', function() return include('part.lua') end)");
         write(root, "part.lua", "return 6");
@@ -83,15 +74,81 @@ public class LuaIncludeTest {
         assertTrue(denied.getMessage(), denied.getMessage().contains("only allowed in the entry script"));
 
         ScriptRuntime.Program p = compile("spd.buff('a',1,1)\nspd.buff_damage('a',function(base,s) "
-                + "for i=1,64 do s['key'..i]=i end; if base > 0 then s.extra = true end; return base end)");
+                + "for i=1,1024 do s['key'..i]=i end; if base > 0 then s.extra = true end; return base end)");
         Map<String, String> state = new LinkedHashMap<>();
         assertEquals(0, p.damage("buff", "a", 0, state));
-        assertEquals(64, state.size());
-        assertEquals("64", state.get("key64"));
+        assertEquals(1024, state.size());
+        assertEquals("1024", state.get("key1024"));
         IOException limit = assertThrows(IOException.class, () -> p.damage("buff", "a", 1, state));
-        assertTrue(limit.getMessage(), limit.getMessage().contains("state exceeds 64 entries"));
-        assertEquals(64, state.size());
+        assertTrue(limit.getMessage(), limit.getMessage().contains("state exceeds 1024 entries"));
+        assertEquals(1024, state.size());
         assertFalse(state.containsKey("extra"));
+    }
+
+    @Test public void requireCachesPackModulesAcrossEntryAndCallbacks() throws IOException {
+        Path root = pack(String.join("\n",
+                "local mod = require('lib.counter')",
+                "assert(mod == require('lib/counter.lua'))",
+                "assert(require('no_return') == true and require('no_return.lua') == true and n == 1)",
+                "assert(require('disabled') == false and require('disabled') == false and off == 1)",
+                "spd.weapon('blade', 1, 'blade.png')",
+                "spd.weapon_damage('blade', function(base)",
+                "  assert(mod == require('lib.counter'))",
+                "  local fresh = require('lib.extra')",
+                "  return base + fresh.next()",
+                "end)"));
+        write(root, "lib/counter.lua", "assert(... == 'lib.counter'); return {value = 0}");
+        write(root, "lib/extra/init.lua", "local m = require('lib.counter'); return {next=function() m.value=m.value+1; return m.value end}");
+        write(root, "no_return.lua", "n = (n or 0) + 1");
+        write(root, "disabled.lua", "off = (off or 0) + 1; return false");
+        LuaPack snapshot = LuaPack.directory(root.toFile(), "pc");
+        write(root, "lib/extra/init.lua", "error('not part of the VM snapshot')");
+        ScriptRuntime.Program program = ScriptRuntime.compile(snapshot);
+        assertEquals(11, program.damage("weapon", "blade", 10, new LinkedHashMap<>()));
+        assertEquals(12, program.damage("weapon", "blade", 10, new LinkedHashMap<>()));
+    }
+
+    @Test public void requireRemainsPendingAcrossYieldAndCanRetryFailures() throws IOException {
+        Path root = pack(String.join("\n",
+                "local co = coroutine.create(function() return require('later') end)",
+                "local ok, message = coroutine.resume(co)",
+                "assert(ok and message == 'paused')",
+                "ok, message = pcall(require, 'later.lua')",
+                "assert(not ok and message:find('already loading', 1, true))",
+                "ok, message = coroutine.resume(co)",
+                "assert(not ok and message:find('transient failure', 1, true), tostring(message))",
+                "local retry = coroutine.wrap(function() return require('later') end)",
+                "assert(retry() == 'paused')",
+                "assert(retry() == 9 and require('later') == 9)",
+                "local inc = coroutine.wrap(function() return spd.include('later.lua') end)",
+                "assert(inc() == 'paused')",
+                "local first, second = inc(); assert(first == 9 and second == 7)",
+                "assert(not pcall(require, '../other.lua'))",
+                "assert(not pcall(require, 'C:/other.lua'))"));
+        write(root, "later.lua", "coroutine.yield('paused'); if not failed then failed = true; error('transient failure') end; return 9, 7");
+        ScriptRuntime.compile(LuaPack.directory(root.toFile(), "pc"));
+    }
+
+    @Test public void requirePreservesTheModuleTracebackAndDetectsCycles() throws IOException {
+        Path root = pack("require('boom')");
+        write(root, "boom.lua", "local function inner()\n  error('module failed')\nend\ninner()");
+        invalid(root, "boom.lua:2");
+        invalid(root, "stack traceback:");
+        write(root, "boom.lua", "require('another')");
+        write(root, "another.lua", "require('boom')");
+        invalid(root, "cyclic Lua require");
+    }
+
+    @Test public void requireCanStartInEntryAndFinishInACallback() throws IOException {
+        Path root = pack(String.join("\n",
+                "local load_module = coroutine.wrap(function() return require('late') end)",
+                "assert(load_module() == 'pending')",
+                "spd.hook('finish', function() return load_module() end)",
+                "spd.hook('cached', function() return require('late.lua') end)"));
+        write(root, "late.lua", "coroutine.yield('pending'); return 37");
+        ScriptRuntime.Program program = ScriptRuntime.compile(LuaPack.directory(root.toFile(), "pc"));
+        assertEquals(37, program.hook("finish", 0, null));
+        assertEquals(37, program.hook("cached", 0, null));
     }
 
     private Path pack(String main) throws IOException {

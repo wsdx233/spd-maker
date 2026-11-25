@@ -21,7 +21,7 @@ import static org.junit.Assert.*;
 public class LuaEventsTest {
     @Test public void validatesSubscriptionsAndGrantsBeforePlay() {
         bad("spd.on('GameInit', function() end)", "unknown event");
-        bad("spd.on('game_init', tostring)", "expected a Lua function");
+        bad("spd.on('game_init', {})", "expected a Lua function or callable value");
         bad("spd.on('game_init', function() end, 1.25)", "priority must be an integer");
         bad("spd.on('game_init', function() end, 2147483648)", "priority must be an integer");
         bad("spd.on('game_init', function() end, 0, true)", "expects 2 to 3 arguments");
@@ -47,7 +47,7 @@ public class LuaEventsTest {
                 "end)",
                 "spd.on('melee_damage', function(e) e.damage = retained() end, 30)", // Old handle invocation fails without affecting following listeners.
                 "spd.on('melee_damage', function(e) e.damage = 99 while true do end end, 25)",
-                "spd.on('melee_damage', function(e) e.damage = e.damage + 3 end, 15)",
+                "spd.on('melee_damage', setmetatable({extra=3}, {__call=function(self,e) e.damage=e.damage+self.extra end}), 15)",
                 "spd.on('melee_damage', function(e) local n=0 for i=1,11000 do n=n+1 end assert(n==11000) e.damage=e.damage*2 end, 15)",
                 "spd.on('melee_damage', function(e) assert(e.attacker:id() == 12) e.damage = e.damage + 1 e:cancel() end, 5)",
                 "spd.on('melee_damage', function(e) e.damage = 500 end)",
@@ -83,7 +83,9 @@ public class LuaEventsTest {
             assertNull(data.get("other:runs"));
 
             Events.MeleeDamage melee = new Events.MeleeDamage(ACTOR, null, "event_test:blade", 7);
-            previous.post(melee);
+            ScriptRuntime.setTimeoutMillis(200);
+            try { previous.post(melee); }
+            finally { ScriptRuntime.setTimeoutMillis(-1); }
             assertEquals(23, melee.damage());
             assertTrue(melee.cancelled());
             Events.AttackRoll attack = new Events.AttackRoll(ACTOR, null, null, 10, 4);
@@ -117,6 +119,65 @@ public class LuaEventsTest {
             assertEquals("1", data.get("event_test:runs"));
         } finally {
             ModRuntime.replaceMods(Map.of("event_test", source), List.of());
+            LuaMods.clearNotices();
+        }
+    }
+
+    @Test(timeout = 5000) public void reentersTheSameVmAndKeepsCallerAndNestedScopesSeparate() throws IOException {
+        ScriptRuntime.Program program = compile(String.join("\n",
+                "local hits, nested_handle = 0, nil",
+                "spd.on('buff_applied', function(e)",
+                "  assert(e.actor:hp() == 8)",
+                "  if e.buff_id == 'event_test:slow' then while true do end end",
+                "  nested_handle = e.actor.hp",
+                "  local w = coroutine.wrap(function() coroutine.yield(2); return 3 end)",
+                "  hits = hits + w() + w()",
+                "  e.duration = 5",
+                "end)",
+                "spd.on('melee_damage', function(e)",
+                "  local outer_hp = e.attacker.hp",
+                "  local worker = coroutine.wrap(function()",
+                "    assert(e.attacker:apply_buff(e.damage == 2 and 'slow' or 'test'))",
+                "    assert(coroutine.isyieldable())",
+                "    return outer_hp() + hits",
+                "  end)",
+                "  local completed, damage = pcall(worker)",
+                "  e.damage = completed and damage or 90",
+                "  local ok, err = pcall(nested_handle)",
+                "  assert(not ok and err:find('no longer active', 1, true))",
+                "end)"));
+        ResourceSource resources = path -> null;
+        LuaTestRegistry.install("event_test", program::register, resources);
+        Events.Actor actor = new Events.Actor() {
+            @Override public int id() { return 11; }
+            @Override public int cell() { return 7; }
+            @Override public int health() { return 8; }
+            @Override public int maxHealth() { return 20; }
+            @Override public String contentId() { return "vanilla:hero"; }
+            @Override public boolean isHero() { return true; }
+            @Override public boolean applyBuff(String id) {
+                Events.BuffApplied event = new Events.BuffApplied(this, id, 1);
+                ModRuntime.events().post(event);
+                return event.duration() == 5;
+            }
+        };
+        try {
+            Events.MeleeDamage event = new Events.MeleeDamage(actor, null, null, 1);
+            ModRuntime.events().post(event);
+            assertEquals(13, event.damage());
+            ScriptRuntime.setTimeoutMillis(100);
+            try {
+                Events.MeleeDamage timedOut = new Events.MeleeDamage(actor, null, null, 2);
+                ModRuntime.events().post(timedOut);
+                assertEquals(2, timedOut.damage());
+            } finally {
+                ScriptRuntime.setTimeoutMillis(-1);
+            }
+            Events.MeleeDamage next = new Events.MeleeDamage(actor, null, null, 1);
+            ModRuntime.events().post(next);
+            assertEquals(18, next.damage());
+        } finally {
+            ModRuntime.replaceMods(Map.of("event_test", resources), List.of());
             LuaMods.clearNotices();
         }
     }

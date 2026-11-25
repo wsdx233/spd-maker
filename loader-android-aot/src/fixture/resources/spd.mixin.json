@@ -1,1 +1,1 @@
-{"format":1,"id":"tier3_fixture","version":"4.0.2","configs":["tier3_fixture.mixins.json"]}
+{"format":1,"id":"tier3_fixture","version":"*","client_only":true,"configs":["tier3_fixture.mixins.json"]}

@@ -82,10 +82,12 @@ public class LuaActiveSkillSpecsTest {
     @Test public void validatesFieldsAndIgnoresCallbackBodiesInTheReloadShape() throws IOException {
         assertTrue(compile(SOURCE).sameRegistrations(compile(SOURCE.replace("points) end", "points + 1) end"))));
         assertFalse(compile(SOURCE).sameRegistrations(compile(SOURCE.replace("charges=3", "charges=2"))));
-        for (String fields : List.of("", "on_cast=assert", "on_cast=function() end, charges=0",
+        assertTrue(compile("spd.active_skill('skill', {on_cast=function() end})").sameRegistrations(
+                compile("spd.active_skill('skill', {on_cast=function() end, extra=true})")));
+        for (String fields : List.of("", "on_cast={}", "on_cast=function() end, charges=0",
                 "on_cast=function() end, cooldown=-1", "on_cast=function() end, targeting='actor'",
                 "on_cast=function() end, item_filter=function() return true end",
-                "on_cast=function() end, talent='invalid:id!'", "on_cast=function() end, extra=true")) {
+                "on_cast=function() end, talent='invalid:id!'")) {
             assertThrows(fields, IOException.class, () -> compile("spd.active_skill('skill', {" + fields + "})"));
         }
     }

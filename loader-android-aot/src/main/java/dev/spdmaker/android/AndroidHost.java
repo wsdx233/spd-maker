@@ -11,18 +11,21 @@ import dalvik.system.DexClassLoader;
 import dev.spdmaker.api.ModRuntime;
 import dev.spdmaker.api.SpdMod;
 import dev.spdmaker.api.runtime.ApiArchive;
+import dev.spdmaker.api.ResourceSource;
+import dev.spdmaker.api.runtime.DebugConfig;
 import dev.spdmaker.bridge.AssetAudio;
 import dev.spdmaker.bridge.ui.TitleMenuView;
 import dev.spdmaker.lua.LuaMods;
+import dev.spdmaker.lua.ScriptRuntime;
 import dev.spdmaker.mp.Multiplayer;
 import java.io.File;
 import java.io.FileDescriptor;
-import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Map;
-import java.util.Properties;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 import java.util.TreeMap;
 
@@ -33,6 +36,7 @@ public final class AndroidHost {
     private static File saves;
     private static boolean ready;
     private static Set<String> javaMods, mixinMods;
+    private static Map<String, String> activeMods;
 
     private AndroidHost() { }
 
@@ -53,15 +57,21 @@ public final class AndroidHost {
             File optimized = directory(privateRoot(activity.getCodeCacheDir()), "spd-" + name);
             AssetAudio.setCacheDirectory(directory(privateRoot(activity.getCacheDir()), "spd-audio-" + name));
             mixinMods = Tier3Runtime.gameMods();
-            javaMods = loadInstalled(mods, optimized);
-            Properties dev = readLuaDevelopment(directory(root, "config"));
-            LuaMods.load(mods, false, InstanceStore.development(dev), AndroidHost::reserved);
+            Map<String, String> nativeVersions = new TreeMap<>();
+            for (String id : new String[]{"spd_api", "spd_bridge", "spd_lua", "spd_multiplayer", "spd_android_launcher"}) {
+                nativeVersions.put(id, "1.0.0");
+            }
+            List<LuaMods.JavaPart> parts = loadInstalled(mods, optimized);
+            DebugConfig settings = settings(store, name);
+            LuaMods.setReflection(settings.reflection);
+            ScriptRuntime.setTimeoutMillis(settings.timeoutMillis());
+            LuaMods.setGameLoader(AndroidHost.class.getClassLoader());
+            activeMods = LuaMods.load(mods, false, settings.development, AndroidHost::reserved,
+                    nativeVersions, parts, java.util.Collections.emptyMap());
             Multiplayer.register();
             TitleMenuView.registerBuiltins();
             ModRuntime.freeze();
             ready = true;
-            try { configurePush(activity, dev); }
-            catch (IOException e) { LuaMods.report("Android listener", e); }
         } catch (IOException | ErrnoException e) {
             if (lease != null) try { lease.close(); } catch (IOException close) { e.addSuppressed(close); }
             throw new IllegalStateException("Cannot start SPD instance " + name, e);
@@ -69,22 +79,12 @@ public final class AndroidHost {
     }
 
     static String activeInstance() { return instance; }
+    static Map<String, String> activeMods() { return activeMods; }
 
     static boolean reserved(String id) {
-        return javaMods.contains(id) || mixinMods.contains(id) || InstanceStore.reservedMod(id);
+        return "vanilla".equals(id) || javaMods.contains(id) || mixinMods.contains(id) || InstanceStore.reservedMod(id);
     }
 
-    static void configurePush(Activity activity, Properties dev) throws IOException {
-        LuaPushReceiver.stop();
-        if (!InstanceStore.pushEnabled(dev)) return;
-        try {
-            LuaPushReceiver.start(privateRoot(activity.getCacheDir()), dev.getProperty("bind"),
-                    Integer.parseInt(dev.getProperty("port", "8765")), dev.getProperty("key"));
-        } catch (IOException | RuntimeException e) {
-            // Do not echo the configured address or credentials in errors.
-            throw new IOException("Invalid or unavailable Lua push configuration.");
-        }
-    }
 
     public static synchronized void configureFiles(Files.FileType unusedType, String unusedPath) {
         requireReady();
@@ -120,59 +120,68 @@ public final class AndroidHost {
         return files;
     }
 
-    private static Properties readLuaDevelopment(File directory) {
-        File file = new File(directory, "lua-push.properties");
-        if (!file.exists()) return null;
-        try {
-            if (!file.equals(file.getCanonicalFile()) || !file.isFile() || file.length() > 4096) {
-                throw new IOException("Expected a small, app-private Lua configuration file");
-            }
-            Properties result = new Properties();
-            try (FileInputStream input = new FileInputStream(file)) {
-                result.load(input);
-            }
-            return result;
-        } catch (IOException | IllegalArgumentException e) {
-            LuaMods.report("Android listener", new IOException("Cannot read private Lua development config"));
-            return null;
+
+    private static DebugConfig settings(InstanceStore store, String id) {
+        try { return DebugConfig.from(store.push(id), false); }
+        catch (IOException error) {
+            LuaMods.report("Remote debug settings", error);
+            return DebugConfig.from(null, false);
         }
     }
 
-    private static Set<String> loadInstalled(File mods, File optimized) throws IOException, ErrnoException {
-        // ART and the resource reader both open by path. Keep a private snapshot
-        // so replacing an installed archive cannot change its live resources.
-        // Android's sandbox can reject hardlinks even between private files.
+    private static List<LuaMods.JavaPart> loadInstalled(File mods, File optimized) throws IOException, ErrnoException {
         File pins = directory(mods, ".spd-active");
-        for (File old : contents(pins)) {
-            if (!old.delete()) throw new IOException("Cannot clear previous mod pin: " + old);
-        }
-
-        Map<String, InstalledMod> found = new TreeMap<>();
+        for (File old : contents(pins)) if (!old.delete()) throw new IOException("Cannot clear previous mod pin: " + old);
+        List<LuaMods.JavaPart> parts = new ArrayList<>();
+        Set<String> ids = new java.util.HashSet<>(mixinMods);
+        byte[] buffer = new byte[16384];
         File[] files = contents(mods);
         Arrays.sort(files);
-        byte[] buffer = null;
         for (File file : files) {
-            if (file.getName().startsWith(".") || !file.getName().endsWith(".jar") || file.isDirectory()) continue;
-            if (file.getName().endsWith(".mixin.jar")) continue; // Already validated and woven by the selected runtime.
-            if (buffer == null) buffer = new byte[16384];
-            File pinned = pin(file, pins, buffer);
-            InstalledMod mod = new InstalledMod(pinned);
-            if (found.put(mod.archive.id, mod) != null) throw new IOException("Duplicate mod id: " + mod.archive.id);
+            if (file.getName().startsWith(".") || !file.getName().endsWith(".jar") || !file.isFile()) continue;
+            try {
+                boolean woven = file.getName().endsWith(Tier3Archive.SUFFIX);
+                File payload;
+                ApiArchive archive;
+                Map<String, String> depends;
+                if (woven) {
+                    String id = file.getName().substring(0, file.getName().length() - Tier3Archive.SUFFIX.length());
+                    payload = Tier3Runtime.archive(id);
+                    if (payload == null) continue;
+                    Tier3Archive mixin = Tier3Runtime.archiveMetadata(id);
+                    ApiArchive api;
+                    try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(payload)) {
+                        api = zip.getEntry("spd.mod.json") == null ? null : new ApiArchive(payload, "android", false);
+                    }
+                    ResourceSource resources = Tier3Runtime.resources(id);
+                    parts.add(new LuaMods.JavaPart(id, mixin.modVersion == null ? "" : mixin.modVersion,
+                            file, payload, mixin.dependencies, resources, context -> {
+                        if (api != null && api.entrypoint != null) instantiate(api, payload, optimized, true).register(context);
+                    }));
+                    continue;
+                } else {
+                    payload = pin(file, pins, buffer);
+                    archive = Imports.validateDex(payload);
+                    if (!ids.add(archive.id)) throw new IOException("Duplicate mod ID: " + archive.id);
+                    depends = archive.dependencies;
+                }
+                parts.add(new LuaMods.JavaPart(archive.id, archive.version, file, payload, depends,
+                        archive, context -> instantiate(archive, payload, optimized, woven).register(context)));
+            } catch (IOException | RuntimeException error) { LuaMods.report(file.getName(), error); }
         }
-        // Match PC registration order, independent of filesystem enumeration and jar filenames.
-        for (InstalledMod mod : found.values()) mod.load(optimized);
-        return found.keySet();
+        javaMods = ids;
+        return parts;
     }
 
     private static File pin(File file, File pins, byte[] buffer) throws IOException, ErrnoException {
         StructStat original = Os.lstat(file.getPath());
-        if (!file.equals(file.getCanonicalFile()) || !readOnlyJar(file, original)) {
-            throw new IOException("Expected a local, read-only installed jar: " + file);
+        if (!file.equals(file.getCanonicalFile()) || !OsConstants.S_ISREG(original.st_mode)) {
+            throw new IOException("Expected a regular local mod archive: " + file);
         }
         FileDescriptor source = Os.open(file.getPath(), OsConstants.O_RDONLY | OsConstants.O_NOFOLLOW, 0);
         try {
             StructStat opened = Os.fstat(source);
-            if (opened.st_dev != original.st_dev || opened.st_ino != original.st_ino || !readOnlyJar(file, opened)) {
+            if (opened.st_dev != original.st_dev || opened.st_ino != original.st_ino || !OsConstants.S_ISREG(opened.st_mode)) {
                 throw new IOException("Installed jar changed while opening: " + file);
             }
             if (opened.st_size > Imports.MAX_DEX) throw new IOException("D8 archive exceeds 32 MiB.");
@@ -191,29 +200,16 @@ public final class AndroidHost {
         }
     }
 
-    private static boolean readOnlyJar(File file, StructStat stat) {
-        return OsConstants.S_ISREG(stat.st_mode) && (stat.st_mode & 0222) == 0 && !file.canWrite();
-    }
 
-    private static final class InstalledMod {
-        final File file;
-        final ApiArchive archive;
-
-        InstalledMod(File file) throws IOException {
-            this.file = file;
-            this.archive = Imports.validateDex(file);
-        }
-
-        void load(File optimized) throws IOException {
-            DexClassLoader loader = new DexClassLoader(file.getPath(), optimized.getPath(), null,
-                    AndroidHost.class.getClassLoader());
-            try {
-                Class<?> entry = Class.forName(archive.entrypoint, false, loader);
-                if (entry.getClassLoader() != loader) throw new IOException("Entrypoint not defined in " + file);
-                ModRuntime.load(archive.id, entry.asSubclass(SpdMod.class).getConstructor().newInstance(), archive);
-            } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
-                throw new IOException("Cannot initialize " + archive.id + " from " + file, e);
-            }
+    private static SpdMod instantiate(ApiArchive archive, File file, File optimized, boolean woven) {
+        ClassLoader parent = AndroidHost.class.getClassLoader();
+        ClassLoader loader = woven ? parent : new DexClassLoader(file.getPath(), optimized.getPath(), null, parent);
+        try {
+            Class<?> entry = Class.forName(archive.entrypoint, false, loader);
+            if (entry.getClassLoader() != loader) throw new IOException("Entrypoint not defined in " + file);
+            return entry.asSubclass(SpdMod.class).getConstructor().newInstance();
+        } catch (IOException | ReflectiveOperationException | RuntimeException | LinkageError error) {
+            throw new IllegalStateException("Cannot initialize " + archive.id + " from " + file, error);
         }
     }
 }

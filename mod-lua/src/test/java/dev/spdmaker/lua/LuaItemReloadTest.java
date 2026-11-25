@@ -54,12 +54,19 @@ public class LuaItemReloadTest {
         }
     }
 
-    @Test public void rejectsCrossKindDuplicateAndMisspelledFields() {
+    @Test public void rejectsCrossKindDuplicateButWarnsAndIgnoresUnknownFields() throws IOException {
         IOException duplicate = assertThrows(IOException.class, () -> compile(
                 "spd.potion('tonic', {}); spd.wand('tonic', {})"));
         assertTrue(duplicate.getMessage().contains("duplicate item"));
-        IOException typo = assertThrows(IOException.class, () -> compile("spd.potion('tonic', { drop_weigt = 2 })"));
-        assertTrue(typo.getMessage().contains("unknown potion tonic field"));
+        LuaMods.clearNotices();
+        try {
+            ScriptRuntime.Program typo = compile("spd.potion('tonic', { drop_weigt = 2, extra = {} })");
+            assertTrue(typo.sameRegistrations(compile("spd.potion('tonic', {})")));
+            assertTrue(java.util.Arrays.stream(LuaMods.notices()).anyMatch(
+                    text -> text.startsWith("Warning: ") && text.contains("unknown potion tonic field: drop_weigt")));
+        } finally {
+            LuaMods.clearNotices();
+        }
     }
 
     private static ScriptRuntime.Program compile(int energy, int heal) throws IOException {

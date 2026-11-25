@@ -10,7 +10,6 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -33,8 +32,8 @@ import org.json.JSONObject;
 public final class Imports {
     private static final int MIB = 1024 * 1024;
     static final int MAX_DEX = 32 * MIB;
-    private static final int MAX_PACK = 64 * MIB, MAX_ENTRIES = 2048;
-    private static final int MAX_MODS = 16;
+    private static final int MAX_PACK = 256 * MIB, MAX_ENTRIES = 16384;
+    static final int MAX_LUA = 128 * MIB;
 
     private Imports() { }
 
@@ -76,7 +75,6 @@ public final class Imports {
                 File root = store.ensure(instance);
                 File mods = InstanceStore.dir(root, "mods");
                 List<InstanceStore.Mod> installed = store.mods(instance);
-                if (trusts.isEmpty()) checkLuaCapacity(installed);
                 for (InstanceStore.Mod mod : installed) {
                     if (mod.id.equals(label)) throw new IOException("Mod ID is already installed: " + label);
                 }
@@ -84,14 +82,71 @@ public final class Imports {
                 if (target.endsWith(Tier3Archive.SUFFIX)) {
                     int count = 0;
                     for (InstanceStore.Mod mod : installed) if (mod.enabled && mod.mixin) count++;
-                    if (count >= Tier3Archive.MAX_MODS) throw new IOException("At most four Tier 3 mods can be active.");
+                    if (count >= Tier3Archive.MAX_MODS) throw new IOException("At most " + Tier3Archive.MAX_MODS + " Tier 3 mods can be active.");
                     Tier3Archive.approve(root, label, payload);
                 }
                 InstanceStore.rename(payload, InstanceStore.child(mods, target));
             }
         }
 
-        @Override public void close() throws IOException { InstanceStore.delete(stage); }
+        @FunctionalInterface public interface Applied<T> { T apply(boolean existing, boolean enabled) throws Exception; }
+
+        /** Replace a package of the same kind, retaining its enabled state and rolling back on failure. */
+        public <T> T installUpdate(InstanceStore store, String instance, Applied<T> applied) throws Exception {
+            if (pack) throw new IOException("Remote updates accept individual mods only.");
+            try (InstanceStore.Lease ignored = store.edit()) {
+                File root = store.ensure(instance);
+                File mods = InstanceStore.dir(root, "mods");
+                InstanceStore.Mod existing = null;
+                for (InstanceStore.Mod item : store.mods(instance)) {
+                    if (!item.id.equals(label)) continue;
+                    if (existing != null) throw new IOException("Duplicate installed mod ID: " + label);
+                    existing = item;
+                }
+                boolean woven = includesMixins();
+                if (existing != null && (existing.mixin != woven || existing.dex != !trusts.isEmpty())) {
+                    throw new IOException("Package kind changed; remove the old package first.");
+                }
+                boolean enabled = existing == null || existing.enabled;
+                File folder = enabled ? mods : InstanceStore.dir(mods, ".disabled");
+                File destination = InstanceStore.child(folder, target);
+                File original = existing == null ? null : InstanceStore.child(folder, existing.filename);
+                if (!destination.equals(original)) InstanceStore.checkNew(folder, target);
+                if (woven && enabled && existing == null) {
+                    int count = 0;
+                    for (InstanceStore.Mod item : store.mods(instance)) if (item.enabled && item.mixin) count++;
+                    if (count >= Tier3Archive.MAX_MODS) throw new IOException("Too many active Tier 3 mods.");
+                }
+                File backup = InstanceStore.child(stage, "previous");
+                boolean displaced = false, installed = false;
+                try {
+                    if (original != null) {
+                        InstanceStore.rename(original, backup);
+                        displaced = true;
+                    }
+                    if (woven) Tier3Archive.approve(root, label, payload);
+                    InstanceStore.rename(payload, destination);
+                    installed = true;
+                    return applied.apply(existing != null, enabled);
+                } catch (Exception error) {
+                    try {
+                        if (installed) InstanceStore.rename(destination, payload);
+                        if (displaced) InstanceStore.rename(backup, original);
+                        if (woven) {
+                            if (displaced) Tier3Archive.approve(root, label, original);
+                            else Tier3Archive.forget(root, label);
+                        }
+                    } catch (IOException rollback) {
+                        error.addSuppressed(rollback);
+                        keepStaging = true;
+                    }
+                    throw error;
+                }
+            }
+        }
+
+        private boolean keepStaging;
+        @Override public void close() throws IOException { if (!keepStaging) InstanceStore.delete(stage); }
     }
 
     public static Staged stage(InstanceStore store, InputStream source, String version, boolean pack) throws IOException {
@@ -100,13 +155,12 @@ public final class Imports {
         try {
             File candidate = InstanceStore.child(stage, "candidate.jar");
             try (FileOutputStream out = new FileOutputStream(candidate)) {
-                copy(source, out, pack ? MAX_PACK : MAX_DEX);
+                copy(source, out, pack ? MAX_PACK : MAX_LUA);
             }
             Staged result;
             if (pack) {
                 result = readPack(stage, candidate, version);
             } else {
-                rejectLinks(candidate);
                 try (ZipFile zip = new ZipFile(candidate)) {
                     if (zip.getEntry(Tier3Archive.MANIFEST) != null) {
                         Tier3Archive.requireSupported();
@@ -118,9 +172,8 @@ public final class Imports {
                         readOnly(candidate);
                         result = new Staged(stage, candidate, id + ".jar", id, false, java.util.Collections.singletonList(id));
                     } else {
-                        if (candidate.length() > 8 * MIB) throw new IOException("Lua ZIP exceeds 8 MiB.");
                         File payload = InstanceStore.dir(stage, "lua");
-                        extractLua(zip, index(zip, 512), payload);
+                        extractLua(zip, index(zip, 8192), payload);
                         String id = LauncherLua.validate(payload);
                         checkMod(id);
                         result = new Staged(stage, payload, id, id, false, java.util.Collections.emptyList());
@@ -133,7 +186,6 @@ public final class Imports {
     }
 
     private static Staged readPack(File stage, File candidate, String version) throws IOException {
-        rejectLinks(candidate);
         File root = InstanceStore.dir(stage, "instance");
         InstanceStore.layout(root);
         File mods = InstanceStore.child(root, "mods");
@@ -161,17 +213,15 @@ public final class Imports {
             }
             Set<String> ids = new HashSet<>();
             List<String> trusts = new ArrayList<>();
-            int luaCount = 0;
             int mixinCount = 0;
             for (File mod : InstanceStore.contents(mods)) {
                 String id;
                 if (mod.isDirectory()) {
-                    if (++luaCount > MAX_MODS) throw new IOException("At most 16 Lua mods can be installed in a pack.");
                     id = LauncherLua.validate(mod);
                 } else {
                     if (mod.getName().endsWith(Tier3Archive.SUFFIX)) {
                         Tier3Archive.requireSupported();
-                        if (++mixinCount > Tier3Archive.MAX_MODS) throw new IOException("At most four Tier 3 mods can be active.");
+                        if (++mixinCount > Tier3Archive.MAX_MODS) throw new IOException("At most " + Tier3Archive.MAX_MODS + " Tier 3 mods can be active.");
                         id = Tier3Archive.validate(mod).id;
                         if (!(id + Tier3Archive.SUFFIX).equals(mod.getName())) throw new IOException("Tier 3 archive filename must match its ID.");
                     } else id = validateDex(mod).id;
@@ -243,7 +293,6 @@ public final class Imports {
 
     public static ApiArchive validateDex(File archive) throws IOException {
         if (archive.length() > MAX_DEX) throw new IOException("D8 archive exceeds 32 MiB.");
-        rejectLinks(archive);
         try (ZipFile zip = new ZipFile(archive)) {
             List<ZipEntry> entries = index(zip, MAX_ENTRIES);
             boolean primary = false;
@@ -279,12 +328,6 @@ public final class Imports {
         if (!InstanceStore.validMod(id)) throw new IOException("Invalid or reserved mod ID: " + id);
     }
 
-    static void checkLuaCapacity(List<InstanceStore.Mod> installed) throws IOException {
-        int count = 0;
-        for (InstanceStore.Mod mod : installed) {
-            if (mod.enabled && !mod.dex && ++count >= MAX_MODS) throw new IOException("At most 16 Lua mods can be active.");
-        }
-    }
 
     private static final class DexIntegrity {
         private final byte[] header = new byte[112];
@@ -320,6 +363,11 @@ public final class Imports {
             for (int i = 0; i < digest.length; i++) matches &= digest[i] == header[12 + i];
             if (!matches) throw new IOException("Invalid D8 checksum or signature.");
         }
+
+        private static long u32(byte[] bytes, int offset) {
+            return (bytes[offset] & 0xffL) | (bytes[offset + 1] & 0xffL) << 8
+                    | (bytes[offset + 2] & 0xffL) << 16 | (bytes[offset + 3] & 0xffL) << 24;
+        }
     }
 
     private static void readOnly(File archive) throws IOException {
@@ -336,7 +384,7 @@ public final class Imports {
             if (entries.size() >= max) throw new IOException("Too many ZIP entries.");
             ZipEntry entry = all.nextElement();
             String name = path(entry);
-            if (name.length() > 240 || !Names.isResourcePath(name) || name.split("/").length > 10) throw new IOException("Unsafe ZIP path.");
+            if (name.length() > 1024 || !Names.isResourcePath(name) || name.split("/").length > 34) throw new IOException("Unsafe ZIP path.");
             String full = name.toLowerCase(Locale.ROOT);
             if (!actual.add(full)) throw new IOException("Duplicate ZIP entry: " + name);
             for (String prefix = name; ; ) {
@@ -360,18 +408,18 @@ public final class Imports {
     }
 
     private static void checkLuaResource(String path, boolean dir) throws IOException {
-        if (path.length() > 240 || path.split("/").length > (dir ? 8 : 9)) throw new IOException("Lua resource path exceeds its limits.");
+        if (path.length() > 1024 || path.split("/").length > (dir ? 32 : 33)) throw new IOException("Lua resource path exceeds its limits.");
         for (String part : path.split("/")) {
             if (part.startsWith(".")) throw new IOException("Hidden Lua resource: " + path);
         }
-        if (!dir && !(path.equals("spd.mod.json") || path.endsWith(".lua") || path.endsWith(".png")
-                || path.endsWith(".properties") || path.endsWith(".ogg") || path.endsWith(".mp3") || path.endsWith(".wav"))) {
-            throw new IOException("Unsupported Lua resource: " + path);
+        String lower = path.toLowerCase(Locale.ROOT);
+        if (!dir && (lower.endsWith(".class") || lower.endsWith(".dex") || lower.endsWith(".so"))) {
+            throw new IOException("Executable entry in Lua package: " + path);
         }
     }
 
     private static void extractLua(ZipFile zip, List<ZipEntry> entries, File root) throws IOException {
-        long remaining = 8 * MIB;
+        long remaining = MAX_LUA;
         byte[] buffer = new byte[16384];
         for (ZipEntry entry : entries) {
             checkLuaResource(path(entry), entry.isDirectory());
@@ -431,38 +479,4 @@ public final class Imports {
         }
     }
 
-    // ZipFile exposes neither external attributes nor symlink mode. Inspect the bounded standard
-    // central directory before using ZipFile, rejecting ZIP64, multi-disk and nonregular Unix entries.
-    static void rejectLinks(File archive) throws IOException {
-        try (RandomAccessFile input = new RandomAccessFile(archive, "r")) {
-            long length = input.length();
-            byte[] tail = new byte[(int) Math.min(length, 65557)];
-            input.seek(length - tail.length);
-            input.readFully(tail);
-            for (int end = tail.length - 22; end >= 0; end--) {
-                if (u32(tail, end) != 0x06054b50L || end + 22 + u16(tail, end + 20) != tail.length) continue;
-                long central = u32(tail, end + 16), bytes = u32(tail, end + 12);
-                int entries = u16(tail, end + 10);
-                if (u32(tail, end + 4) != 0 || u16(tail, end + 8) != entries || entries > MAX_ENTRIES
-                        || central + bytes != length - tail.length + end) break;
-                input.seek(central);
-                byte[] header = new byte[46];
-                for (int i = 0; i < entries; i++) {
-                    input.readFully(header);
-                    if (u32(header, 0) != 0x02014b50L || u16(header, 34) != 0) throw new IOException("Unsupported ZIP directory.");
-                    int type = u16(header, 40) & 0170000;
-                    if (type != 0 && type != 0100000 && type != 0040000) throw new IOException("ZIP links and special files are not supported.");
-                    long next = input.getFilePointer() + u16(header, 28) + u16(header, 30) + u16(header, 32);
-                    if (next > central + bytes) throw new IOException("Invalid ZIP directory size.");
-                    input.seek(next);
-                }
-                if (input.getFilePointer() == central + bytes) return;
-                break;
-            }
-        }
-        throw new IOException("Invalid, oversized, or unsupported ZIP directory.");
-    }
-
-    private static int u16(byte[] bytes, int start) { return (bytes[start] & 255) | (bytes[start + 1] & 255) << 8; }
-    private static long u32(byte[] bytes, int start) { return u16(bytes, start) | ((long) u16(bytes, start + 2) << 16); }
 }

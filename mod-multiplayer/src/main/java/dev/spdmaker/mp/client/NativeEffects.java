@@ -12,12 +12,15 @@ import com.shatteredpixel.shatteredpixeldungeon.effects.Speck;
 import com.shatteredpixel.shatteredpixeldungeon.effects.particles.FlameParticle;
 import com.shatteredpixel.shatteredpixeldungeon.effects.particles.LeafParticle;
 import com.shatteredpixel.shatteredpixeldungeon.effects.particles.SparkParticle;
+import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Hero;
 import com.shatteredpixel.shatteredpixeldungeon.items.Item;
+import com.shatteredpixel.shatteredpixeldungeon.items.Heap;
 import com.shatteredpixel.shatteredpixeldungeon.items.weapon.missiles.darts.Dart;
 import com.shatteredpixel.shatteredpixeldungeon.items.weapon.missiles.darts.PoisonDart;
 import com.shatteredpixel.shatteredpixeldungeon.levels.Level;
 import com.shatteredpixel.shatteredpixeldungeon.scenes.GameScene;
 import com.shatteredpixel.shatteredpixeldungeon.sprites.CharSprite;
+import com.shatteredpixel.shatteredpixeldungeon.sprites.ItemSprite;
 import com.shatteredpixel.shatteredpixeldungeon.sprites.MissileSprite;
 import com.shatteredpixel.shatteredpixeldungeon.sprites.SentrySprite;
 import com.shatteredpixel.shatteredpixeldungeon.tiles.DungeonTilemap;
@@ -35,6 +38,7 @@ import com.shatteredpixel.shatteredpixeldungeon.effects.Wound;
 import com.shatteredpixel.shatteredpixeldungeon.effects.SpellSprite;
 import com.shatteredpixel.shatteredpixeldungeon.effects.Flare;
 import com.shatteredpixel.shatteredpixeldungeon.scenes.PixelScene;
+import dev.spdmaker.bridge.FrameTrace;
 import dev.spdmaker.bridge.RoomVisuals;
 import dev.spdmaker.bridge.RoomAudio;
 import dev.spdmaker.bridge.RoomProjectile;
@@ -60,6 +64,7 @@ import java.util.function.IntFunction;
 /** Render-thread timeline. The final snapshot is committed only after its causal cues play. */
 final class NativeEffects {
     private static final int MAX_REPLAY = 128, MAX_ACTIVE = 128;
+    // Keep retirement tombs through the causal frame even if the owned corpse has already gone.
     private final ArrayDeque<Event> events = new ArrayDeque<>();
     private final Set<CharSprite> deadSprites = new HashSet<>();
     private final Map<CharSprite, Float> idleAfter = new HashMap<>();
@@ -71,6 +76,8 @@ final class NativeEffects {
     private int vaultLockStyle = -1;
     private int consumedRevision;
     private boolean[] playbackFov;
+    private NativeMirror.Frame itemFrame;
+    private final List<Drop> drops = new ArrayList<>();
 
     void skipThrough(int revision) {
         // Scene changes own destruction of their old render objects.
@@ -82,6 +89,11 @@ final class NativeEffects {
         barrier = null;
         playbackFov = null;
         sounds.clear();
+        for (Active visual : active) if (visual.terminal()) visual.remove();
+        for (Drop drop : drops) drop.remove();
+        drops.clear();
+        if (itemFrame != null) itemFrame.clearCueHeaps();
+        itemFrame = null;
         active.clear();
         vaultLocks.clear();
     }
@@ -109,12 +121,51 @@ final class NativeEffects {
         }
     }
 
-    void committed() { playbackFov = null; }
+    void committed() {
+        playbackFov = null;
+        barrier = null;
+        itemFrame = null;
+        deadSprites.clear();
+    }
 
-    /** A death cue starts the native death animation before we remove the actor from the mirror. */
+    /** The corpse outlives the actor's mirror binding and may already have finished before commit. */
     boolean retire(Char old) { return deadSprites.remove(old.sprite); }
 
+    boolean cancelTerminal(CharSprite sprite) {
+        if (!deadSprites.remove(sprite)) return false;
+        active.removeIf(visual -> {
+            if (visual.art != sprite || !visual.terminal()) return false;
+            visual.remove();
+            return true;
+        });
+        return true;
+    }
+
     boolean playing() { return !motions.isEmpty() || barrier != null || !events.isEmpty(); }
+
+    boolean canCommit(NativeMirror.Frame frame) {
+        if (!events.isEmpty() || !barrierFinished()) return false;
+        // A trailing enemy stride can finish as art after its state commits. Its own next
+        // stride and all later impact cues still wait for the same live motion slot.
+        for (int i = 0; i < motions.size(); i++) {
+            Motion step = motions.get(i);
+            if (!frame.retainsMotion(step.cue, step.sprite)) return false;
+        }
+        return true;
+    }
+
+    boolean loneWalk() {
+        return events.isEmpty() && barrier == null && motions.size() == 1 && Dungeon.hero != null
+                && motions.get(0).sprite == Dungeon.hero.sprite && motions.get(0).cue.kind == Kind.MOVE;
+    }
+
+    private boolean barrierFinished() {
+        return barrier == null || barrier.done || Game.timeTotal >= barrier.deadline;
+    }
+
+    boolean readyToReplay() {
+        return motions.isEmpty() && barrierFinished();
+    }
 
     Event motion(CharSprite sprite) {
         for (int i = 0; i < motions.size(); i++) {
@@ -132,12 +183,12 @@ final class NativeEffects {
         return false;
     }
 
-    private void checkMotions(NativeMirror.Frame frame, Level level) {
+    private void checkMotions(IntFunction<Char> actors, Level level) {
         // Checking FOV can synchronously finish the step and remove its slot.
         for (int i = motions.size() - 1; i >= 0; i--) {
             Motion step = motions.get(i);
             CharSprite sprite = step.sprite;
-            Char actor = frame.actor(step.cue.actor);
+            Char actor = actors.apply(step.cue.actor);
             if (!linkedSprite(actor) || actor.sprite != sprite || !sprite.alive || !sprite.visible || concealed(actor)) {
                 motions.remove(i);
                 if (actor != null && actor.sprite == sprite && concealed(actor)) sprite.visible = false;
@@ -152,13 +203,23 @@ final class NativeEffects {
     }
 
     void replay(NativeMirror.Frame frame, NativePlay.SceneAccess scene, float rate) throws IOException {
+        if (FrameTrace.sampling()) {
+            FrameTrace.set(FrameTrace.Value.REPLAY_RATE_X1000, Math.round(rate * 1000f));
+        }
+        long start = FrameTrace.begin();
+        try {
+            replayCues(frame, scene, rate);
+        } finally {
+            FrameTrace.end(FrameTrace.Phase.EFFECT_REPLAY, start);
+        }
+    }
+
+    private void replayCues(NativeMirror.Frame frame, NativePlay.SceneAccess scene, float rate) throws IOException {
         Level level = Dungeon.level;
         IntFunction<Char> actors = frame::actor;
-        checkMotions(frame, level);
-        if (barrier != null) {
-            if (!barrier.done && Game.timeTotal < barrier.deadline) return;
-            barrier = null;
-        }
+        checkMotions(actors, level);
+        if (!barrierFinished()) return;
+        barrier = null;
         while (!events.isEmpty() && barrier == null) {
             Event event = events.getFirst();
             boolean motion = RoomEffects.motion(event.kind);
@@ -201,20 +262,13 @@ final class NativeEffects {
                 Motion step = new Motion(event, sprite);
                 motions.add(step); // install first: teleporting sprites can finish inline
                 ((SpritePresentation) sprite).spdBridge$roomMotion(event, rate, step);
+                if (actor == Dungeon.hero) FrameTrace.add(FrameTrace.Value.LOCAL_MOTIONS, 1);
                 continue;
             }
             if (actor != null && hidden(actor, level)) continue;
             CharSprite sprite = spriteAt(actor, event.from, level);
-            if (event.kind == Kind.DEATH) {
-                if (sprite != null) {
-                    actor.HP = 0;
-                    NativePlay.updateProjectedCell(actor, event.from);
-                    float lifetime = ((SpritePresentation) sprite).spdBridge$roomDeath(event.from);
-                    if (lifetime > 0) {
-                        deadSprites.add(sprite);
-                        active.add(new Active(event, sprite, null, lifetime));
-                    }
-                }
+            if (RoomEffects.terminal(event.kind)) {
+                if (sprite != null && !deadSprites.contains(sprite)) replayTerminal(event, actor, sprite);
                 continue;
             }
             if (sprite == null && !RoomEffects.cellPlayback(event.kind) && event.kind != Kind.CHECK) continue;
@@ -269,11 +323,16 @@ final class NativeEffects {
                     if (active.size() < MAX_ACTIVE) replayParticles(event, sprite);
                     break;
                 case PICKUP:
-                    if (actor != null && actor == Dungeon.hero) {
-                        Item art = new RoomItemArt(event);
-                        if (event.icon == 0) GameScene.pickUp(art, event.from);
-                        else GameScene.pickUpJournal(art, event.from);
+                    replayPickup(event, actor, actor == null ? null : spriteAt(actor, actor.pos, level), frame, scene);
+                    break;
+                case DROP:
+                    replayDrop(event, frame, scene);
+                    break;
+                case ITEM_FALL:
+                    if ((event.icon & RoomEffects.FALL_REMOVE_HEAP) != 0) {
+                        stageHeap(event.to, null, false, false, false, frame, scene);
                     }
+                    if (active.size() < MAX_ACTIVE) replayItemFall(event);
                     break;
                 case TRAP:
                     if (active.size() < MAX_ACTIVE) replayTrap(event);
@@ -336,7 +395,27 @@ final class NativeEffects {
     }
 
     void update(IntFunction<Char> actors, boolean queuedFrame) {
+        long start = FrameTrace.begin();
+        try {
+            updateActiveEffects(actors, queuedFrame);
+        } finally {
+            FrameTrace.end(FrameTrace.Phase.EFFECT_REPLAY, start);
+        }
+    }
+
+    private void updateActiveEffects(IntFunction<Char> actors, boolean queuedFrame) {
         Level level = Dungeon.level;
+        if (!queuedFrame && !motions.isEmpty()) checkMotions(actors, level);
+        drops.removeIf(drop -> {
+            if (drop.landed) {
+                if (drop.frame == null) drop.remove(); // Otherwise keep the landed overlay until commit.
+                return true;
+            }
+            if (drop.sprite.parent != null && drop.sprite.alive && Game.timeTotal < drop.deadline
+                    && areaVisible(drop.event, level)) return false;
+            drop.remove();
+            return true;
+        });
         sounds.removeIf(sound -> {
             if (Game.timeTotal < sound.at) return false;
             playSound(sound.event);
@@ -351,9 +430,17 @@ final class NativeEffects {
         });
         for (Iterator<Active> it = active.iterator(); it.hasNext();) {
             Active visual = it.next();
+            if (visual.terminal()) {
+                CharSprite corpse = (CharSprite) visual.art;
+                if (corpse.parent == null || !corpse.alive || !corpse.isVisible() || Game.timeTotal >= visual.deadline
+                        || !areaVisible(visual.event, level) || corpse.ch != null && hidden(corpse.ch, level)) {
+                    visual.remove();
+                    it.remove();
+                }
+                continue;
+            }
             if (visual.art.parent == null) {
-                if (visual.art instanceof CharSprite) deadSprites.remove((CharSprite) visual.art);
-                if (visual.event.kind == Kind.LIGHTNING) visual.art.destroy();
+                if (visual.event.kind == Kind.LIGHTNING || visual.event.kind == Kind.ITEM_FALL) visual.art.destroy();
                 it.remove();
                 continue;
             }
@@ -361,9 +448,82 @@ final class NativeEffects {
             if (!visual.art.alive || Game.timeTotal >= visual.deadline || !areaVisible(visual.event, level)
                     || source != null && hidden(source, level) || hiddenTarget(visual.event, actors, level)) {
                 visual.remove();
-                if (visual.art instanceof CharSprite) deadSprites.remove((CharSprite) visual.art);
                 it.remove();
             }
+        }
+    }
+
+    private void replayTerminal(Event event, Char actor, CharSprite sprite) {
+        actor.HP = 0;
+        NativePlay.updateProjectedCell(actor, event.from);
+        idleAfter.remove(sprite);
+        if (active.size() >= MAX_ACTIVE || deadSprites.size() >= MAX_ACTIVE) return;
+        SpritePresentation presentation = (SpritePresentation) sprite;
+        float lifetime = event.kind == Kind.MOB_FALL ? presentation.spdBridge$roomFall(event.from)
+                : presentation.spdBridge$roomDeath(event.from);
+        if (Float.isFinite(lifetime) && lifetime > 0) {
+            deadSprites.add(sprite);
+            // Give the sprite's strict frame-boundary completion one render tick before forcing cleanup.
+            active.add(new Active(event, sprite, null, Math.min(lifetime + .25f, 16f)));
+        } else presentation.spdBridge$roomClearDeath();
+    }
+
+    private void replayPickup(Event event, Char actor, CharSprite sprite, NativeMirror.Frame frame, NativePlay.SceneAccess scene) {
+        if (!(actor instanceof Hero)) return;
+        if ((event.icon & RoomEffects.PICKUP_HEAP) == 0) {
+            if (actor == Dungeon.hero) {
+                Item art = new RoomItemArt(event);
+                if ((event.icon & RoomEffects.PICKUP_JOURNAL) != 0) GameScene.pickUpJournal(art, event.from);
+                else GameScene.pickUp(art, event.from);
+            }
+            return;
+        }
+        if (actor == Dungeon.hero || sprite != null) {
+            RoomItemArt reveal = event.reveal == null ? null : new RoomItemArt(event.reveal);
+            stageHeap(event.from, reveal, (event.icon & RoomEffects.PICKUP_HIDDEN) != 0, false, false, frame, scene);
+        }
+        if (actor != Dungeon.hero && sprite != null && active.size() < MAX_ACTIVE) {
+            // Teammates get world art, never a flight into this viewport's bag or journal.
+            LiftedItem art = new LiftedItem(new RoomItemArt(event), sprite.center(), event.from);
+            GameScene.effect(art);
+            if (art.parent != null) active.add(new Active(event, art, null, .35f));
+            else art.destroy();
+        }
+    }
+
+    private Heap stageHeap(int cell, RoomItemArt art, boolean hidden, boolean stacked, boolean gold,
+                           NativeMirror.Frame frame, NativePlay.SceneAccess scene) {
+        for (Drop drop : drops) if (drop.event.to == cell) drop.hide();
+        itemFrame = frame;
+        return frame.cueHeap(cell, art, hidden, stacked, gold, scene);
+    }
+
+    private void replayDrop(Event event, NativeMirror.Frame frame, NativePlay.SceneAccess scene) {
+        Heap heap = stageHeap(event.to, new RoomItemArt(event), (event.icon & RoomEffects.DROP_HIDDEN) != 0,
+                (event.icon & RoomEffects.DROP_STACKED) != 0, (event.icon & RoomEffects.DROP_GOLD) != 0, frame, scene);
+        if (heap.sprite == null || heap.sprite.parent == null || drops.size() >= MAX_ACTIVE) return;
+        Drop drop = new Drop(event, heap.sprite, frame);
+        drops.add(drop);
+        ((RoomItemArt.SpritePresentation) heap.sprite).spdBridge$roomDrop(event.from, () -> drop.landed = true);
+    }
+
+    void beforeHeapCommit() {
+        for (Drop drop : drops) drop.release();
+    }
+
+    void afterHeapCommit() {
+        for (Drop drop : drops) drop.attachConfirmed();
+    }
+
+    private void replayItemFall(Event event) {
+        Heap art = new Heap();
+        art.pos = event.to;
+        art.seen = true;
+        art.items.add(new RoomItemArt(event));
+        GameScene.discard(art);
+        if (art.sprite != null && art.sprite.parent != null) {
+            art.sprite.drop();
+            active.add(new Active(event, art.sprite, null, 1.2f));
         }
     }
 
@@ -631,6 +791,88 @@ final class NativeEffects {
         return level != null && RoomEffects.areaVisible(event.kind, fov(level), level, event.from, event.to);
     }
 
+    private static final class Drop {
+        final Event event;
+        final ItemSprite sprite;
+        final float deadline = Game.timeTotal + .75f;
+        NativeMirror.Frame frame;
+        ItemSprite confirmed;
+        boolean landed, superseded;
+
+        Drop(Event event, ItemSprite sprite, NativeMirror.Frame frame) {
+            this.event = event;
+            this.sprite = sprite;
+            this.frame = frame;
+        }
+
+        void hide() {
+            release();
+            superseded = true;
+            // Keep the native landing effects, but this sprite no longer represents the heap top.
+            suppress(sprite, true);
+        }
+
+        void release() {
+            if (frame != null) {
+                frame.takeCueHeap(event.to, sprite);
+                frame = null;
+            }
+            if (confirmed != null) {
+                suppress(confirmed, false);
+                confirmed = null;
+            }
+        }
+
+        void attachConfirmed() {
+            if (landed || superseded || Dungeon.level == null) return;
+            Heap heap = Dungeon.level.heaps.get(event.to);
+            ItemSprite target = heap == null ? null : heap.sprite;
+            if (target != null && target.parent != null && heap.hidden == sprite.heap.hidden
+                    && ((RoomItemArt.SpritePresentation) sprite).spdBridge$roomMatchesArt(target)) {
+                confirmed = target;
+                suppress(confirmed, true);
+            } else {
+                // A later, uncued mutation may have changed the top; keep only the native landing effects.
+                hide();
+            }
+        }
+
+        void remove() {
+            release();
+            sprite.killAndErase();
+            sprite.destroy();
+        }
+
+        private static void suppress(ItemSprite sprite, boolean value) {
+            ((RoomItemArt.SpritePresentation) sprite).spdBridge$roomSuppressHeap(value);
+        }
+    }
+
+    private static final class LiftedItem extends ItemSprite {
+        private static final float DURATION = .28f;
+        private final PointF destination;
+        private final float startX, startY;
+        private float elapsed;
+
+        LiftedItem(Item art, PointF destination, int cell) {
+            super(art);
+            place(cell);
+            originToCenter();
+            startX = x;
+            startY = y;
+            this.destination = destination.offset(-width() / 2, -height() / 2);
+        }
+
+        @Override public synchronized void update() {
+            super.update();
+            float p = Math.min(1f, (elapsed += Game.elapsed) / DURATION);
+            x = startX + (destination.x - startX) * p;
+            y = startY + (destination.y - startY) * p - 24f * p * (1f - p);
+            scale.set(1f - p);
+            if (p >= 1f) kill();
+        }
+    }
+
     // Separate from the vanilla pool; a dead room-owned emitter must not be recycled before we remove it.
     private static final class RoomEmitter extends Emitter { }
 
@@ -674,7 +916,10 @@ final class NativeEffects {
             this.deadline = Game.timeTotal + lifetime;
         }
 
+        boolean terminal() { return RoomEffects.terminal(event.kind); }
+
         void remove() {
+            if (terminal()) ((SpritePresentation) art).spdBridge$roomClearDeath();
             art.killAndErase();
             art.destroy();
             if (flight != null) {

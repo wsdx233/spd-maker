@@ -7,8 +7,11 @@ import com.shatteredpixel.shatteredpixeldungeon.sprites.ItemSprite;
 import com.shatteredpixel.shatteredpixeldungeon.sprites.ItemSpriteSheet;
 import com.watabou.gltextures.SmartTexture;
 import com.watabou.gltextures.TextureCache;
+import com.watabou.noosa.MovieClip;
 import com.watabou.noosa.TextureFilm;
+import com.watabou.noosa.particles.Emitter;
 import com.watabou.utils.RectF;
+import com.watabou.utils.Callback;
 import dev.spdmaker.api.ModRuntime;
 import dev.spdmaker.api.SpriteRegistry;
 import dev.spdmaker.bridge.Authority;
@@ -16,6 +19,7 @@ import dev.spdmaker.bridge.ContentBundles;
 import dev.spdmaker.bridge.ItemArtVisibility;
 import dev.spdmaker.bridge.NativePlay;
 import dev.spdmaker.bridge.RoomItemArt;
+import dev.spdmaker.bridge.RoomEffects;
 import dev.spdmaker.bridge.WeaponTextures;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -27,14 +31,80 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 @Mixin(value = ItemSprite.class, remap = false)
-abstract class ItemSpriteMixin {
+abstract class ItemSpriteMixin extends MovieClip implements RoomItemArt.SpritePresentation {
     @Unique private static final RectF spdBridge$wholeTexture = new RectF(0, 0, 1, 1);
+    @Unique private boolean spdBridge$discarded;
+    @Unique private boolean spdBridge$suppressHeap;
+    @Unique private Callback spdBridge$landed;
     @Shadow protected float perspectiveRaise;
+    @Shadow protected Emitter emitter;
     @Shadow public Heap heap;
+    @Shadow private float dropInterval;
+    @Shadow private ItemSprite.Glowing glowing;
+    @Shadow public abstract void drop(int from);
 
-    @Inject(method = {"frame(I)V", "place(I)V", "drop()V", "drop(I)V"}, at = @At("HEAD"), cancellable = true)
+    @Inject(method = {"frame(I)V", "place(I)V"}, at = @At("HEAD"), cancellable = true)
     private void spdBridge$skipHeapVisuals(CallbackInfo ci) {
         if (Authority.active()) ci.cancel();
+    }
+
+    @Inject(method = "drop()V", at = @At("HEAD"), cancellable = true)
+    private void spdBridge$captureDrop(CallbackInfo ci) {
+        if (!Authority.active()) return;
+        if (!spdBridge$discarded && heap != null) RoomEffects.drop(heap, heap.pos);
+        ci.cancel();
+    }
+
+    @Inject(method = "drop(I)V", at = @At("HEAD"), cancellable = true)
+    private void spdBridge$captureDropFrom(int from, CallbackInfo ci) {
+        if (!Authority.active()) return;
+        if (!spdBridge$discarded) RoomEffects.drop(heap, from);
+        ci.cancel();
+    }
+
+    @Override public void spdBridge$roomDiscarded() { spdBridge$discarded = true; }
+
+    @Override public void spdBridge$roomDrop(int from, Callback landed) {
+        spdBridge$landed = landed;
+        drop(from);
+    }
+
+    @Override public void spdBridge$roomSuppressHeap(boolean suppress) {
+        spdBridge$suppressHeap = suppress;
+        ItemSprite sprite = (ItemSprite) (Object) this;
+        sprite.visible = !suppress && (heap == null || heap.seen);
+        if (emitter != null) emitter.visible = sprite.visible;
+    }
+
+    @Override public boolean spdBridge$roomMatchesArt(ItemSprite other) {
+        return texture == other.texture
+                && ((RoomItemArt.SpritePresentation) other).spdBridge$roomMatchesFrame(frame, glowing);
+    }
+
+    @Override public boolean spdBridge$roomMatchesFrame(RectF other, ItemSprite.Glowing glow) {
+        return frame != null && other != null && frame.left == other.left && frame.top == other.top
+                && frame.right == other.right && frame.bottom == other.bottom
+                && (glowing == glow || glowing != null && glow != null && glowing.color == glow.color && glowing.period == glow.period);
+    }
+
+    @Inject(method = "update()V", at = @At("RETURN"))
+    private void spdBridge$trackDrop(CallbackInfo ci) {
+        if (spdBridge$suppressHeap) {
+            ((ItemSprite) (Object) this).visible = false;
+            if (emitter != null) emitter.visible = false;
+        }
+        if (spdBridge$landed != null && dropInterval <= 0) {
+            Callback landed = spdBridge$landed;
+            spdBridge$landed = null;
+            landed.call(); // native landing sound and ripple have already fired
+        }
+    }
+
+    @Inject(method = "revive()V", at = @At("HEAD"))
+    private void spdBridge$resetRoomItem(CallbackInfo ci) {
+        spdBridge$discarded = false;
+        spdBridge$suppressHeap = false;
+        spdBridge$landed = null;
     }
 
     @Inject(method = "link(Lcom/shatteredpixel/shatteredpixeldungeon/items/Heap;)V", at = @At("HEAD"), cancellable = true)

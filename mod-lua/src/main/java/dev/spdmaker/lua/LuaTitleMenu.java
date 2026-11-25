@@ -15,7 +15,6 @@ import org.squiddev.cobalt.LuaTable;
 import org.squiddev.cobalt.LuaValue;
 import org.squiddev.cobalt.Varargs;
 import org.squiddev.cobalt.function.LuaFunction;
-import org.squiddev.cobalt.function.LuaInterpretedFunction;
 import org.squiddev.cobalt.function.RegisteredFunction;
 
 import java.util.ArrayList;
@@ -32,11 +31,11 @@ import static org.squiddev.cobalt.ValueFactory.valueOf;
 
 /** Entry-script declarations and restricted UI callbacks for one Lua revision. */
 final class LuaTitleMenu {
-    private static final int MAX_EDITS = 32;
-    private static final int MAX_OPTIONS = 6;
-    private static final int SHORT_TEXT_BYTES = 80;
-    private static final int DIALOG_BODY_BYTES = 512;
-    private static final int BADGE_BYTES = 12;
+    private static final int MAX_EDITS = 1024;
+    private static final int MAX_OPTIONS = 128;
+    private static final int SHORT_TEXT_BYTES = 1024;
+    private static final int DIALOG_BODY_BYTES = 16 * 1024;
+    private static final int BADGE_BYTES = 128;
     private static final Set<String> FIELDS = Set.of("label", "icon", "section", "priority", "before", "after",
             "badge", "visible_when", "enabled_when", "on_click", "on_long_click");
     private static final Set<String> MOVE_FIELDS = Set.of("section", "priority", "before", "after");
@@ -49,8 +48,7 @@ final class LuaTitleMenu {
     private final List<Consumer<TitleMenuEdit>> edits = new ArrayList<>();
     private volatile boolean retired;
     // Only read/written while running Lua on the sandbox monitor.
-    private String actionId;
-    private Runnable pendingDialog;
+    private Action activeAction;
 
     LuaTitleMenu(String modId, LuaSandbox sandbox) {
         this.modId = modId;
@@ -81,7 +79,7 @@ final class LuaTitleMenu {
             checkDialogCall("message", args, 2);
             Supplier<String> title = text(args.first(), SHORT_TEXT_BYTES, false, "message title");
             Supplier<String> body = text(args.arg(2), DIALOG_BODY_BYTES, true, "message body");
-            pendingDialog = () -> TitleMenu.message(title.get(), body.get());
+            activeAction.dialog = () -> TitleMenu.message(title.get(), body.get());
             return NONE;
         }).create());
         api.rawset("options", RegisteredFunction.ofV("title_menu.options", (state, args) -> {
@@ -103,8 +101,8 @@ final class LuaTitleMenu {
             for (int i = 1; i <= count; i++) {
                 labels.add(text(choices.rawget(i), SHORT_TEXT_BYTES, false, "option label"));
             }
-            String id = actionId;
-            pendingDialog = () -> {
+            String id = activeAction.id;
+            activeAction.dialog = () -> {
                 List<String> options = new ArrayList<>(labels.size());
                 for (Supplier<String> label : labels) options.add(label.get());
                 TitleMenu.options(title.get(), body.get(), options, new IntConsumer() {
@@ -155,8 +153,8 @@ final class LuaTitleMenu {
         LuaTable spec = fields(value, FIELDS, "title item");
         Patch patch = new Patch();
         LuaValue label = spec.rawget("label");
-        if (label instanceof LuaInterpretedFunction) {
-            patch.label = reader(id, "label", (LuaFunction) label, out -> checkedText(out, SHORT_TEXT_BYTES, false, "label"), id);
+        if (sandbox.isCallable(label)) {
+            patch.label = reader(id, "label", function(label, "label"), out -> checkedText(out, SHORT_TEXT_BYTES, false, "label"), id);
         } else if (!label.isNil()) {
             patch.label = text(label, SHORT_TEXT_BYTES, false, "label");
         }
@@ -173,8 +171,8 @@ final class LuaTitleMenu {
         patch.after = optionalId(after);
         LuaValue badge = spec.rawget("badge");
         patch.setBadge = !badge.isNil();
-        if (badge instanceof LuaInterpretedFunction) {
-            patch.badge = reader(id, "badge", (LuaFunction) badge, out -> out.isNil() ? null : badge(out), null);
+        if (sandbox.isCallable(badge)) {
+            patch.badge = reader(id, "badge", function(badge, "badge"), out -> out.isNil() ? null : badge(out), null);
         } else if (patch.setBadge && !isFalse(badge)) {
             Badge fixed = badge(badge);
             patch.badge = () -> fixed;
@@ -221,7 +219,7 @@ final class LuaTitleMenu {
         return Icon.vanilla(name);
     }
 
-    private static Badge badge(LuaValue value) throws LuaError {
+    private Badge badge(LuaValue value) throws LuaError {
         LuaTable spec = fields(value, BADGE_FIELDS, "badge");
         String text = checkedText(spec.rawget("text"), BADGE_BYTES, false, "badge text");
         return new Badge(text, ScriptRuntime.integer(spec.rawget("color"), 0, 0xffffff, "badge color"));
@@ -291,14 +289,17 @@ final class LuaTitleMenu {
         return (LuaTable) value;
     }
 
-    private static LuaTable fields(LuaValue value, Set<String> allowed, String label) throws LuaError {
+    private LuaTable fields(LuaValue value, Set<String> allowed, String label) throws LuaError {
         LuaTable table = table(value, label);
         LuaValue key = NIL;
         for (;;) {
             key = table.next(key).first();
             if (key.isNil()) return table;
-            String field = LuaSandbox.utf8(key, 32, label + " field");
-            if (!allowed.contains(field)) throw new LuaError("unknown " + label + " field: " + field);
+            String field = key instanceof LuaString && ((LuaString) key).length() <= 128 ? key.toString() : null;
+            if (field == null || !allowed.contains(field)) {
+                LuaMods.warn(modId + " title menu", "unknown " + label + " field: "
+                        + (field == null ? "<" + key.typeName() + " key>" : field));
+            }
         }
     }
 
@@ -306,16 +307,17 @@ final class LuaTitleMenu {
         return value instanceof LuaBoolean && !value.toBoolean();
     }
 
-    private static LuaFunction function(LuaValue value, String label) throws LuaError {
-        if (!(value instanceof LuaInterpretedFunction)) throw new LuaError(label + " must be a Lua function");
-        return (LuaFunction) value;
+    private LuaFunction function(LuaValue value, String label) throws LuaError {
+        return sandbox.callable(value, label + " must be a Lua function or callable value");
     }
 
     private void checkDialogCall(String name, Varargs args, int arity) throws LuaError {
         String api = "spd.title_menu." + name;
-        if (actionId == null) throw new LuaError(api + " is only allowed in menu action callbacks");
+        if (activeAction == null || activeAction.depth != sandbox.depth()) {
+            throw new LuaError(api + " is only allowed in menu action callbacks");
+        }
         if (args.count() != arity) throw new LuaError(api + " expects " + arity + " arguments");
-        if (pendingDialog != null) throw new LuaError("only one dialog is allowed per menu action");
+        if (activeAction.dialog != null) throw new LuaError("only one dialog is allowed per menu action");
     }
 
     private Runnable action(String id, String name, LuaValue value) throws LuaError {
@@ -328,13 +330,14 @@ final class LuaTitleMenu {
             Runnable dialog;
             synchronized (sandbox) {
                 if (retired) return;
-                actionId = id;
+                Action previous = activeAction;
+                Action action = new Action(id, sandbox.depth() + 1);
+                activeAction = action;
                 try {
-                    sandbox.run(callback, args, LuaSandbox.CALLBACK_INSTRUCTIONS);
-                    dialog = pendingDialog;
+                    sandbox.run(callback, args, LuaSandbox.CALLBACK_TIMEOUT_MS);
+                    dialog = action.dialog;
                 } finally {
-                    actionId = null;
-                    pendingDialog = null;
+                    activeAction = previous;
                 }
             }
             // Only open a window after Lua returns successfully, and never call the host from inside the VM.
@@ -353,11 +356,11 @@ final class LuaTitleMenu {
                     synchronized (sandbox) {
                         if (retired || failed) return fallback;
                         try {
-                            Varargs result = sandbox.run(callback, NONE, LuaSandbox.CALLBACK_INSTRUCTIONS);
+                            Varargs result = sandbox.run(callback, NONE, LuaSandbox.CALLBACK_TIMEOUT_MS);
                             if (result.count() > 1) throw new LuaError(name + " must return at most one value");
                             return reader.read(result.first());
                         } catch (LuaError | RuntimeException e) {
-                            failed = true; // Avoid spending a fresh instruction budget on a broken UI query every frame.
+                            failed = true; // Avoid repeatedly running a broken UI query every frame.
                             throw e;
                         }
                     }
@@ -371,6 +374,14 @@ final class LuaTitleMenu {
 
     private void report(String id, String name, Exception error) {
         LuaMods.report(modId + " title menu " + id + ' ' + name, error);
+    }
+
+    private static final class Action {
+        final String id;
+        final int depth;
+        Runnable dialog;
+
+        Action(String id, int depth) { this.id = id; this.depth = depth; }
     }
 
     @FunctionalInterface

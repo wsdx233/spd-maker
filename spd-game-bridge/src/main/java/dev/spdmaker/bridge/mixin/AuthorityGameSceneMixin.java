@@ -12,6 +12,7 @@ import com.watabou.noosa.particles.Emitter;
 import dev.spdmaker.bridge.Authority;
 import dev.spdmaker.bridge.GameEvents;
 import dev.spdmaker.bridge.RoomEffects;
+import dev.spdmaker.bridge.RoomItemArt;
 import dev.spdmaker.bridge.RoomPrompts;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -98,6 +99,9 @@ abstract class AuthorityGameSceneMixin {
     private static void spdBridge$bindDiscardedHeap(Heap heap, CallbackInfo ci) {
         if (!Authority.active()) return;
         Authority.bind(heap);
+        RoomEffects.itemFall(heap);
+        // Vanilla callers sometimes bounce the newly created DiscardedItemSprite after discard().
+        ((RoomItemArt.SpritePresentation) heap.sprite).spdBridge$roomDiscarded();
         ci.cancel();
     }
 }

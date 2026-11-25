@@ -24,16 +24,15 @@ public class LuaTitleMenuTest {
         badEntry("spd.title_menu.hide('bad::id')", "invalid title item id");
         badEntry("spd.title_menu.add('vanilla:play', {})", "must belong to menu_test");
         badEntry("spd.title_menu.add('a', {label = 'Notes'})", "requires label and on_click");
-        badEntry("spd.title_menu.modify('a', {typo = 'Notes'})", "unknown title item field");
         badEntry("spd.title_menu.modify('a', {label = 12})", "must be a UTF-8 string");
         badEntry("spd.title_menu.modify('a', {label = 'Bad\\nlabel'})", "contains control characters");
-        badEntry("spd.title_menu.modify('a', {on_click = tostring})", "must be a Lua function");
+        badEntry("spd.title_menu.modify('a', {on_click = {}})", "must be a Lua function or callable value");
         badEntry("spd.title_menu.modify('a', {icon = {vanilla = 'INFO', item = 12}})", "exactly one");
         badEntry("spd.title_menu.modify('a', {icon = {png = '../bad.png'}})", "invalid resource path");
         badEntry("spd.title_menu.modify('a', {icon = {png = 'bad.txt'}})", "must end in .png");
         badEntry("spd.title_menu.move('a', {section = 'top'})", "section must be primary, grid or corner");
         badEntry("spd.title_menu.move('a', {section = 'grid', priority = 1.5})", "priority must be an integer");
-        badEntry("for i=1,33 do spd.title_menu.hide('a') end", "too many title menu edits");
+        badEntry("for i=1,1025 do spd.title_menu.hide('a') end", "too many title menu edits");
     }
 
     @Test public void publishesEditsAndDispatchesOnlyValidLiveActions() throws IOException {
@@ -55,7 +54,7 @@ public class LuaTitleMenuTest {
                 "m.move('field', {section = 'grid', priority = 200, after = 'vanilla:news'})",
                 "m.add('sibling', {label = 'Sibling', icon = 'info', on_click = function() end})",
                 "m.move('sibling', {section = 'grid', before = 'field'})",
-                "m.modify('vanilla:news', {label = function() return 'News ' .. count end, icon = false, badge = false})",
+                "m.modify('vanilla:news', {label = setmetatable({}, {__call=function() return 'News ' .. count end}), icon = false, badge = false})",
                 "m.replace('vanilla:journal', {label = 'New Journal', on_click = function() end, section = 'corner', icon = {item = 7}})",
                 "m.hide('vanilla:support')",
                 "m.hide('vanilla:play')",
@@ -124,7 +123,9 @@ public class LuaTitleMenuTest {
         TitleMenuItemSpec broken = item(menu, "menu_test:broken");
         assertFalse(broken.visibleWhen.getAsBoolean());
         assertFalse(broken.enabledWhen.getAsBoolean());
-        broken.onClick.run();
+        ScriptRuntime.setTimeoutMillis(200);
+        try { broken.onClick.run(); }
+        finally { ScriptRuntime.setTimeoutMillis(-1); }
         broken.onLongClick.run();
         item(menu, "menu_test:edit_later").onClick.run();
         item(menu, "menu_test:two_dialogs").onClick.run();

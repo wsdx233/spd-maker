@@ -22,8 +22,12 @@ public class LuaBuffSpecsTest {
         assertThrows(IOException.class, () -> compile("spd.buff('bad', {kind='unknown'})"));
         assertThrows(IOException.class, () -> compile("spd.buff('bad', {max_stacks=0})"));
         assertThrows(IOException.class, () -> compile("spd.buff('bad', {modifiers={speed_mult=0}})"));
-        assertThrows(IOException.class, () -> compile("spd.buff('bad', {modifiers={invisble=true}})"));
         assertThrows(IOException.class, () -> compile("spd.buff('bad', {on_death=true})"));
+    }
+
+    @Test public void ignoresUnknownNestedFieldsInTheReloadShape() throws IOException {
+        assertTrue(compile("spd.buff('a', {modifiers={}})").sameRegistrations(
+                compile("spd.buff('a', {modifiers={invisble=true}})")));
     }
 
     private static ScriptRuntime.Program compile(String source) throws IOException {

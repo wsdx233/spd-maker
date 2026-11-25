@@ -6,11 +6,11 @@
 | --- | --- | --- | --- |
 | Lua 与资源 | 目录；支持开发模式热更新 | 启动器导入 ZIP；支持开发模式热更新 | [`templates/lua-mod`](templates/lua-mod) |
 | 纯 Core API Java | JAR | 用 D8 打包后导入 | [`api-demo`](../example-mods/api-demo)、[`hero-demo`](../example-mods/hero-demo) |
-| Fabric / Mixin | JAR，可织入原版类 | 不接受运行期注入 | [`pc-demo`](../example-mods/pc-demo) |
+| Fabric / Mixin | Fabric JAR，可织入原版类 | Tier 3 APK 支持离线织入 `.mixin.jar` | [`pc-demo`](../example-mods/pc-demo) |
 
 本指南以 SPD **4.0.2** 为目标。使用完整 JDK 17 或 21；Android 构建 / D8 打包还需 SDK Platform 36 与 Build Tools 36.0.0。上游目录只读，构建和审计方法见 [PLAN.md](../PLAN.md)。
 
-[`schemas/spd.mod.schema.json`](../schemas/spd.mod.schema.json) 只描述 `spd.mod.json` 的包元数据，不是 Lua API 或内容表的规范。纯 Lua 清单使用 `lua_entry`，不能同时出现 `entrypoints` 或 `mixins`（即使为空）；当前 Lua 加载器接受 `client` 或 `both`，依赖仅支持 `spd_api` 和 `spd_lua` 的 `1.0.0`、`=1.0.0` 或 `*`。Lua 声明、字段和回调签名请查 [LuaLS 接口](lua/spd.lua)，实际校验由运行时完成。
+[`schemas/spd.mod.schema.json`](../schemas/spd.mod.schema.json) 描述包元数据。JAR 可同时声明 `lua_entry` 和 `entrypoints.api`，并携带当前平台的 Mixin 清单。Lua 和 Core API 的 `environment` 支持 `client`、`both`；`depends` 可依赖任意已安装 Mod ID，支持 `*`、精确版本（如 `=1.0.0`）或版本前缀（如 `1.2.*`）。依赖先加载；缺少、版本不符或形成循环会报告具体原因。
 
 综合示例：[content-showcase 指南](../example-mods/content-showcase/README.md)、[Lua 入口](../example-mods/content-showcase/lua/main.lua)、[Java 入口](../example-mods/content-showcase/java/src/main/java/dev/spdmaker/example/showcase/ContentShowcase.java)（Gradle：`:example-mods:content-showcase:java:jar`）。两份示例展示消耗品、神器、配方、自定义楼层、职业、NPC 和挑战。
 
@@ -28,13 +28,32 @@ JAVA_OPTS="-Dspd.gameJar=$PWD/build/vanilla/spd-4.0.2.jar -Dspd.gamedir=$PWD/bui
   loader-pc/build/install/spd-pc/bin/spd-pc
 ```
 
-入口脚本声明内容、资源和回调；可用 `spd.include("scripts/items.lua")` 在同一个沙箱内加载包内脚本。执行中的回调不能再注册内容或加载脚本。旧式 `*_damage` 收到基础伤害和实例状态表，可返回 `nil` 保持原值。沙箱没有文件、网络、反射或进程接口；长循环会超出指令配额。不要把回调执行次数当作成功命中次数。
+入口脚本声明内容和回调。`require("scripts.items")` 加载包内 `scripts/items.lua`，每个版本的 Lua VM 独立缓存，回调中也可调用；旧的 `spd.include("scripts/items.lua")` 仍限入口，每次执行。Lua 提供标准字符串、表、数学、UTF-8、位运算、协程库和文本 `load`；默认环境不提供宿主文件、网络和进程接口。默认看门狗超时为入口 30 秒、回调 5 秒。`spd.time` 提供时钟，`spd.json` 支持结构化数据；LuaLS 签名在 [`spd.lua`](lua/spd.lua)。
 
 - **资源**：提供单个武器 PNG，不要编辑原版大图集。已实例化的纹理要求 PNG 尺寸不变才会就地刷新；路径大小写必须一致。`spd.messages("zh", …)` 加载 UTF-8 `.properties`，局部键如 `blade.name` 和 `blade.desc`；未翻译条目回退到英语。`spd.overlay` 按精确路径覆盖 PNG、文本和音频，不能改变资源类型。
-- **热更新**：开发模式下可替换行为回调（包括数值公式、事件订阅和标题菜单）及既有路径上的 PNG、文本、音频内容；已有对象无需重建。增删 ID、改变注册类型、声明中的基础数值或资源路径、修改清单或 hook 目标等结构变化需重启。脚本语法错误、资源校验失败或结构不兼容时保留上次生效的版本；可在标题「模组 → 开发」查看错误。旧版本的延迟选择回调不会继续执行。PC 开发专用 `lua_hooks` 需要精确 JVM 签名，只传递标量；常规模组不要依赖它。
-- **Android 热推**：先安装同一个 Lua Mod，从标题「模组 → 开发」启用接收，使用其地址和密钥。命令为 `python3 tools/push_lua.py <地址> <Mod 目录> [--port 8765]`，密钥从终端或 `SPD_LUA_PUSH_KEY` 读取。已安装 ID、版本、平台、依赖及 hook 声明必须一致。仅在可信网络使用；传输经过 HMAC 认证但不加密。
-- **联机**：房主开房前安装 `universal` 的纯 Lua Mod，不能有 hook。房主是唯一的游戏逻辑权威：楼层生成、回合、事件和内容回调只在房主执行。加入者确认后接收房间临时资源；客户端 VM 执行入口来验证声明，但不会挂载或执行游戏回调，不安装 Java/DEX，也不写入本地 Mod 目录。物品贴图按完整内容 ID（如 `my_blade:blade`）查找，其他随房间下发的展示 PNG 按限定资源路径（如 `my_blade:icons/ward.png`）查找；不要假定音频或任意覆盖资源会同步。房间固定开房时的版本，主持期间暂停热更新，改动后重新开房。
-  联机协议 v28（地形和视野改用独立二进制段）需要 PC、Android 内核与独立房服一起更新；不改变 Java/Lua 的 Mod API 版本。未安装对应 Mod 的客户端可显示房间提供的物品、怪物/NPC、Buff、楼层和地图对象贴图。缺少贴图时使用原版外观；使用自定义职业参战仍需本地与房主安装匹配的职业定义。楼层和英雄精灵表需与相应的原版图集尺寸一致，楼层自定义音乐不随房间分发。
+  通用资源（JSON、字体、着色器等）可用 `spd.resource.read_text/read_bytes/exists/list` 读取自己 Mod 的内容；Java 对应 `context.resources()`。`list` 接收目录路径（`""` 表示根），返回完整的包内相对路径。PC 的 `mods/` 和包内资源可以使用符号链接；循环会报错，打包保存目标内容而不是链接。
+- **热更新**：开发模式下同结构的 Lua 回调、相同尺寸的 PNG、文本和音频可就地更新。新增 ID、改变注册或贴图尺寸时在标题菜单软重载；局内排队，返回标题后应用。Java、Mixin 及 `lua_hooks` 的织入点变更仍需重启。失败保留上次有效版本；错误和堆栈可在「模组 → 开发」或调试日志查看。
+- **联机**：房主是唯一的游戏逻辑权威。客户端只接收展示资源 ZIP，不执行房主发来的 Lua，不安装 Java/DEX，也不写入本地 Mod 目录。`environment: client` 的 HUD 等 Mod 由每个玩家自行安装。房主开房时固定资源版本，改动后重新开房；Android Tier 3 仅在全部启用的 Mixin 明确声明 `multiplayer_safe: true`（或 `client_only: true`）时允许联机，这一声明不是对代码的隔离。
+  联机协议 v31 要求 PC、Android 内核与独立房服更新到同一版本。展示贴图通过完整内容 ID 或限定资源路径查找。未提供时使用原版外观；自定义职业参战仍需本地与房主安装匹配的定义。音频不会随房间分发。
+
+## 局域网远程调试
+
+PC 和 Android 均可在标题「模组 → 开发」启用远程调试。设置至少 16 个可打印 ASCII 字符、包含两类字符的密码，或点「生成密码」。监听 `0.0.0.0` 时可从列表复制实际设备地址；本机调试可选 `127.0.0.1`。**仅限可信局域网，不要映射到公网。** 请求和响应经过 HMAC 验证，但不加密。
+
+```sh
+python3 tools/spd_debug.py --host 192.168.1.23 status
+python3 tools/spd_debug.py --host 192.168.1.23 push mods/fps-indicator
+python3 tools/spd_debug.py --host 192.168.1.23 logs -f
+python3 tools/spd_debug.py --host 192.168.1.23 eval 'return spd.perf.fps()'
+```
+
+CLI 从隐藏输入或 `SPD_DEBUG_PASSWORD` 读取密码；游戏生成的密码由五组四位字母或数字组成，以连字符分隔。`watch` 可监视 Mod 目录并热推，`repl` 可交互执行 Lua；`reload`、`toggle`、`delete` 管理已装 Mod。`push` 支持首次安装，目录会按原路径跟随符号链接、拒绝环路并打包为压缩 ZIP；Java/Mixin 包必须适用目标平台。旧 `tools/push_lua.py` 调用同一协议。
+
+`restart` 默认要求返回标题或模组菜单。`python3 tools/spd_debug.py --host 192.168.1.23 restart --force` 可在局内重启来加载新包，可能丢失未保存的进度。
+
+开发模式可额外开启 `spd.java`，用 `find_class`、`get_field`、`set_field`、`call`、`new_instance` 访问游戏类加载器可见的 Java 类型及非公开成员；集合等对象以 userdata 返回，可继续传给反射函数。JVM 和 Android 自身的访问限制仍有效。该开关默认关闭，联机时不生效；开启后 Lua 能以游戏权限调用 Java，只对信任的脚本开启。
+
+启用开发模式时，可在实例的 `config/lua-push.properties` 中设 `timeout_ms`（正值覆盖入口和回调的默认时间，`0` 关闭看门狗，省略恢复默认）。PC 也可用 `-Dspd.lua.timeout_ms=…`。仅对信任的脚本关闭看门狗；死循环可能卡住游戏。
 
 ## 持久化和卸载容错
 
@@ -67,6 +86,15 @@ spd.grant("trail_mix", { quantity = 2 })
 - `spd.hero` 配合 `spd.talent`、`spd.subclass`、`spd.armor_ability` 建职业；`spd.inject_talent` / `spd.replace_talent` 修改已有职业的天赋配置。职业天赋表省略某阶表示继承，空数组表示禁用该阶。天赋和转职可声明不支持物品目标的内嵌技能；独立主动技能见下节。
 - `spd.mob` 和 `spd.buff` 同时兼容旧参数式和新表式声明；怪物可声明远程攻击、掉落和按生命比例触发的阶段，Buff 可设持续时间、叠加方式和修正量。`spd.npc` 的交互回调可通过 `ctx.world` 打开消息、选项或商店；`spd.challenge` 与 `spd.badge` 分别配合 `world:has_challenge` 和 `world:unlock_badge` 使用。
 - `spd.on(name, handler, priority)` 仅在入口注册，同步调用 `handler(event, ctx)`，高优先级先运行。仅可修改接口中标明可写的字段；可取消事件用 `event:cancel()`。错误或无效字段修改不会提交事件更改，但不会撤销已产生的世界副作用。不要假设每个事件都有英雄或楼层；选格、选物和选项回调使用新上下文，用户取消时不调用。
+
+## 客户端 HUD 和帧率
+
+可选示例 [`mods/fps-indicator`](../mods/fps-indicator) 是纯 Lua Mod。PC 将目录复制到实例的 `mods/`；Android 将清单和两个 Lua 脚本压在 ZIP 根目录，从标题「模组」导入。单人及原生联机都使用实际的状态栏位置；联机时仅在本地显示，不随房间分发。折线显示最近 3 秒的逐帧耗时，低帧率用黄、红色标出；1% low 以最慢 1% 帧的平均耗时换算。
+
+`spd.hud(id, {layer, on_frame, on_draw})` 在入口注册，`layer` 默认为 `global`；`gameplay` 只在地牢画面运行。Java 对应 `context.hudOverlay(id, new HudOverlay(layer, onFrame, onDraw))`。`on_draw(frame, draw)` 的 `draw` 只可在本次绘制调用中使用，坐标为 UI 逻辑像素，不接受输入；`panel`、`rect`、`line` 和 `polyline({x1,y1,x2,y2,...}, argb)` 使用 ARGB，`text(x,y,text,size,rgb)` 使用不透明 RGB。状态栏可见时提供 `frame.status_left/top/right/bottom`；不可见时这些字段为 `nil`。
+
+Lua `frame_tick` 事件、Java `Events.FrameTick` 均为渲染回调，不提供世界操作句柄。`frame.dt` 为秒、`frame.frame_ms` 为毫秒，均取两次实际绘制开始之间的单调时钟间隔，不受游戏时间缩放或逻辑步长上限影响。初次绘制及恢复后的第一帧没有有效间隔，FPS 与耗时为 0。`spd.perf` 提供 `fps()`、`frame_ms()`、`memory_used()`、`memory_max()`、`uptime_ms()`；内存查询返回 Java 堆字节数，快照中的 `mem_used_mb`、`mem_max_mb` 则为 MiB。
+
 
 ## 声明游戏内主动技能
 

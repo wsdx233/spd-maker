@@ -37,7 +37,7 @@ pub fn import(store: &Store, path: &Path, consent: bool) -> Result<Instance> {
     files::require_abs(path)?;
     let meta = files::ordinary(path)?;
     ensure!(meta.is_file() && meta.len() <= files::PACK_LIMIT, "Invalid or oversized .spdpack file");
-    let mut zip = files::open_zip(path, files::MAX_ENTRIES).context("Invalid .spdpack ZIP")?;
+    let mut zip = files::open_zip(path, PACK_ENTRIES).context("Invalid .spdpack ZIP")?;
     let mut paths = Paths::default();
     let mut manifest = None;
     let mut entries = Vec::new();
@@ -52,7 +52,7 @@ pub fn import(store: &Store, path: &Path, consent: bool) -> Result<Instance> {
         }
         let name = std::str::from_utf8(entry.name_raw())?;
         let name = if dir { name.strip_suffix('/').context("Directory ZIP entry is missing its slash")? } else { name };
-        let relative = files::portable_path(name)?;
+        let relative = files::mod_path(name, 2)?;
         paths.add(name, dir)?;
         if name == "spdpack.json" && !dir {
             manifest = Some(serde_json::from_slice::<Manifest>(&files::read_small(entry, files::MANIFEST_LIMIT)?)?);
@@ -60,7 +60,6 @@ pub fn import(store: &Store, path: &Path, consent: bool) -> Result<Instance> {
             let parts = name.split('/').collect::<Vec<_>>();
             ensure!(parts[0] == "mods" && (dir || (parts.len() == 2 && parts[1].ends_with(".jar")) || parts.len() >= 3),
                 "Only mod payloads are allowed in .spdpack: {name}");
-            ensure!(parts.len() < 3 || !parts[1].ends_with(".jar"), "JAR path cannot be a directory: {name}");
             if !dir && parts.len() >= 3 {
                 ensure!(mods::lua_resource(&parts[2..].join("/")), "Unsupported Lua resource: {name}");
             }
@@ -83,27 +82,23 @@ pub fn import(store: &Store, path: &Path, consent: bool) -> Result<Instance> {
     store.publish(stage, instance)
 }
 
-const ANDROID_PACK_LIMIT: u64 = 64 * 1024 * 1024;
+const PACK_ENTRIES: usize = 16_384;
+const ANDROID_PACK_LIMIT: u64 = 256 * 1024 * 1024;
 const ANDROID_DEX_LIMIT: u64 = 32 * 1024 * 1024;
-const ANDROID_ENTRIES: usize = 2048;
-
-fn android_path(name: &str) -> Result<()> {
-    files::portable_path(name)?;
-    ensure!(name.encode_utf16().count() <= 240 && name.split('/').count() <= 10, "Android ZIP path too long or deep: {name}");
-    Ok(())
-}
 
 fn verify_dex_archive(path: &Path) -> Result<()> {
     let meta = files::ordinary(path)?;
     ensure!(meta.is_file() && meta.len() <= ANDROID_DEX_LIMIT, "Converted D8 JAR exceeds the 32 MiB Android limit");
-    let mut zip = files::open_zip(path, ANDROID_ENTRIES)?;
-    ensure!(zip.by_name("classes.dex").is_ok(), "Converted D8 JAR is missing classes.dex");
+    let mut zip = files::open_zip(path, PACK_ENTRIES)?;
+    ensure!(zip.by_name("classes.dex").is_ok_and(|entry| entry.is_file()), "Converted D8 JAR is missing classes.dex");
     let mut total = 0u64;
     let mut paths = Paths::default();
     for index in 0..zip.len() {
         let entry = zip.by_index(index)?;
         let name = entry.name().trim_end_matches('/');
-        android_path(name)?;
+        files::mod_path(name, 0)?;
+        ensure!(!entry.encrypted() && !entry.is_symlink() && (!entry.is_dir() || entry.size() == 0),
+            "Invalid D8 archive member: {name}");
         paths.add(name, entry.is_dir())?;
         total = total.checked_add(entry.size()).context("Invalid D8 archive size")?;
         ensure!(total <= ANDROID_DEX_LIMIT, "Expanded D8 JAR exceeds the Android limit");
@@ -156,35 +151,41 @@ pub fn export(store: &Store, repo: &Path, instance: Instance, source: &Path, out
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated).unix_permissions(0o644);
     zip.start_file("spdpack.json", options)?;
     zip.write_all(&manifest)?;
-    let (pack_limit, max_entries) = if platform == Platform::Android {
-        (ANDROID_PACK_LIMIT, ANDROID_ENTRIES)
-    } else { (files::PACK_LIMIT, files::MAX_ENTRIES) };
+    let pack_limit = if platform == Platform::Android { ANDROID_PACK_LIMIT } else { files::PACK_LIMIT };
     let mut remaining = pack_limit - manifest.len() as u64;
     let mut count = 1;
+    let mut paths = Paths::default();
+    let mut payload = |name: String, source: &mut dyn std::io::Read, size: u64, permissions| -> Result<()> {
+        files::mod_path(&name, 2)?;
+        paths.add(&name, false)?;
+        ensure!(count < PACK_ENTRIES && size <= remaining && size <= files::MOD_LIMIT, "Mod pack exceeds size limits");
+        count += 1;
+        remaining -= size;
+        zip.start_file(name, options.unix_permissions(permissions))?;
+        ensure!(files::copy_limit(source, &mut zip, size)? == size, "Mod file size changed during export");
+        Ok(())
+    };
     for item in items {
-        if item.kind == Kind::Lua {
-            for (relative, path, size) in files::tree(&item.path, 512, 8 * 1024 * 1024)? {
-                if !mods::lua_resource(&relative) { continue; }
-                let name = format!("mods/{}/{relative}", item.name);
-                files::portable_path(&name)?;
-                if platform == Platform::Android { android_path(&name)?; }
-                ensure!(count < max_entries && size <= remaining, "Mod pack exceeds size limits");
-                count += 1;
-                remaining -= size;
-                zip.start_file(name, options)?;
-                files::copy_limit(File::open(path)?, &mut zip, size)?;
+        if item.kind == Kind::Lua && files::resolved(&item.path)?.is_dir() {
+            for (relative, path, size) in mods::lua_files(&item.path)? {
+                payload(format!("mods/{}/{relative}", item.name), &mut File::open(path)?, size, 0o644)?;
+            }
+        } else if item.kind == Kind::Lua && platform == Platform::Android {
+            // The Android .spdpack importer expects standalone Lua mods as directories.
+            let mut archive = files::open_zip(&item.path, mods::ARCHIVE_ENTRIES)?;
+            for index in 0..archive.len() {
+                let mut entry = archive.by_index(index)?;
+                let relative = std::str::from_utf8(entry.name_raw())?;
+                if entry.is_dir() || !mods::lua_resource(relative) { continue; }
+                let size = entry.size();
+                payload(format!("mods/{}/{relative}", item.id), &mut entry, size, 0o644)?;
             }
         } else {
-            let path = staged.as_ref().filter(|_| item.kind == Kind::Api).map_or(item.path, |stage| stage.path().join(&item.name));
-            let size = files::ordinary(&path)?.len();
-            let name = format!("mods/{}", item.name);
-            if platform == Platform::Android { android_path(&name)?; }
-            ensure!(count < max_entries && size <= remaining && size <= files::MOD_LIMIT, "Mod pack exceeds size limits");
-            count += 1;
-            remaining -= size;
-            let mode = if platform == Platform::Android { 0o444 } else { 0o644 };
-            zip.start_file(name, options.unix_permissions(mode))?;
-            files::copy_limit(File::open(path)?, &mut zip, size)?;
+            let converted = staged.as_ref().filter(|_| item.kind == Kind::Api);
+            let path = converted.map_or(item.path, |stage| stage.path().join(&item.name));
+            let size = if converted.is_some() { files::ordinary(&path)? } else { files::resolved(&path)? }.len();
+            let mode = if converted.is_some() { 0o444 } else { 0o644 };
+            payload(format!("mods/{}", item.name), &mut File::open(path)?, size, mode)?;
         }
     }
     zip.finish()?;

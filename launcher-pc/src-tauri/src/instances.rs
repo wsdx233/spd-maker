@@ -116,7 +116,8 @@ impl Store {
         let stage = self.stage(&instance)?;
         let areas: &[&str] = match instance.mode {
             Mode::Vanilla => &["vanilla-home"],
-            Mode::Modded => &["mods", "disabled-mods", "saves", "config"],
+            // Mod packages are cloned separately below, following developer links.
+            Mode::Modded => &["saves", "config"],
         };
         for area in areas {
             // Clone vanilla's native data root as-is; SPD's vendor directory is hidden.
@@ -138,6 +139,12 @@ impl Store {
                 }
             } else {
                 files::copy_tree(&from, &to, files::MAX_ENTRIES, files::PACK_LIMIT)?;
+            }
+        }
+        if instance.mode == Mode::Modded {
+            for item in mods::inventory(&source)? {
+                let to = mods::area(stage.path(), item.enabled).join(&item.name);
+                mods::copy_package(&item.path, &to, &item.name)?;
             }
         }
         mods::inventory(stage.path())?;

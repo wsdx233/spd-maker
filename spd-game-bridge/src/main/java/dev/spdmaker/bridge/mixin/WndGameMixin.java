@@ -5,6 +5,7 @@ import com.shatteredpixel.shatteredpixeldungeon.ui.RedButton;
 import com.shatteredpixel.shatteredpixeldungeon.windows.WndGame;
 import com.watabou.noosa.NinePatch;
 import dev.spdmaker.bridge.NativePlay;
+import dev.spdmaker.bridge.ui.FrameTraceWindow;
 import dev.spdmaker.bridge.ui.MenuAccess;
 import dev.spdmaker.bridge.ui.ModsScene;
 import org.spongepowered.asm.mixin.Mixin;
@@ -33,6 +34,7 @@ abstract class WndGameMixin {
         NativePlay.Controller controller = NativePlay.controller();
         if (controller != null) height = controller.addPauseControls(window, width, height);
         height = ModsScene.addDevPauseControl(window, width, height);
+        height = FrameTraceWindow.addPauseControl(window, width, height);
         window.resize(width, height);
     }
 }

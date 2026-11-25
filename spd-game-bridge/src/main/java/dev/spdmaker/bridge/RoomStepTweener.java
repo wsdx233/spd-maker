@@ -1,22 +1,58 @@
 package dev.spdmaker.bridge;
 
+import com.shatteredpixel.shatteredpixeldungeon.Dungeon;
 import com.watabou.noosa.Game;
 import com.watabou.noosa.Visual;
 import com.watabou.noosa.tweeners.PosTweener;
 import com.watabou.utils.PointF;
 
-/** Only a replayed walk: the time spent waiting for its packet didn't elapse inside the new step. */
+/** Room walk clock; never change the engine's delta for other visuals, input or timers. */
 public final class RoomStepTweener extends PosTweener {
+    private static final float MAX_VISUAL_DELTA = 1f / 30f;
+    private static float cameraDelta = -1f;
+    private static boolean blendGuestLanding;
+    private boolean blendedLanding;
+
+    public static void beginFrame() {
+        cameraDelta = -1f;
+        blendGuestLanding = false;
+    }
+
+    public static void blendGuestLanding() { blendGuestLanding = true; }
+
+    public static float cameraFollowAlpha(float intensity) {
+        float delta = cameraDelta >= 0f ? cameraDelta : Math.min(MAX_VISUAL_DELTA, Game.elapsed);
+        return (float) -Math.expm1(-intensity * Math.max(0f, delta));
+    }
+
     public RoomStepTweener(Visual sprite, PointF to, float interval) {
         super(sprite, to, interval);
     }
 
     @Override public void update() {
-        if (elapsed == 0 && interval > 0 && Game.elapsed > interval / 3f) {
-            elapsed = interval / 3f;
-            updateValues(elapsed / interval);
+        if (elapsed < 0f) {
+            super.update(); // Preserve the native stop(false) notification.
+            return;
+        }
+        float remaining = interval - elapsed;
+        float limit = elapsed == 0f ? Math.min(MAX_VISUAL_DELTA, interval / 3f) : MAX_VISUAL_DELTA;
+        float delta = Math.max(0f, Math.min(Game.elapsed, limit));
+        boolean localHero = Dungeon.hero != null && target == Dungeon.hero.sprite;
+        if (localHero && blendGuestLanding && !blendedLanding && remaining > 0f && remaining <= delta + 0.00001f) {
+            // One paint of runway for a late continuation. Stay within the confirmed tile;
+            // even if the continuation never arrives, this stride lands on its next paint.
+            blendedLanding = true;
+            delta = remaining * .5f;
+        }
+        if (localHero) cameraDelta = Math.max(0f, Math.min(remaining, delta));
+        if (remaining <= delta + 0.00001f) {
+            elapsed = interval;
+            updateValues(1f);
+            onComplete();
+            kill();
         } else {
-            super.update();
+            elapsed += delta;
+            updateValues(elapsed / interval);
         }
     }
 }

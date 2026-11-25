@@ -61,27 +61,40 @@ final class AuthorityStatics {
         static final Slot ITEM_USER = new Slot(field(Item.class, "curUser"), null);
         static final Slot ITEM_SOURCE = new Slot(field(Item.class, "curItem"), null);
         static final Slot[] SLOTS = slots();
+        static final int REFERENCE_COUNT;
+        static final int PRIMITIVE_COUNT;
+
+        static {
+            int references = 0, primitives = 0;
+            for (Slot slot : SLOTS) {
+                slot.index = slot.kind == Kind.REFERENCE ? references++ : primitives++;
+            }
+            REFERENCE_COUNT = references;
+            PRIMITIVE_COUNT = primitives;
+        }
     }
 
-    private final Object[] room;
-    private final Object[] foreground;
+    private static final class Bank {
+        final Object[] references = new Object[Layout.REFERENCE_COUNT];
+        final long[] primitives = new long[Layout.PRIMITIVE_COUNT];
+    }
+
+    private final Bank room = new Bank();
+    private final Bank foreground = new Bank();
     private boolean mounted;
 
     AuthorityStatics() {
-        Slot[] slots = Layout.SLOTS;
-        room = new Object[slots.length];
-        foreground = new Object[slots.length];
-        for (int i = 0; i < slots.length; i++) room[i] = slots[i].fresh();
+        for (Slot slot : Layout.SLOTS) slot.initialize(room);
     }
 
     static Authority.Scope buffPromptContext(Hero hero) {
-        Object user = Layout.ITEM_USER.read();
-        Object source = Layout.ITEM_SOURCE.read();
-        Layout.ITEM_USER.write(hero);
-        Layout.ITEM_SOURCE.write(null);
+        Object user = Layout.ITEM_USER.readReference();
+        Object source = Layout.ITEM_SOURCE.readReference();
+        Layout.ITEM_USER.writeReference(hero);
+        Layout.ITEM_SOURCE.writeReference(null);
         return () -> {
-            Layout.ITEM_SOURCE.write(source);
-            Layout.ITEM_USER.write(user);
+            Layout.ITEM_SOURCE.writeReference(source);
+            Layout.ITEM_USER.writeReference(user);
         };
     }
 
@@ -123,36 +136,45 @@ final class AuthorityStatics {
 
     void mount() {
         if (mounted) throw new IllegalStateException("Authority state is already mounted");
+        long trace = FrameTrace.begin();
+        if (trace != 0) FrameTrace.add(FrameTrace.Value.AUTHORITY_SWAPS, 1);
         Slot[] slots = Layout.SLOTS;
         int done = 0;
         try {
             for (; done < slots.length; done++) {
                 Slot slot = slots[done];
-                foreground[done] = slot.read();
-                slot.write(room[done]);
+                slot.capture(foreground);
+                slot.install(room);
             }
             mounted = true;
         } catch (RuntimeException | Error failure) {
+            if (done < slots.length) slots[done].clearReference(foreground);
             restore(done);
             throw failure;
+        } finally {
+            FrameTrace.end(FrameTrace.Phase.AUTHORITY_SWAP, trace);
         }
     }
 
     void unmount() {
         if (!mounted) throw new IllegalStateException("Authority state is not mounted");
+        long trace = FrameTrace.begin();
+        if (trace != 0) FrameTrace.add(FrameTrace.Value.AUTHORITY_SWAPS, 1);
         Slot[] slots = Layout.SLOTS;
         try {
-            for (int i = 0; i < slots.length; i++) room[i] = slots[i].read();
+            for (Slot slot : slots) slot.capture(room);
         } finally {
             restore(slots.length);
             mounted = false;
+            FrameTrace.end(FrameTrace.Phase.AUTHORITY_SWAP, trace);
         }
     }
 
     private void restore(int count) {
         for (int i = count - 1; i >= 0; i--) {
-            Layout.SLOTS[i].write(foreground[i]);
-            foreground[i] = null;
+            Slot slot = Layout.SLOTS[i];
+            slot.install(foreground);
+            slot.clearReference(foreground);
         }
     }
 
@@ -227,34 +249,98 @@ final class AuthorityStatics {
         } catch (IllegalAccessException e) { throw new IllegalStateException("Cannot read " + f, e); }
     }
 
+    private enum Kind {
+        REFERENCE, BOOLEAN, INT, LONG, FLOAT;
+
+        static Kind of(Field field) {
+            Class<?> type = field.getType();
+            if (!type.isPrimitive()) return REFERENCE;
+            if (type == boolean.class) return BOOLEAN;
+            if (type == int.class) return INT;
+            if (type == long.class) return LONG;
+            if (type == float.class) return FLOAT;
+            throw new IllegalStateException("Unsupported authority state primitive: " + field);
+        }
+    }
+
     private static final class Slot {
         final Field field;
         final Object target;
+        final Kind kind;
+        int index; // Assigned once by Layout, in the matching bank array.
 
         Slot(Field field, Object target) {
             this.field = field;
             this.target = target;
+            this.kind = Kind.of(field);
             field.setAccessible(true);
         }
 
-        Object read() {
+        Object readReference() {
             try { return field.get(target); }
             catch (IllegalAccessException e) { throw new IllegalStateException("Cannot read " + field, e); }
         }
 
-        void write(Object value) {
+        void writeReference(Object value) {
             try { field.set(target, value); }
             catch (IllegalAccessException e) { throw new IllegalStateException("Cannot write " + field, e); }
         }
 
-        Object fresh() {
-            Object current = read();
-            Class<?> type = field.getType();
-            if (type.isPrimitive()) {
-                if (field.getName().equals("targetingSlot") || field.getName().equals("hitMissIcon")) return -1;
-                if (field.getName().equals("lastVisible")) return QuickSlot.SIZE;
-                return java.lang.reflect.Array.get(java.lang.reflect.Array.newInstance(type, 1), 0);
+        private long readPrimitive() {
+            try {
+                switch (kind) {
+                    case BOOLEAN: return field.getBoolean(target) ? 1L : 0L;
+                    case INT: return field.getInt(target);
+                    case LONG: return field.getLong(target);
+                    case FLOAT: return Float.floatToRawIntBits(field.getFloat(target));
+                    default: throw new AssertionError(kind);
+                }
+            } catch (IllegalAccessException e) { throw new IllegalStateException("Cannot read " + field, e); }
+        }
+
+        private void writePrimitive(long value) {
+            try {
+                switch (kind) {
+                    case BOOLEAN: field.setBoolean(target, value != 0); break;
+                    case INT: field.setInt(target, (int) value); break;
+                    case LONG: field.setLong(target, value); break;
+                    case FLOAT: field.setFloat(target, Float.intBitsToFloat((int) value)); break;
+                    default: throw new AssertionError(kind);
+                }
+            } catch (IllegalAccessException e) { throw new IllegalStateException("Cannot write " + field, e); }
+        }
+
+        void capture(Bank bank) {
+            if (kind == Kind.REFERENCE) bank.references[index] = readReference();
+            else bank.primitives[index] = readPrimitive();
+        }
+
+        void install(Bank bank) {
+            if (kind == Kind.REFERENCE) writeReference(bank.references[index]);
+            else writePrimitive(bank.primitives[index]);
+        }
+
+        void clearReference(Bank bank) {
+            if (kind == Kind.REFERENCE) bank.references[index] = null;
+        }
+
+        void initialize(Bank bank) {
+            if (kind == Kind.REFERENCE) {
+                bank.references[index] = freshReference();
+                return;
             }
+            // Initialize declaring classes in layout order before any room state is mounted.
+            readPrimitive();
+            if (field.getName().equals("targetingSlot") || field.getName().equals("hitMissIcon")) {
+                bank.primitives[index] = -1;
+            } else if (field.getName().equals("lastVisible")) {
+                bank.primitives[index] = QuickSlot.SIZE;
+            }
+        }
+
+        private Object freshReference() {
+            Object current = readReference();
+            Class<?> type = field.getType();
             if (type == QuickSlot.class) return new QuickSlot();
             if (type == Signal.class) return new Signal<>();
             if (type == ArrayList.class) return new ArrayList<>();

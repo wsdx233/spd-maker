@@ -5,9 +5,12 @@ import com.shatteredpixel.shatteredpixeldungeon.Dungeon;
 import com.shatteredpixel.shatteredpixeldungeon.actors.Actor;
 import com.shatteredpixel.shatteredpixeldungeon.actors.Char;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Mob;
+import com.shatteredpixel.shatteredpixeldungeon.actors.hero.HeroAction;
 import com.shatteredpixel.shatteredpixeldungeon.effects.MagicMissile;
 import com.shatteredpixel.shatteredpixeldungeon.effects.Speck;
 import com.shatteredpixel.shatteredpixeldungeon.effects.particles.*;
+import com.shatteredpixel.shatteredpixeldungeon.items.Gold;
+import com.shatteredpixel.shatteredpixeldungeon.items.Heap;
 import com.shatteredpixel.shatteredpixeldungeon.items.Item;
 import com.shatteredpixel.shatteredpixeldungeon.levels.Level;
 import com.shatteredpixel.shatteredpixeldungeon.levels.traps.DisintegrationTrap;
@@ -40,7 +43,7 @@ import java.util.concurrent.TimeUnit;
 public final class RoomEffects {
     public static final int SEGMENT = 4;
     public static final int MAX_BYTES = 8192;
-    private static final int VERSION = 3;
+    private static final int VERSION = 4;
     private static final int MAX_HP = 1_000_000;
     private static final int MAX_EVENTS = 128;
     private static final int MAX_VIEWERS = 4;
@@ -54,13 +57,19 @@ public final class RoomEffects {
     private static final int MAX_PARTICLES = 24;
     private static final float MAX_PARTICLE_INTERVAL = 0.3f;
     private static final long MAX_AGE = TimeUnit.SECONDS.toNanos(2);
+    private static final float MAX_GLOW_PERIOD = 10f;
+    public static final int PICKUP_JOURNAL = 1, PICKUP_HEAP = 2, PICKUP_REVEAL = 4, PICKUP_HIDDEN = 8;
+    public static final int DROP_GOLD = 1, DROP_STACKED = 2, DROP_HIDDEN = 4;
+    public static final int FALL_REMOVE_HEAP = 1;
     private final IdentityHashMap<Authority.Member, ArrayDeque<Pending>> queues = new IdentityHashMap<>();
+    private final IdentityHashMap<Authority.Member, Pickup> pickups = new IdentityHashMap<>();
 
     public enum Kind {
         // Ordinals are part of the room effect wire format; append new kinds.
         MOVE, ATTACK, OPERATE, ZAP, JUMP, STATUS, FLASH, CHECK, SOUND, LOG, LINE, PROJECTILE, WAND_MISSILE, WAND_BEAM,
         READ, DEATH, PARTICLES, SPLASH, IDENTIFY, LIGHTNING, PICKUP, TRAP, TRAP_SHOT, HEALTH,
-        SURPRISE, WOUND, SPELL_ICON, EMO_ICON, RIPPLE, FLARE, CAMERA_SHAKE, SCENE_FLASH;
+        SURPRISE, WOUND, SPELL_ICON, EMO_ICON, RIPPLE, FLARE, CAMERA_SHAKE, SCENE_FLASH,
+        DROP, ITEM_FALL, MOB_FALL;
         private static final Kind[] CODES = values();
     }
 
@@ -116,6 +125,8 @@ public final class RoomEffects {
         float spdBridge$roomGesture(Kind kind, int target, float rate);
         void spdBridge$roomRead(Animation art);
         float spdBridge$roomDeath(int cell);
+        float spdBridge$roomFall(int cell);
+        void spdBridge$roomClearDeath();
         void spdBridge$roomMotion(Event cue, float rate, Callback done);
         boolean spdBridge$roomCheckMotion(boolean[] fov);
         void spdBridge$roomIdle();
@@ -133,13 +144,20 @@ public final class RoomEffects {
         public final float first, second;
         public final float delay;
         public final String text;
+        // Only a heap pickup can include the exact next top as it was at the removal.
+        public final ItemAppearance reveal;
 
         private Event(Kind kind, int actor, int from, int to, int value, int icon, float first, float second, String text) {
-            this(kind, actor, from, to, value, icon, first, second, text, 0);
+            this(kind, actor, from, to, value, icon, first, second, text, 0, null);
         }
 
         private Event(Kind kind, int actor, int from, int to, int value, int icon, float first, float second,
                       String text, float delay) {
+            this(kind, actor, from, to, value, icon, first, second, text, delay, null);
+        }
+
+        private Event(Kind kind, int actor, int from, int to, int value, int icon, float first, float second,
+                      String text, float delay, ItemAppearance reveal) {
             this.kind = kind;
             this.actor = actor;
             this.from = from;
@@ -150,6 +168,7 @@ public final class RoomEffects {
             this.second = second;
             this.text = text;
             this.delay = delay;
+            this.reveal = reveal;
         }
 
         /** Optional qualified room-asset key; empty for the native atlas. */
@@ -169,6 +188,21 @@ public final class RoomEffects {
             if (style == SPARKS) return SparkParticle.FACTORY;
             return style < PARTICLE_FACTORIES.length ? PARTICLE_FACTORIES[style]
                     : Speck.factory(speckType(style - PARTICLE_FACTORIES.length));
+        }
+    }
+
+    /** Literal atlas/room texture data; no item class, identity or gameplay state. */
+    public static final class ItemAppearance {
+        public final int image;
+        public final String id;
+        public final int color;
+        public final float period;
+
+        private ItemAppearance(int image, String id, int color, float period) {
+            this.image = image;
+            this.id = id;
+            this.color = color;
+            this.period = period;
         }
     }
 
@@ -207,9 +241,26 @@ public final class RoomEffects {
     }
 
     public static void move(Char actor, int from, int to) {
-        if (Authority.effects() == null || actor == null) return;
+        if (Authority.effects() != null && actor != null) action(Kind.MOVE, actor, from, to, moveSpeed(actor), 0);
+    }
+
+    private static float moveSpeed(Char actor) {
         float speed = actor.speed();
-        action(Kind.MOVE, actor, from, to, Float.isFinite(speed) ? Math.max(.25f, Math.min(speed, 4f)) : 1f, 0);
+        return Float.isFinite(speed) ? Math.max(.25f, Math.min(speed, 4f)) : 1f;
+    }
+
+    /** Use the retained cue's takeoff speed, not the movement modifiers at its destination. */
+    public float strideSpeed(Authority.Member viewer, int from, int to) {
+        ArrayDeque<Pending> queue = queues.get(viewer);
+        if (queue != null) {
+            for (java.util.Iterator<Pending> it = queue.descendingIterator(); it.hasNext();) {
+                Pending pending = it.next();
+                Event cue = pending.event;
+                if (pending.level == Dungeon.level && pending.source == viewer.hero()
+                        && cue.kind == Kind.MOVE && cue.from == from && cue.to == to) return cue.first;
+            }
+        }
+        return moveSpeed(viewer.hero());
     }
     public static void attack(Char actor, int to) { gesture(Kind.ATTACK, actor, to); }
     public static void operate(Char actor, int to) { gesture(Kind.OPERATE, actor, to); }
@@ -222,14 +273,127 @@ public final class RoomEffects {
     public static void pickup(Item item, int cell, boolean journal) {
         RoomEffects room = Authority.effects();
         Authority.Member member = Authority.currentMember();
-        if (room == null || member == null || member.hero() == null || member.hero() != Dungeon.hero) return;
-        String id = itemId(item);
-        if (id == null) return;
-        int image = itemImage(item, id);
-        if (vanillaItemImage(image)) {
-            room.capture(Kind.PICKUP, member.hero(), null, cell, cell, image, journal ? 1 : 0, 0, 0, id, true);
+        Level level = Dungeon.level;
+        if (room == null || member == null || member.hero() == null || member.hero() != Dungeon.hero
+                || level == null || !cell(cell, level.length())) return;
+        ItemAppearance art = appearance(item);
+        if (art == null) return;
+        room.capture(Kind.PICKUP, member.hero(), null, cell, cell, art.image, journal ? PICKUP_JOURNAL : 0,
+                art.color, art.period, art.id, true);
+        Pickup previous = room.pickups.remove(member);
+        if (previous != null && previous.removed && previous.matches(level, cell, item)) {
+            room.captureHeapPickup(member, previous);
+        } else {
+            Heap heap = level.heaps.get(cell);
+            if (loose(heap) && heap.peek() == item && room.pickups.size() < MAX_VIEWERS) {
+                // Scene.pickUp also serves synthetic rewards. Wait for an actual pop.
+                room.pickups.put(member, new Pickup(level, cell, item, art, false, null, false));
+            }
         }
     }
+
+    /** Match the UI call on either side of the real pop (hero pickup vs. shop purchase). */
+    public static void heapPickup(Heap heap, Item item) {
+        RoomEffects room = Authority.effects();
+        Authority.Member member = Authority.currentMember();
+        Level level = Dungeon.level;
+        if (room == null || member == null || member.hero() == null || member.hero() != Dungeon.hero
+                || level == null || !cell(heap.pos, level.length()) || !loose(heap) || item == null) return;
+        Pickup previous = room.pickups.remove(member);
+        boolean matched = previous != null && !previous.removed && previous.matches(level, heap.pos, item);
+        ItemAppearance art = matched ? previous.art : appearance(item);
+        if (art == null) return;
+        ItemAppearance reveal = heap.isEmpty() ? null : heapAppearance(heap);
+        if (reveal == null && !heap.isEmpty()) reveal = atlas(ItemSpriteSheet.SOMETHING);
+        Pickup pop = new Pickup(level, heap.pos, item, art, true, reveal, heap.hidden);
+        if (matched || member.hero().pos == heap.pos && member.hero().curAction instanceof HeroAction.PickUp) {
+            room.captureHeapPickup(member, pop);
+        } else if (heap.type == Heap.Type.FOR_SALE && room.pickups.size() < MAX_VIEWERS) {
+            room.pickups.put(member, pop);
+        }
+    }
+
+    private void captureHeapPickup(Authority.Member member, Pickup pickup) {
+        int flags = PICKUP_HEAP;
+        if (pickup.reveal != null) flags |= PICKUP_REVEAL | (pickup.hidden ? PICKUP_HIDDEN : 0);
+        ItemAppearance art = pickup.art;
+        capture(Kind.PICKUP, member.hero(), null, pickup.cell, pickup.cell, art.image, flags, art.color, art.period,
+                art.id, false, pickup.reveal);
+    }
+
+    private static final class Pickup {
+        final Level level;
+        final int cell;
+        final Item item;
+        final ItemAppearance art, reveal;
+        final boolean removed, hidden;
+        final long capturedAt = System.nanoTime();
+
+        Pickup(Level level, int cell, Item item, ItemAppearance art, boolean removed, ItemAppearance reveal, boolean hidden) {
+            this.level = level;
+            this.cell = cell;
+            this.item = item;
+            this.art = art;
+            this.removed = removed;
+            this.reveal = reveal;
+            this.hidden = hidden;
+        }
+
+        boolean matches(Level level, int cell, Item item) {
+            return this.level == level && this.cell == cell && this.item == item && System.nanoTime() - capturedAt < MAX_AGE;
+        }
+    }
+
+    /** A linked floor heap bounces using the top that is visible now, not a later snapshot. */
+    public static void drop(Heap heap, int from) {
+        RoomEffects room = Authority.effects();
+        Level level = Dungeon.level;
+        if (room == null || !validHeap(heap, level) || level.heaps.get(heap.pos) != heap || !cell(from, level.length())) return;
+        ItemAppearance art = heapAppearance(heap);
+        if (art == null) return;
+        int flags = (heap.size() > 1 ? DROP_STACKED : 0) | (heap.hidden ? DROP_HIDDEN : 0);
+        if (heap.peek() instanceof Gold && goldDropFrame(art.image) && art.id.isEmpty() && art.period == 0) flags |= DROP_GOLD;
+        room.capture(Kind.DROP, null, null, from, heap.pos, art.image, flags, art.color, art.period, art.id, false);
+    }
+
+    /** GameScene.discard creates the native spin/shrink visual even for a non-resident heap. */
+    public static void itemFall(Heap heap) {
+        RoomEffects room = Authority.effects();
+        Level level = Dungeon.level;
+        if (room == null || !validHeap(heap, level)) return;
+        ItemAppearance art = heapAppearance(heap);
+        if (art != null) room.capture(Kind.ITEM_FALL, null, null, heap.pos, heap.pos, art.image,
+                level.heaps.get(heap.pos) == heap ? FALL_REMOVE_HEAP : 0, art.color, art.period, art.id, false);
+    }
+
+    private static boolean validHeap(Heap heap, Level level) {
+        return heap != null && level != null && cell(heap.pos, level.length()) && !heap.isEmpty();
+    }
+
+    private static boolean loose(Heap heap) {
+        return heap != null && (heap.type == Heap.Type.HEAP || heap.type == Heap.Type.FOR_SALE);
+    }
+
+    private static ItemAppearance heapAppearance(Heap heap) {
+        switch (heap.type) {
+            case HEAP: case FOR_SALE: return appearance(heap.peek());
+            case CHEST: return atlas(ItemSpriteSheet.CHEST);
+            case LOCKED_CHEST: return atlas(ItemSpriteSheet.LOCKED_CHEST);
+            case CRYSTAL_CHEST: return atlas(ItemSpriteSheet.CRYSTAL_CHEST);
+            case TOMB: return atlas(ItemSpriteSheet.TOMB);
+            case SKELETON: return atlas(ItemSpriteSheet.BONES);
+            case REMAINS: return atlas(ItemSpriteSheet.REMAINS);
+            default: return atlas(0);
+        }
+    }
+
+    private static boolean goldDropFrame(int image) {
+        return image == ItemSpriteSheet.GOLD || image == ItemSpriteSheet.CHEST || image == ItemSpriteSheet.LOCKED_CHEST
+                || image == ItemSpriteSheet.CRYSTAL_CHEST || image == ItemSpriteSheet.TOMB
+                || image == ItemSpriteSheet.BONES || image == ItemSpriteSheet.REMAINS;
+    }
+
+    private static ItemAppearance atlas(int image) { return new ItemAppearance(image, "", 0, 0); }
 
     /** A trap is a cell event, even when the actor that pressed it is invisible or has already left. */
     public static void trap(Trap trap) {
@@ -254,10 +418,18 @@ public final class RoomEffects {
         room.capture(Kind.TRAP_SHOT, null, target, trap.pos, target.pos, target.id(), style.ordinal(), 0, 0, "", false);
     }
 
-    public static void death(Char actor) {
+    public static void death(Char actor) { terminal(Kind.DEATH, actor); }
+    public static void fall(Char actor) { terminal(Kind.MOB_FALL, actor); }
+
+    private static void terminal(Kind kind, Char actor) {
         RoomEffects room = Authority.effects();
-        if (room != null) room.capture(Kind.DEATH, actor, null, actor.pos, actor.pos, 0, 0, 0, 0, "", false);
+        Level level = Dungeon.level;
+        if (room != null && actor != null && actor.id() > 0 && level != null && cell(actor.pos, level.length())) {
+            room.capture(kind, actor, null, actor.pos, actor.pos, 0, 0, 0, 0, "", false);
+        }
     }
+
+    public static boolean terminal(Kind kind) { return kind == Kind.DEATH || kind == Kind.MOB_FALL; }
 
     public static void health(Char actor) {
         RoomEffects room = Authority.effects();
@@ -335,17 +507,25 @@ public final class RoomEffects {
         RoomEffects room = Authority.effects();
         Level level = Dungeon.level;
         if (room == null || level == null || from == to || !cell(from, level.length()) || !cell(to, level.length())) return;
-        String id = itemId(item);
-        if (id == null) return;
-        int image = itemImage(item, id);
-        if (!vanillaItemImage(image)) return;
-        ItemSprite.Glowing glow = item.glowing();
-        float period = glow != null && glow.period > 0 && Float.isFinite(glow.period) ? Math.min(10f, glow.period) : 0;
-        int color = period > 0 ? glow.color & 0xFFFFFF : 0;
-        room.capture(Kind.PROJECTILE, source, target, from, to, image, RoomProjectile.profile(item, source), color, period, id, false);
+        ItemAppearance art = appearance(item);
+        if (art == null) return;
+        room.capture(Kind.PROJECTILE, source, target, from, to, art.image, RoomProjectile.profile(item, source),
+                art.color, art.period, art.id, false);
     }
 
-    private static boolean itemCue(Kind kind) { return kind == Kind.PICKUP || kind == Kind.PROJECTILE; }
+    private static boolean itemCue(Kind kind) {
+        return kind == Kind.PICKUP || kind == Kind.PROJECTILE || kind == Kind.DROP || kind == Kind.ITEM_FALL;
+    }
+
+    private static ItemAppearance appearance(Item item) {
+        String id = itemId(item);
+        if (id == null) return null;
+        int image = id.isEmpty() ? item.image() : ItemSpriteSheet.SOMETHING;
+        if (!vanillaItemImage(image)) return null;
+        ItemSprite.Glowing glow = item.glowing();
+        float period = glow != null && glow.period > 0 && Float.isFinite(glow.period) ? Math.min(MAX_GLOW_PERIOD, glow.period) : 0;
+        return new ItemAppearance(image, id, period > 0 ? glow.color & MAX_COLOR : 0, period);
+    }
 
     /** Null rejects unsupported items; an empty key selects the native atlas. */
     private static String itemId(Item item) {
@@ -358,17 +538,17 @@ public final class RoomEffects {
         return item != null && item.getClass().getName().startsWith("com.shatteredpixel.shatteredpixeldungeon.") ? "" : null;
     }
 
-    private static int itemImage(Item item, String id) {
-        return id.isEmpty() ? item.image() : ItemSpriteSheet.SOMETHING;
-    }
-
     private static boolean validItemId(String id) {
         return id != null && id.length() <= MAX_ITEM_ID && Names.isQualifiedId(id);
     }
 
-    private static boolean validItemArt(Event e) {
-        return e.text.isEmpty() ? vanillaItemImage(e.value)
-                : e.value == ItemSpriteSheet.SOMETHING && validItemId(e.text);
+    private static boolean validItemArt(int image, String id) {
+        return id.isEmpty() ? vanillaItemImage(image) : image == ItemSpriteSheet.SOMETHING && validItemId(id);
+    }
+
+    private static boolean validItemGlow(float color, float period) {
+        return color >= 0 && color <= MAX_COLOR && color == (int) color && period >= 0 && period <= MAX_GLOW_PERIOD
+                && (period > 0 || color == 0);
     }
 
     public static boolean vanillaItemImage(int image) {
@@ -434,10 +614,12 @@ public final class RoomEffects {
 
     public static boolean motion(Kind kind) { return kind == Kind.MOVE || kind == Kind.JUMP; }
 
+    public static boolean visualCue(Kind kind) { return kind.ordinal() >= Kind.SURPRISE.ordinal() && kind.ordinal() <= Kind.SCENE_FLASH.ordinal(); }
+
     public static boolean cellPlayback(Kind kind) {
         switch (kind) {
             case STATUS: case SPLASH: case PARTICLES: case PROJECTILE: case WAND_MISSILE: case WAND_BEAM: case LIGHTNING:
-            case PICKUP: case TRAP: case TRAP_SHOT: case HEALTH:
+            case PICKUP: case DROP: case ITEM_FALL: case TRAP: case TRAP_SHOT: case HEALTH:
             case SURPRISE: case WOUND: case RIPPLE: case FLARE: case CAMERA_SHAKE: case SCENE_FLASH:
                 return true;
             default: return false;
@@ -502,6 +684,11 @@ public final class RoomEffects {
 
     private void capture(Kind kind, Char source, Char target, int from, int to, int value, int icon,
                          float first, float second, String text, boolean privateEvent) {
+        capture(kind, source, target, from, to, value, icon, first, second, text, privateEvent, null);
+    }
+
+    private void capture(Kind kind, Char source, Char target, int from, int to, int value, int icon,
+                         float first, float second, String text, boolean privateEvent, ItemAppearance reveal) {
         Level level = Dungeon.level;
         if (level == null || ((kind == Kind.LOG || kind == Kind.STATUS) && text.isEmpty())
                 || (kind == Kind.LIGHTNING && from == to)) return;
@@ -517,7 +704,7 @@ public final class RoomEffects {
             if (source != null) {
                 if (concealed(source, viewer) || !moving && !shown(source.pos, viewer.fov())) continue;
                 if (!resident && !(cellPlayback(kind) && deathSeen(viewer, source, level))) continue;
-                if (!source.isAlive() && kind != Kind.DEATH && !cellPlayback(kind)) continue;
+                if (!source.isAlive() && !terminal(kind) && !cellPlayback(kind)) continue;
             }
             boolean seen = kind == Kind.LOG || kind == Kind.LINE || areaVisible(kind, viewer.fov(), level, from, to);
             if (!moving && !seen) continue;
@@ -529,7 +716,7 @@ public final class RoomEffects {
                 append(viewer, seenMotion);
             } else {
                 if (pending == null) pending = new Pending(level, source, target,
-                        new Event(kind, source == null ? 0 : source.id(), from, to, value, icon, first, second, text), false);
+                        new Event(kind, source == null ? 0 : source.id(), from, to, value, icon, first, second, text, 0, reveal), false);
                 append(viewer, pending);
             }
         }
@@ -540,7 +727,7 @@ public final class RoomEffects {
         if (queue == null) return false;
         long now = System.nanoTime();
         for (Pending pending : queue) {
-            if (pending.source == source && pending.event.kind == Kind.DEATH && pending.event.from == source.pos
+            if (pending.source == source && terminal(pending.event.kind) && pending.event.from == source.pos
                     && pending.current(level, now)) return true;
         }
         return false;
@@ -561,8 +748,14 @@ public final class RoomEffects {
 
     boolean hasPending(Authority.Member viewer) { return queues.containsKey(viewer); }
 
-    /** Consume while the viewer's floor is mounted and its final FOV is current. Null means no section. */
     public byte[] drain(Authority.Member viewer) {
+        Batch batch = drainBatch(viewer);
+        return batch == null ? null : batch.encode();
+    }
+
+    /** Consume while the viewer's floor is mounted and its final FOV is current. Null means no section. */
+    public Batch drainBatch(Authority.Member viewer) {
+        pickups.remove(viewer);
         ArrayDeque<Pending> queue = queues.remove(viewer);
         if (queue == null || Authority.effects() != this || Dungeon.level == null || !onFloor(viewer)) return null;
         long now = System.nanoTime();
@@ -583,7 +776,7 @@ public final class RoomEffects {
             } else if (event.kind != Kind.LOG && event.kind != Kind.LINE && !areaVisible(event.kind, fov, level, event.from, event.to)) continue;
             if (pending.source != null && !motion(event.kind)) {
                 if (concealed(pending.source, viewer)) continue;
-                if (event.kind == Kind.DEATH) {
+                if (terminal(event.kind)) {
                     if (pending.source.isAlive() && resident(pending.source, level)) continue;
                 } else if (cellPlayback(event.kind) || event.kind == Kind.ATTACK
                         || event.kind == Kind.OPERATE || event.kind == Kind.ZAP) {
@@ -594,11 +787,31 @@ public final class RoomEffects {
             if (pending.target != null && (concealed(pending.target, viewer)
                     || pending.target.isAlive() && !eligible(pending.target, viewer, level))) continue;
             int cost = 29 + (event.kind == Kind.SOUND ? 4 : 0) + event.text.length() * (itemCue(event.kind) ? 1 : 3);
+            if (event.reveal != null) cost += 12 + event.reveal.id.length();
             if (bytes + cost > MAX_BYTES) continue;
             bytes += cost;
             selected.addFirst(event);
         }
-        return selected.isEmpty() ? null : encode(selected, bytes);
+        return selected.isEmpty() ? null : new Batch(selected, bytes);
+    }
+
+    public static final class Batch {
+        private final ArrayDeque<Event> events;
+        private final int capacity;
+
+        private Batch(ArrayDeque<Event> events, int capacity) {
+            this.events = events;
+            this.capacity = capacity;
+        }
+
+        public boolean hasMotion(int actor, int from, int to) {
+            for (Event cue : events) {
+                if (motion(cue.kind) && cue.actor == actor && cue.from == from && cue.to == to) return true;
+            }
+            return false;
+        }
+
+        public byte[] encode() { return RoomEffects.encode(events, capacity); }
     }
 
     private static boolean onFloor(Authority.Member viewer) {
@@ -626,7 +839,7 @@ public final class RoomEffects {
         if (fov == null || fov.length != level.length()) return false;
         if (motion(kind)) return shown(from, fov) || shown(to, fov);
         if (!shown(from, fov) || !shown(to, fov)) return false;
-        if (kind != Kind.PROJECTILE
+        if (kind != Kind.PROJECTILE && kind != Kind.DROP
                 && kind != Kind.WAND_MISSILE && kind != Kind.WAND_BEAM && kind != Kind.LIGHTNING
                 && kind != Kind.TRAP_SHOT) return true;
         int width = level.width();
@@ -661,6 +874,12 @@ public final class RoomEffects {
                 out.writeFloat(e.second);
                 if (e.kind == Kind.SOUND) out.writeFloat(e.delay);
                 out.writeUTF(e.text);
+                if (e.reveal != null) {
+                    out.writeShort(e.reveal.image);
+                    out.writeInt(e.reveal.color);
+                    out.writeFloat(e.reveal.period);
+                    out.writeUTF(e.reveal.id);
+                }
             }
         } catch (IOException impossible) {
             throw new IllegalStateException(impossible);
@@ -686,7 +905,9 @@ public final class RoomEffects {
                 float first = in.readFloat(), second = in.readFloat();
                 float delay = kind == Kind.SOUND ? in.readFloat() : 0;
                 int textBytes = itemCue(kind) ? MAX_ITEM_ID : (kind == Kind.SOUND ? RoomAudio.MAX_ASSET_LENGTH : MAX_TEXT) * 3;
-                Event e = new Event(kind, actor, from, to, value, icon, first, second, readText(in, textBytes), delay);
+                String text = readText(in, textBytes);
+                ItemAppearance reveal = kind == Kind.PICKUP && (icon & PICKUP_REVEAL) != 0 ? readAppearance(in) : null;
+                Event e = new Event(kind, actor, from, to, value, icon, first, second, text, delay, reveal);
                 if (!valid(e, cells)) throw malformed();
                 if (kind == Kind.SOUND && !RoomAudio.valid(e.text, first, second, Float.intBitsToFloat(value), delay)) continue;
                 events.add(e);
@@ -694,6 +915,12 @@ public final class RoomEffects {
             if (in.read() != -1) throw malformed();
             return events;
         }
+    }
+
+    private static ItemAppearance readAppearance(DataInputStream in) throws IOException {
+        int image = in.readUnsignedShort(), color = in.readInt();
+        float period = in.readFloat();
+        return new ItemAppearance(image, readText(in, MAX_ITEM_ID), color, period);
     }
 
     private static String readText(DataInputStream in, int maxBytes) throws IOException {
@@ -706,13 +933,13 @@ public final class RoomEffects {
     private static boolean valid(Event e, int cells) {
         if (e.kind == Kind.SOUND) return e.actor == 0 && e.from == -1 && e.to == -1 && e.icon == 0
                 && RoomAudio.validWire(e.text, e.first, e.second, Float.intBitsToFloat(e.value), e.delay);
-        if (e.kind.ordinal() >= Kind.SURPRISE.ordinal()) {
+        if (visualCue(e.kind)) {
             return e.actor >= 0 && e.from == e.to && cell(e.from, cells) && e.text.isEmpty()
                     && RoomVisuals.valid(e.kind, e.actor, e.value, e.icon, e.first, e.second);
         }
         boolean log = e.kind == Kind.LOG || e.kind == Kind.LINE;
         boolean optionalActor = e.kind == Kind.PARTICLES || e.kind == Kind.LIGHTNING;
-        boolean cellOnly = e.kind == Kind.TRAP || e.kind == Kind.TRAP_SHOT;
+        boolean cellOnly = e.kind == Kind.TRAP || e.kind == Kind.TRAP_SHOT || e.kind == Kind.DROP || e.kind == Kind.ITEM_FALL;
         if (log ? e.actor != 0 || e.from != -1 || e.to != -1
                 : (cellOnly ? e.actor != 0 : optionalActor ? e.actor < 0 : e.actor <= 0)
                     || !cell(e.from, cells) || !cell(e.to, cells)) return false;
@@ -727,8 +954,19 @@ public final class RoomEffects {
                 && e.second == 0 && e.icon == 0 && e.value >= 0 && e.value <= MAX_HP;
         if (e.kind == Kind.HEALTH) return e.from == e.to && e.value >= 0 && e.value <= MAX_HP
                 && e.icon == 0 && e.first == 0 && e.second == 0;
-        if (e.kind == Kind.PROJECTILE) return e.from != e.to && validItemArt(e)
+        if (e.kind == Kind.PROJECTILE) return e.from != e.to && validItemArt(e.value, e.text)
                 && RoomProjectile.valid(e.icon, e.first, e.second, !e.text.isEmpty());
+        if (itemCue(e.kind)) {
+            if (!validItemArt(e.value, e.text) || !validItemGlow(e.first, e.second)) return false;
+            if (e.kind == Kind.DROP) return (e.icon & ~(DROP_GOLD | DROP_STACKED | DROP_HIDDEN)) == 0
+                    && ((e.icon & DROP_GOLD) == 0 || goldDropFrame(e.value) && e.text.isEmpty() && e.second == 0);
+            if (e.kind == Kind.ITEM_FALL) return e.from == e.to && (e.icon == 0 || e.icon == FALL_REMOVE_HEAP);
+            if (e.from != e.to || (e.icon & ~(PICKUP_JOURNAL | PICKUP_HEAP | PICKUP_REVEAL | PICKUP_HIDDEN)) != 0) return false;
+            if ((e.icon & (PICKUP_HEAP | PICKUP_JOURNAL)) == (PICKUP_HEAP | PICKUP_JOURNAL)) return false;
+            if (e.reveal == null) return (e.icon & (PICKUP_REVEAL | PICKUP_HIDDEN)) == 0;
+            return (e.icon & (PICKUP_HEAP | PICKUP_REVEAL)) == (PICKUP_HEAP | PICKUP_REVEAL)
+                    && validItemArt(e.reveal.image, e.reveal.id) && validItemGlow(e.reveal.color, e.reveal.period);
+        }
         if (e.kind == Kind.PARTICLES) {
             int style = e.value & 0xFFFFFF;
             int count = e.value >>> 24;
@@ -737,7 +975,6 @@ public final class RoomEffects {
                     && e.first >= 0 && e.first <= MAX_PARTICLE_INTERVAL && e.second >= 0 && e.second <= MAX_PARTICLE_INTERVAL;
         }
         if (e.first != 0 || e.second != 0) return false;
-        if (e.kind == Kind.PICKUP) return e.from == e.to && e.icon >= 0 && e.icon <= 1 && validItemArt(e);
         if (e.kind == Kind.TRAP) return e.from == e.to && e.icon == 0 && e.value >= 0 && e.value <= 1;
         if (e.kind == Kind.TRAP_SHOT) return e.value > 0 && e.icon >= 0 && e.icon < TrapShot.CODES.length;
         if (e.kind == Kind.LIGHTNING) {
@@ -753,7 +990,7 @@ public final class RoomEffects {
         if (e.kind == Kind.WAND_MISSILE) return e.from != e.to && e.icon == 0 && vanillaWandMissile(e.value);
         if (e.kind == Kind.WAND_BEAM) return e.from != e.to && e.icon == 0 && e.value >= 0 && e.value < BeamStyle.CODES.length;
         return e.value == 0 && e.icon == 0 && (e.kind != Kind.MOVE || e.from != e.to)
-                && (e.kind != Kind.FLASH && e.kind != Kind.DEATH && e.kind != Kind.READ && e.kind != Kind.IDENTIFY
+                && (e.kind != Kind.FLASH && !terminal(e.kind) && e.kind != Kind.READ && e.kind != Kind.IDENTIFY
                     || e.from == e.to);
     }
 

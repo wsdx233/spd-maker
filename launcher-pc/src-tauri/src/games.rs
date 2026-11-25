@@ -223,8 +223,15 @@ impl Games {
 
 pub fn push(repo: &Path, path: &Path, name: &str, address: &str, port: u16,
     key: Zeroizing<String>, consent: bool) -> Result<()> {
-    ensure!(consent, "Explicitly confirm sending this mod to the Android device");
-    ensure!(key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()), "Enter a 64-character hexadecimal push key");
+    ensure!(consent, "Explicitly confirm sending this mod to the selected device");
+    let categories = key.bytes().fold(0u8, |mask, byte| mask | match byte {
+        b'A'..=b'Z' => 1,
+        b'a'..=b'z' => 2,
+        b'0'..=b'9' => 4,
+        _ => 8,
+    });
+    ensure!(key.len() >= 16 && key.bytes().all(|b| (b' '..=b'~').contains(&b)) && categories.count_ones() >= 2,
+        "Use 16+ printable ASCII characters from at least two categories");
     ensure!(port != 0, "Port must be between 1 and 65535");
     let ip: IpAddr = address.parse().context("Enter a literal private LAN IP or 127.0.0.1 with adb forward")?;
     let allowed = match ip {
@@ -235,20 +242,21 @@ pub fn push(repo: &Path, path: &Path, name: &str, address: &str, port: u16,
     files::component(name)?;
     let item = mods::inventory(path)?.into_iter().find(|m| m.name == name && m.kind == Kind::Lua && m.enabled)
         .context("Select an installed, enabled Lua folder")?;
+    ensure!(files::resolved(&item.path)?.is_dir(), "Select an installed, enabled Lua folder");
     let snapshot = tempfile::tempdir()?;
-    for (relative, from, size) in files::tree(&item.path, 512, 8 * 1024 * 1024)? {
-        if !mods::lua_resource(&relative) { continue; }
-        let target = snapshot.path().join(files::portable_path(&relative)?);
-        fs::create_dir_all(target.parent().context("Invalid Lua resource path")?)?;
-        files::copy_limit(File::open(from)?, File::create_new(target)?, size)?;
-    }
+    mods::copy_package(&item.path, snapshot.path(), &item.name)?;
     mods::inspect(snapshot.path(), item.name, true, "android")?;
     // The Python helper reads this one child-private environment entry, never argv.
-    // Discard both streams to prevent accidental disclosure through tracebacks or diagnostics.
-    let status = Command::new(python()?).arg("-I").arg(tool(repo, "push_lua.py")?)
-        .arg(ip.to_string()).arg(snapshot.path()).arg("--port").arg(port.to_string())
-        .env("SPD_LUA_PUSH_KEY", key.as_str()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-        .status().context("Could not start the Lua push helper")?;
-    ensure!(status.success(), "Lua push failed. Check the target address, device listener, mod ID and push key.");
+    let result = Command::new(python()?).arg("-I").arg(tool(repo, "spd_debug.py")?)
+        .arg("--host").arg(ip.to_string()).arg("--port").arg(port.to_string()).arg("push").arg(snapshot.path())
+        .env("SPD_DEBUG_PASSWORD", key.as_str()).stdin(Stdio::null()).output()
+        .context("Could not start the Lua push helper")?;
+    if !result.status.success() {
+        let diagnostic = String::from_utf8_lossy(&result.stderr).replace(key.as_str(), "[redacted]");
+        let detail: String = diagnostic.lines().skip_while(|line| !line.starts_with("SPDDBG2:"))
+            .collect::<Vec<_>>().join("\n").chars().take(4096).collect();
+        ensure!(!detail.is_empty(), "Lua push failed. Check the target address and the remote debug listener.");
+        bail!("{detail}");
+    }
     Ok(())
 }

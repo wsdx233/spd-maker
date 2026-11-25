@@ -4,6 +4,7 @@ import com.shatteredpixel.shatteredpixeldungeon.Dungeon;
 import com.shatteredpixel.shatteredpixeldungeon.actors.Char;
 import com.shatteredpixel.shatteredpixeldungeon.scenes.GameScene;
 import com.shatteredpixel.shatteredpixeldungeon.sprites.CharSprite;
+import com.shatteredpixel.shatteredpixeldungeon.sprites.MobSprite;
 import com.shatteredpixel.shatteredpixeldungeon.ui.CharHealthIndicator;
 import com.watabou.noosa.MovieClip;
 import com.watabou.noosa.Visual;
@@ -12,6 +13,7 @@ import com.watabou.noosa.tweeners.Tweener;
 import com.watabou.utils.Callback;
 import com.watabou.utils.PointF;
 import dev.spdmaker.bridge.NativePlay;
+import dev.spdmaker.bridge.RoomDeathVisual;
 import dev.spdmaker.bridge.RoomEffects;
 import dev.spdmaker.bridge.RoomStepTweener;
 import org.spongepowered.asm.mixin.Mixin;
@@ -25,6 +27,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(value = CharSprite.class, remap = false)
 abstract class NativeSpriteEffectsMixin extends MovieClip implements RoomEffects.SpritePresentation {
     @Shadow protected PosTweener motion;
+    @Shadow protected boolean sleeping;
     @Shadow private Tweener jumpTweener;
     @Shadow private Callback jumpCallback;
     @Shadow public boolean isMoving;
@@ -45,6 +48,7 @@ abstract class NativeSpriteEffectsMixin extends MovieClip implements RoomEffects
     @Shadow public abstract void turnTo(int from, int to);
 
     @Unique private Animation spdBridge$roomAnimation;
+    @Unique private RoomDeathVisual spdBridge$deathVisual;
     @Unique private RoomEffects.Event spdBridge$motionCue;
     @Unique private Callback spdBridge$motionDone;
     @Unique private float spdBridge$motionRate;
@@ -84,15 +88,54 @@ abstract class NativeSpriteEffectsMixin extends MovieClip implements RoomEffects
     }
 
     @Override public float spdBridge$roomDeath(int cell) {
-        if (!NativePlay.active() || !spdBridge$validArt(die)) return 0;
+        if (!spdBridge$validArt(die) || !spdBridge$beginDeathVisual(cell)) return 0;
+        CharSprite sprite = (CharSprite) (Object) this;
+        boolean fade = sprite instanceof MobSprite;
+        if (fade) spdBridge$deathVisual = new RoomDeathVisual(sprite, die, cell);
+        else listener = null;
+        // Keep native animation identity for subclass rendering, but do not dispatch
+        // completion to the sprite (including subclass death/gameplay callbacks).
+        super.play(die, true);
+        float duration = die.frames.length * die.delay;
+        return fade ? duration + RoomDeathVisual.FADE_TIME : Math.min(2f, duration);
+    }
+
+    @Override public float spdBridge$roomFall(int cell) {
+        if (!spdBridge$beginDeathVisual(cell)) return 0;
+        spdBridge$deathVisual = new RoomDeathVisual((CharSprite) (Object) this, null, cell);
+        return RoomDeathVisual.FALL_TIME;
+    }
+
+    @Unique private boolean spdBridge$beginDeathVisual(int cell) {
+        if (!NativePlay.active() || parent == null || !alive || spdBridge$deathVisual != null) return false;
         place(cell);
         hideEmo();
         if (health != null) health.killAndErase();
         paused = false;
-        listener = null;
-        // Keep the native death identity so idle() and subclass update methods cannot restart this sprite.
-        super.play(die, true);
-        return Math.min(2f, die.frames.length * die.delay);
+        sleeping = false;
+        return true;
+    }
+
+    @Override public void spdBridge$roomClearDeath() {
+        RoomDeathVisual visual = spdBridge$deathVisual;
+        if (visual == null) return;
+        spdBridge$deathVisual = null;
+        visual.cancel();
+        if (visual.playsDeathAnimation() && curAnim == die) super.play(null, true);
+    }
+
+    @Inject(method = {"kill()V", "destroy()V"}, at = @At("HEAD"))
+    private void spdBridge$clearDeathOnRemoval(CallbackInfo ci) {
+        spdBridge$roomClearDeath();
+    }
+
+    @Inject(method = "update()V", at = @At("HEAD"))
+    private void spdBridge$updateDeathVisual(CallbackInfo ci) {
+        if (spdBridge$deathVisual != null) {
+            // Pending pre-death states must not fast-forward the animation or its fade.
+            paused = false;
+            sleeping = false;
+        }
     }
 
     @Override public void spdBridge$roomRelink(Char replacement, boolean keepPosition) {

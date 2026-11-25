@@ -7,4 +7,5 @@ dependencies {
     compileOnly project(':mod-lua')
     compileOnly project(':mod-multiplayer')
     compileOnly fabricLoader
+    compileOnly 'org.json:json:20170516'
 }

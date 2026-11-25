@@ -22,6 +22,7 @@ public final class PcBootstrap {
         String override = System.getProperty("spd.builtinDir");
         Path builtin = override != null ? Path.of(override) : Path.of(PcBootstrap.class.getProtectionDomain()
                 .getCodeSource().getLocation().toURI()).resolveSibling("../builtin").normalize();
+        System.setProperty("spd.builtinDir", builtin.toAbsolutePath().normalize().toString());
         Set<String> paths = new LinkedHashSet<>();
         try (DirectoryStream<Path> jars = Files.newDirectoryStream(builtin, "*.jar")) {
             for (Path jar : jars) if (Files.isRegularFile(jar)) paths.add(jar.toAbsolutePath().toString());

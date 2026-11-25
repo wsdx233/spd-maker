@@ -1,6 +1,7 @@
 package dev.spdmaker.android;
 
 import com.shatteredpixel.shatteredpixeldungeon.android.BuildConfig;
+import dev.spdmaker.api.runtime.ModDependencies;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -13,92 +14,146 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-/** Narrow, explicitly versioned class-file format. Import does not load or execute any classes. */
-final class Tier3Archive {
+/** Validates Tier 3 class-file archives without defining or executing mod code. */
+public final class Tier3Archive {
     static final String SUFFIX = ".mixin.jar";
     static final String MANIFEST = "spd.mixin.json";
-    static final int MAX_MODS = 4;
-    static final int MAX_BYTES = 8 * 1024 * 1024;
-    final String id;
+    static final int MAX_MODS = 64;
+    static final int MAX_BYTES = 128 * 1024 * 1024;
+    static final int MAX_ENTRIES = 4096;
+    public final String id;
+    /** Kernel compatibility constraint, not the mixed package version. */
+    public final String version;
     final String[] configs;
+    public final boolean multiplayerSafe;
+    public final boolean clientOnly;
+    public final String modVersion;
+    public final Map<String, String> dependencies;
 
-    private Tier3Archive(String id, String[] configs) { this.id = id; this.configs = configs; }
+    private Tier3Archive(String id, String version, String[] configs, boolean multiplayerSafe, boolean clientOnly,
+                         String modVersion, Map<String, String> dependencies) {
+        this.id = id;
+        this.version = version;
+        this.configs = configs;
+        this.multiplayerSafe = multiplayerSafe;
+        this.clientOnly = clientOnly;
+        this.modVersion = modVersion;
+        this.dependencies = java.util.Collections.unmodifiableMap(dependencies);
+    }
 
-    static Tier3Archive validate(File file) throws IOException {
-        if (!InstanceStore.regular(file) || file.length() > MAX_BYTES) throw new IOException("Expected a local Tier 3 JAR up to 8 MiB.");
-        Imports.rejectLinks(file);
+    // Both declarations opt into multiplayer; neither grants code trust.
+    static boolean safeForMultiplayer(Tier3Archive archive) {
+        return archive.multiplayerSafe || archive.clientOnly;
+    }
+
+    static boolean versionMatches(String declared, String current) {
+        if ("*".equals(declared)) return true;
+        if (declared.endsWith("*")) return current.startsWith(declared.substring(0, declared.length() - 1));
+        return current.equals(declared) || current.startsWith(declared + ".");
+    }
+
+    public static Tier3Archive validate(File file) throws IOException {
+        return inspect(file, true);
+    }
+
+    /** Only for sealed cache inputs whose digest matched a previously validated recipe. */
+    static Tier3Archive readVerified(File file) throws IOException { return inspect(file, false); }
+
+    private static Tier3Archive inspect(File file, boolean verifyEntryContents) throws IOException {
+        if (!InstanceStore.regular(file) || file.length() > MAX_BYTES) throw new IOException("Expected a local Tier 3 JAR up to 128 MiB.");
         try (ZipFile zip = new ZipFile(file)) {
+            List<ZipEntry> entries = Imports.index(zip, MAX_ENTRIES);
             JSONObject manifest = json(zip, MANIFEST);
-            keys(manifest, "format", "id", "version", "configs");
+            keys(manifest, "format", "id", "version", "configs", "depends", "multiplayer_safe", "client_only");
             String id = string(manifest, "id");
             if (!Integer.valueOf(1).equals(manifest.get("format")) || !InstanceStore.validMod(id)) {
                 throw new IOException("Invalid Tier 3 format or mod ID.");
             }
-            if (!BuildConfig.SPD_KERNEL_VERSION.equals(string(manifest, "version"))) {
-                throw new IOException("This Tier 3 mod must target kernel " + BuildConfig.SPD_KERNEL_VERSION + '.');
+            String version = string(manifest, "version");
+            if (!versionMatches(version, BuildConfig.SPD_KERNEL_VERSION)) {
+                throw new IOException("This Tier 3 mod does not support kernel " + BuildConfig.SPD_KERNEL_VERSION + '.');
+            }
+            boolean multiplayerSafe = booleanValue(manifest, "multiplayer_safe");
+            boolean clientOnly = booleanValue(manifest, "client_only");
+            Map<String, String> dependencies = new TreeMap<>(ModDependencies.read(manifest));
+            String modVersion = null;
+            if (zip.getEntry("spd.mod.json") != null) {
+                JSONObject mixed = json(zip, "spd.mod.json");
+                if (!id.equals(string(mixed, "id"))) throw new IOException("Mismatched IDs in mixed Tier 3 archive: " + id);
+                if (mixed.has("version")) modVersion = string(mixed, "version");
+                for (Map.Entry<String, String> dependency : ModDependencies.read(mixed).entrySet()) {
+                    String old = dependencies.putIfAbsent(dependency.getKey(), dependency.getValue());
+                    if (old != null && !old.equals(dependency.getValue())) {
+                        if ("*".equals(old)) dependencies.put(dependency.getKey(), dependency.getValue());
+                        else if (!"*".equals(dependency.getValue())) throw new IOException("Conflicting dependency: " + dependency.getKey());
+                    }
+                }
             }
             JSONArray list = manifest.getJSONArray("configs");
             if (list.length() == 0 || list.length() > 8) throw new IOException("Expected 1–8 Mixin configs.");
             String[] configs = new String[list.length()];
-            Set<String> allowed = new HashSet<>();
-            allowed.add(MANIFEST);
-            allowed.add("META-INF/MANIFEST.MF");
+            Set<String> configNames = new HashSet<>();
             Set<String> declared = new HashSet<>();
             for (int i = 0; i < list.length(); i++) {
                 Object name = list.get(i);
                 if (!(name instanceof String) || !((String) name).matches("[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}\\.mixins\\.json")
-                        || !allowed.add((String) name)) throw new IOException("Invalid or repeated Mixin config name.");
+                        || !configNames.add((String) name)) throw new IOException("Invalid or repeated Mixin config name.");
                 configs[i] = (String) name;
                 JSONObject config = json(zip, configs[i]);
                 keys(config, "required", "minVersion", "compatibilityLevel", "package", "mixins", "injectors", "priority", "mixinPriority");
                 String pkg = string(config, "package");
-                Object level = config.get("compatibilityLevel");
-                if (!Boolean.TRUE.equals(config.get("required")) || !"0.8.7".equals(config.get("minVersion"))
-                        || !("JAVA_8".equals(level) || "JAVA_11".equals(level))
+                String level = string(config, "compatibilityLevel");
+                String minimum = string(config, "minVersion");
+                if (!Boolean.TRUE.equals(config.get("required")) || !minimum.matches("(?:0\\.(?:[89]|[1-9][0-9]+)|[1-9][0-9]*\\.[0-9]+)(?:\\.[0-9]+){0,2}")
+                        || !level.matches("JAVA_(?:8|9|1[0-7])")
                         || !pkg.matches("[A-Za-z_$][A-Za-z0-9_$]*(?:\\.[A-Za-z_$][A-Za-z0-9_$]*)+")) {
-                    throw new IOException("Use a required Mixin 0.8.7 config with JAVA_8 or JAVA_11, and a named package.");
+                    throw new IOException("Use a required Mixin config with minVersion 0.8 or newer, JAVA_8–JAVA_17, and a named package.");
                 }
-                JSONObject injectors = config.getJSONObject("injectors");
-                keys(injectors, "defaultRequire");
-                Object require = injectors.get("defaultRequire");
-                if (!(require instanceof Integer) || (Integer) require < 1) throw new IOException("Mixin injectors must be required.");
+                if (config.has("injectors")) {
+                    JSONObject injectors = config.getJSONObject("injectors");
+                    keys(injectors, "defaultRequire");
+                    Object require = injectors.has("defaultRequire") ? injectors.get("defaultRequire") : 0;
+                    if (!(require instanceof Integer) || (Integer) require < 0) throw new IOException("Invalid Mixin injector defaultRequire.");
+                }
                 JSONArray mixins = config.getJSONArray("mixins");
                 if (mixins.length() == 0 || mixins.length() > 64) throw new IOException("Expected 1–64 Mixins per config.");
                 for (int m = 0; m < mixins.length(); m++) {
                     Object namePart = mixins.get(m);
-                    if (!(namePart instanceof String) || !((String) namePart).matches("[A-Za-z_$][A-Za-z0-9_$]*")
-                            || !declared.add(pkg.replace('.', '/') + "/" + namePart + ".class")) {
+                    if (!(namePart instanceof String) || !((String) namePart).matches("[A-Za-z_$][A-Za-z0-9_$]*(?:\\.[A-Za-z_$][A-Za-z0-9_$]*)*")
+                            || !declared.add(pkg.replace('.', '/') + "/" + ((String) namePart).replace('.', '/') + ".class")) {
                         throw new IOException("Bad or repeated Mixin class.");
                     }
                 }
             }
-            List<ZipEntry> entries = Imports.index(zip, 512);
             long remaining = MAX_BYTES;
-            byte[] buffer = new byte[16384];
+            byte[] buffer = verifyEntryContents ? new byte[16384] : null;
             for (ZipEntry entry : entries) {
                 if (entry.isDirectory()) continue;
                 String name = entry.getName();
+                if (name.matches("classes[0-9]*\\.dex")) throw new IOException("Tier 3 code must be supplied as class files: " + name);
                 long size = entry.getSize();
-                if (size < 0 || size > remaining || size > 2 * 1024 * 1024) throw new IOException("Expanded Tier 3 JAR exceeds its limits.");
+                if (size < 0 || size > remaining) throw new IOException("Expanded Tier 3 JAR exceeds 128 MiB.");
                 remaining -= size;
                 if (name.endsWith(".class")) {
                     if (!name.matches("[A-Za-z_$][A-Za-z0-9_$]*(?:/[A-Za-z_$][A-Za-z0-9_$]*)+\\.class")
                             || name.toLowerCase(Locale.ROOT).startsWith("meta-inf/")) throw new IOException("Invalid class path: " + name);
                     declared.remove(name);
-                } else if (!allowed.contains(name)) {
-                    throw new IOException("Unsupported Tier 3 payload: " + name);
                 }
-                try (InputStream in = zip.getInputStream(entry)) { Imports.checkStream(in, null, entry, buffer, null); }
+                if (verifyEntryContents) {
+                    try (InputStream in = zip.getInputStream(entry)) { Imports.checkStream(in, null, entry, buffer, null); }
+                }
             }
             if (!declared.isEmpty()) throw new IOException("Missing declared Mixin class: " + declared.iterator().next());
-            return new Tier3Archive(id, configs);
+            return new Tier3Archive(id, version, configs, multiplayerSafe, clientOnly, modVersion, dependencies);
         } catch (JSONException e) { throw new IOException("Invalid Tier 3 or Mixin JSON: " + e.getMessage(), e); }
     }
 
@@ -120,15 +175,20 @@ final class Tier3Archive {
     }
 
     static String approvedDigest(File root, Tier3Archive meta, File archive) throws IOException {
+        return approvedDigest(root, meta.id, archive);
+    }
+
+    static String approvedDigest(File root, String id, File archive) throws IOException {
+        if (!InstanceStore.validMod(id)) throw new IOException("Invalid Tier 3 mod ID: " + id);
         File receipts = InstanceStore.child(InstanceStore.child(root, "config"), ".tier3-trust");
-        File receipt = InstanceStore.child(receipts, meta.id);
+        File receipt = InstanceStore.child(receipts, id);
         String actual = digest(archive);
         if (InstanceStore.regular(receipt)) {
             try (InputStream in = new FileInputStream(receipt)) {
                 if (actual.equals(new String(Imports.read(in, 64), StandardCharsets.US_ASCII))) return actual;
             }
         }
-        throw new IOException("Tier 3 trust is missing or the JAR changed: " + meta.id + ". Remove it and explicitly trust a fresh import.");
+        throw new IOException("Tier 3 trust is missing or the JAR changed: " + id + ". Remove it and explicitly trust a fresh import.");
     }
 
     static void forget(File root, String id) throws IOException {
@@ -163,7 +223,7 @@ final class Tier3Archive {
         ZipEntry entry = zip.getEntry(name);
         if (entry == null || entry.isDirectory()) throw new IOException("Missing " + name);
         try (InputStream in = zip.getInputStream(entry)) {
-            return new JSONObject(new String(Imports.read(in, 16384), StandardCharsets.UTF_8));
+            return new JSONObject(new String(Imports.read(in, 65536), StandardCharsets.UTF_8));
         }
     }
 
@@ -171,6 +231,13 @@ final class Tier3Archive {
         Object value = json.get(key);
         if (!(value instanceof String)) throw new JSONException("Expected string: " + key);
         return (String) value;
+    }
+
+    private static boolean booleanValue(JSONObject json, String key) throws JSONException {
+        if (!json.has(key)) return false;
+        Object value = json.get(key);
+        if (!(value instanceof Boolean)) throw new JSONException("Expected boolean: " + key);
+        return (Boolean) value;
     }
 
     private static void keys(JSONObject json, String... allowed) throws IOException {

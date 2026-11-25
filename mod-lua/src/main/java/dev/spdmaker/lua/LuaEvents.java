@@ -46,6 +46,7 @@ final class LuaEvents {
             p.integer("to_depth", e.toDepth(), e::setToDepth); p.integer("to_branch", e.toBranch(), e::setToBranch);
         });
         define("scene_created", Events.SceneCreated.class, (p, e) -> p.set("scene_name", text(e.sceneName)));
+        define("frame_tick", Events.FrameTick.class, (p, e) -> LuaHud.fill(p.table, e.frame));
         define("actor_turn", Events.ActorTurn.class, (p, e) -> {
             p.set("kind", name(e.kind)); p.set("time", valueOf(e.time)); p.subject("actor", e.actor); p.set("content_id", text(e.contentId));
         });
@@ -123,12 +124,12 @@ final class LuaEvents {
         TYPES.put(name, new Type<>(name, event, mapping));
     }
 
-    static Subscription<?> subscription(Varargs args) throws LuaError {
+    static Subscription<?> subscription(LuaSandbox sandbox, Varargs args) throws LuaError {
         String name = LuaSandbox.utf8(args.first(), 64, "event name");
         Type<?> type = TYPES.get(name);
         if (type == null) throw new LuaError("unknown event: " + name);
         int priority = args.arg(3).isNil() ? 0 : LuaHandles.integer(args.arg(3), "event priority");
-        return new Subscription<>(type, LuaHandles.function(args.arg(2)), priority);
+        return new Subscription<>(type, sandbox.callable(args.arg(2), "expected a Lua function or callable value"), priority);
     }
 
     private interface Mapping<E extends Events.Event> { void fill(Payload payload, E event); }
@@ -234,7 +235,7 @@ final class LuaEvents {
                     values[0] = NIL;
                 }
                 for (int i = 0; i < args.length; i++) values[i + offset] = contentValue(scope, args[i]);
-                return sandbox.run(callback, varargsOf(values), LuaSandbox.CALLBACK_INSTRUCTIONS).first();
+                return sandbox.run(callback, varargsOf(values), LuaSandbox.CALLBACK_TIMEOUT_MS).first();
             } catch (LuaError | RuntimeException e) {
                 LuaMods.report(modId + " " + label, e);
                 return NIL;
@@ -257,7 +258,7 @@ final class LuaEvents {
             throw new IllegalArgumentException("Unsupported Lua callback argument: " + value.getClass().getSimpleName());
         }
 
-        void chargeWork(int instructions) throws LuaError { sandbox.chargeWork(instructions); }
+        LuaFunction callable(LuaValue value, String problem) throws LuaError { return sandbox.callable(value, problem); }
         void setMetatable(LuaTable table, LuaTable meta) { sandbox.setMetatable(table, meta); }
 
         private <E extends Events.Event> void event(Subscription<E> listener, E event) {
@@ -271,7 +272,7 @@ final class LuaEvents {
                 LuaTable context = scope.context(ctx, world, p.actor);
                 p.set("world", context.rawget("world"));
                 p.set("ctx", context);
-                sandbox.run(listener.function, varargsOf(p.table, context), LuaSandbox.CALLBACK_INSTRUCTIONS);
+                sandbox.run(listener.function, varargsOf(p.table, context), LuaSandbox.CALLBACK_TIMEOUT_MS);
                 p.commit(event);
             } catch (LuaError | RuntimeException e) {
                 LuaMods.report(modId + " event " + listener.type.name, e);
@@ -282,7 +283,7 @@ final class LuaEvents {
             if (retired) return;
             try (LuaHandles scope = new LuaHandles(modId, this)) {
                 scope.setWorld(world);
-                sandbox.run(callback, varargsOf(argument.apply(scope), scope.context(null, world, null)), LuaSandbox.CALLBACK_INSTRUCTIONS);
+                sandbox.run(callback, varargsOf(argument.apply(scope), scope.context(null, world, null)), LuaSandbox.CALLBACK_TIMEOUT_MS);
             } catch (LuaError | RuntimeException e) {
                 LuaMods.report(modId + " selection", e);
             }
@@ -292,7 +293,7 @@ final class LuaEvents {
             if (retired) return false;
             try (LuaHandles scope = new LuaHandles(modId, this)) {
                 scope.setWorld(world);
-                Varargs result = sandbox.run(callback, varargsOf(scope.item(item), scope.context(null, world, null)), LuaSandbox.CALLBACK_INSTRUCTIONS);
+                Varargs result = sandbox.run(callback, varargsOf(scope.item(item), scope.context(null, world, null)), LuaSandbox.CALLBACK_TIMEOUT_MS);
                 return LuaHandles.bool(result.first(), "selection filter result");
             } catch (LuaError | RuntimeException e) {
                 LuaMods.report(modId + " selection filter", e);

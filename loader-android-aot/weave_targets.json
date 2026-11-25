@@ -78,6 +78,7 @@
       "com/shatteredpixel/shatteredpixeldungeon/items/BrokenSeal",
       "com/shatteredpixel/shatteredpixeldungeon/items/EquipableItem",
       "com/shatteredpixel/shatteredpixeldungeon/items/Generator",
+      "com/shatteredpixel/shatteredpixeldungeon/items/Heap",
       "com/shatteredpixel/shatteredpixeldungeon/items/Item",
       "com/shatteredpixel/shatteredpixeldungeon/items/KingsCrown",
       "com/shatteredpixel/shatteredpixeldungeon/items/Recipe",
@@ -316,6 +317,7 @@
   },
   "SPD-classes": {
     "mixin": [
+      "com/watabou/glwrap/Vertexbuffer",
       "com/watabou/gltextures/TextureCache",
       "com/watabou/noosa/Camera",
       "com/watabou/noosa/Game",

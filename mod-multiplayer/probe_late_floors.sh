@@ -19,6 +19,7 @@ mkdir -p "$classes" "$work/instance/mods"
     "$root/mod-multiplayer/RoomVisualProbe.java" "$root/mod-multiplayer/LateFloorProbe.java" \
     "$root/mod-multiplayer/RoomMotionProbe.java" "$root/mod-multiplayer/NativeMotionProbe.java" \
     "$root/mod-multiplayer/HostClickProbe.java" "$root/mod-multiplayer/HostFrameProbe.java" \
+    "$root/mod-multiplayer/DeathVisualProbe.java" \
     "$root/mod-multiplayer/HeroBuffVisualProbe.java" "$root/mod-multiplayer/RoomItemArtProbe.java" \
     "$root/mod-multiplayer/RoomSentryProbe.java" "$root/mod-multiplayer/NativeSentryProbe.java"
 cat > "$classes/fabric.mod.json" <<'JSON'

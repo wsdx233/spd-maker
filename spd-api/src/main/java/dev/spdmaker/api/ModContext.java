@@ -69,6 +69,7 @@ public final class ModContext {
     final Map<String, String> overlays = new LinkedHashMap<>();
     final List<Vfs.MessageFile> messageFiles = new ArrayList<>();
     final List<EventBus.Subscription<?>> listeners = new ArrayList<>();
+    final Map<String, HudOverlay> hudOverlays = new LinkedHashMap<>();
     HeroArchetype heroArchetype;
     final Map<String, HeroSpec> heroes = new LinkedHashMap<>();
     final Map<String, TalentSpec> talents = new LinkedHashMap<>();
@@ -97,9 +98,17 @@ public final class ModContext {
         return modId + ':' + localId;
     }
 
+    /** The mod's package resources, available during registration and from its callbacks. */
+    public ResourceSource resources() { return source; }
+
     public TitleMenuEdit titleMenu() {
         checkOpen();
         return titleMenu;
+    }
+
+    /** Registers a client-only overlay in this mod's namespace. */
+    public void hudOverlay(String localId, HudOverlay overlay) {
+        declare(hudOverlays, localId, overlay);
     }
 
     /** Registers a weapon with a mod-local PNG (one sprite, not a sprite sheet). */
@@ -468,7 +477,6 @@ public final class ModContext {
         }
     }
 
-    /** Replaces an exact vanilla asset path with a file from this mod. */
     public void overlay(String vanillaPath, String modPath) {
         checkOpen();
         Vfs.validateOverlay(vanillaPath, modPath);

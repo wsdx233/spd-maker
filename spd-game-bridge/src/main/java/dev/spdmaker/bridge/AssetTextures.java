@@ -18,6 +18,7 @@ import java.util.Map;
 public final class AssetTextures {
     // Only accessed while synchronized on TextureCache.class, just like TextureCache.all.
     private static Map<Object, SmartTexture> live;
+    private static final java.util.Set<String> modKeys = new java.util.HashSet<>();
 
     private AssetTextures() { }
 
@@ -27,6 +28,7 @@ public final class AssetTextures {
         Pixmap result = decode(resource);
         synchronized (TextureCache.class) {
             live = cache;
+            modKeys.add(path);
         }
         return result;
     }
@@ -36,6 +38,26 @@ public final class AssetTextures {
         Application app = Gdx.app;
         if (app == null) throw new IllegalStateException("No GDX application");
         app.postRunnable(AssetTextures::refreshLive);
+    }
+
+    /** Called after the old menu was destroyed; the new scene will rebuild UVs. */
+    static void invalidateModTextures() {
+        synchronized (TextureCache.class) {
+            if (live == null) return;
+            java.util.Iterator<Object> keys = live.keySet().iterator();
+            java.util.List<Object> invalidate = new java.util.ArrayList<>();
+            while (keys.hasNext()) {
+                Object key = keys.next();
+                if (!(key instanceof String)) continue;
+                try {
+                    if (modKeys.contains(key) || png((String) key) != null) invalidate.add(key);
+                } catch (IOException missing) {
+                    if (((String) key).indexOf(':') >= 0) invalidate.add(key);
+                }
+            }
+            invalidate.forEach(TextureCache::remove);
+            modKeys.clear();
+        }
     }
 
     static void refreshLive() {

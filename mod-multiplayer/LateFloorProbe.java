@@ -15,6 +15,7 @@ import com.shatteredpixel.shatteredpixeldungeon.SPDSettings;
 import com.shatteredpixel.shatteredpixeldungeon.Statistics;
 import com.shatteredpixel.shatteredpixeldungeon.actors.Actor;
 import com.shatteredpixel.shatteredpixeldungeon.actors.Char;
+import com.shatteredpixel.shatteredpixeldungeon.actors.blobs.Blob;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.AscensionChallenge;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Buff;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Combo;
@@ -24,6 +25,7 @@ import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.MagicalSleep;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Paralysis;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Poison;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Preparation;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Stamina;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Hero;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.HeroSubClass;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Talent;
@@ -223,6 +225,8 @@ public final class LateFloorProbe implements ModInitializer {
                             new Expedition(Wire.Mode.SPLIT, soloIntact).runHostCadence();
                             dev.spdmaker.mp.client.HostClickProbe.run();
                             RoomMotionProbe.run();
+                            dev.spdmaker.mp.client.DeathVisualProbe.run();
+                            RoomItemArtProbe.run();
                             HeroBuffVisualProbe.run();
                             checkMirrorBag();
                             result.complete(null);
@@ -231,7 +235,8 @@ public final class LateFloorProbe implements ModInitializer {
                         checkAuthorityOwnership(soloIntact);
                         if (!Boolean.getBoolean("spd.probe.meleeOnly")) {
                             new Expedition(Wire.Mode.SPLIT, soloIntact).runRevival();
-                            new Expedition(Wire.Mode.GROUP, soloIntact).runDefeatLifecycle();
+                            new Expedition(Wire.Mode.GROUP, soloIntact).runDefeatLifecycle(false);
+                            new Expedition(Wire.Mode.GROUP, soloIntact).runDefeatLifecycle(true);
                             if (Boolean.getBoolean("spd.probe.revivalOnly")) {
                                 result.complete(null);
                                 return;
@@ -248,6 +253,7 @@ public final class LateFloorProbe implements ModInitializer {
                         RoomVisualProbe.run();
                         RoomMotionProbe.run();
                         dev.spdmaker.mp.client.HostClickProbe.run();
+                        dev.spdmaker.mp.client.DeathVisualProbe.run();
                         HeroBuffVisualProbe.run();
                         RoomItemArtProbe.run();
                         RoomSentryProbe.run();
@@ -287,6 +293,42 @@ public final class LateFloorProbe implements ModInitializer {
         } catch (Throwable failure) {
             failure.printStackTrace();
             System.exit(1);
+        }
+    }
+
+    /** Plain, visible corridor and constant 1.5x speed for the real local transport and tweener probe. */
+    public static int[] prepareFastStride(RoomServer server, int seat) throws Exception {
+        DungeonWorld world = (DungeonWorld) field(RoomServer.class, "world").get(server);
+        Authority authority = (Authority) field(DungeonWorld.class, "authority").get(world);
+        LevelWorldContext floor = world.currentFloor(seat);
+        DungeonWorld.Player player = floor.members.get(0);
+        try (Authority.Scope entered = authority.enter();
+             Authority.Scope mounted = floor.mount(authority, (Authority.ActorAccess) player.hero, true);
+             Authority.Scope routed = authority.route(player)) {
+            Level level = floor.level;
+            for (Mob mob : List.copyOf(level.mobs)) Actor.remove(mob);
+            level.mobs.clear();
+            level.heaps.clear();
+            level.plants.clear();
+            level.traps.clear();
+            for (Blob blob : level.blobs.values()) Actor.remove(blob);
+            level.blobs.clear();
+            Actor spawner = (Actor) field(Level.class, "respawner").get(level);
+            if (spawner != null) Actor.remove(spawner);
+            check(level.width() >= 12 && level.height() >= 7, "fast stride fixture does not fit");
+            int start = 2 + 4 * level.width(), end = start + 7;
+            for (int cell = start - 1; cell <= end + 1; cell++) {
+                Level.set(cell - level.width(), Terrain.WALL);
+                Level.set(cell, Terrain.EMPTY);
+                Level.set(cell + level.width(), Terrain.WALL);
+            }
+            level.buildFlagMaps();
+            player.hero.pos = start;
+            player.hero.viewDistance = level.viewDistance = 8;
+            Buff.affect(player.hero, Stamina.class, 100f);
+            world.refreshVision(floor);
+            check(player.fov()[end], "fast stride fixture destination is not visible");
+            return new int[]{start, end};
         }
     }
 
@@ -651,7 +693,7 @@ public final class LateFloorProbe implements ModInitializer {
                     Dungeon.level.heaps.put(chest.pos, chest);
                     return null;
                 });
-                WorldMirror snapshot = world.mirror(HERO);
+                Wire.Mirror snapshot = world.mirror(HERO).delta(null, 1, 0).packet();
                 JSONObject self = mirrorSection(snapshot, MirrorSections.HERO);
                 byte[] grid = mirrorBytes(snapshot, MirrorGrid.SEGMENT);
                 MirrorGrid.validate(grid);
@@ -671,7 +713,7 @@ public final class LateFloorProbe implements ModInitializer {
                 Class<?> frameType = Class.forName("dev.spdmaker.mp.client.MirrorState");
                 var apply = frameType.getDeclaredMethod("apply", frameType, Wire.Mirror.class);
                 apply.setAccessible(true);
-                Object frame = apply.invoke(null, null, snapshot.packet(null, 1, 0));
+                Object frame = apply.invoke(null, null, snapshot);
                 Class<?> mirrorType = Class.forName("dev.spdmaker.mp.client.NativeMirror");
                 var constructor = mirrorType.getDeclaredConstructor();
                 constructor.setAccessible(true);
@@ -740,13 +782,13 @@ public final class LateFloorProbe implements ModInitializer {
                     world.refreshVision(floor());
                     return neighbors;
                 });
-                WorldMirror snapshot = world.mirror(HERO);
+                Wire.Mirror snapshot = world.mirror(HERO).delta(null, 1, 0).packet();
                 JSONObject map = mirrorSection(snapshot, MirrorSections.MAP);
                 check("room_probe:blade.png".equals(map.getString(MirrorMapArt.TILES)), "tiles reference lost");
                 var frameType = Class.forName("dev.spdmaker.mp.client.MirrorState");
                 var apply = frameType.getDeclaredMethod("apply", frameType, Wire.Mirror.class);
                 apply.setAccessible(true);
-                Object frame = apply.invoke(null, null, snapshot.packet(null, 1, 0));
+                Object frame = apply.invoke(null, null, snapshot);
                 var mirrorType = Class.forName("dev.spdmaker.mp.client.NativeMirror");
                 var constructor = mirrorType.getDeclaredConstructor();
                 constructor.setAccessible(true);
@@ -773,7 +815,7 @@ public final class LateFloorProbe implements ModInitializer {
         }
 
         void runAssassin() throws Exception {
-            WorldMirror stealthed, refreshed, revealed;
+            Wire.Mirror stealthed, refreshed, strike;
             try (DungeonWorld room = new DungeonWorld(List.of(new DungeonWorld.Seat(HERO, "Assassin", 2)), SEED, mode)) {
                 world = room;
                 authority = (Authority) field(DungeonWorld.class, "authority").get(world);
@@ -783,13 +825,15 @@ public final class LateFloorProbe implements ModInitializer {
                 check(cloak != null && cloak.isEquipped(hero), "Rogue fixture needs the equipped cloak");
                 snapshot();
                 send(action(Wire.Command.ITEM_ACTION, player().ids.get(cloak), CloakOfShadows.AC_STEALTH));
-                stealthed = world.mirror(HERO);
+                WorldMirror stealthState = world.mirror(HERO);
+                stealthed = stealthState.delta(null, 1, 0).packet();
                 int preparation = mirrorSection(stealthed, MirrorSections.HERO).getInt("actionBuff");
                 check(hero.invisible == 1 && preparation > 0 && hero.buff(Preparation.class) != null,
                         "cloak failed to activate Preparation on the authority");
 
                 hero.HP--; // A hero-only update reuses an identical cloak record.
-                refreshed = world.mirror(HERO);
+                WorldMirror refreshedState = world.mirror(HERO);
+                refreshed = refreshedState.delta(stealthState, 2, 1).packet();
                 Rat target = new Rat();
                 target.pos = -1;
                 target.HP = target.HT = 100;
@@ -822,8 +866,7 @@ public final class LateFloorProbe implements ModInitializer {
                 send(response(prompt, target.pos + 1));
                 check(hero.pos != origin && target.HP < target.HT && hero.invisible == 0 && hero.buff(Preparation.class) == null,
                         "prepared strike failed to blink, attack, or consume stealth");
-                revealed = world.mirror(HERO);
-                Wire.Mirror strike = revealed.packet(refreshed, 2, 1);
+                strike = world.mirror(HERO).delta(refreshedState, 3, 2).packet();
                 boolean wound = false;
                 for (Wire.MirrorSegment section : strike.segments) {
                     if (section.id != RoomEffects.SEGMENT) continue;
@@ -847,18 +890,18 @@ public final class LateFloorProbe implements ModInitializer {
             Authority isolated = Authority.acquire(List.of());
             try (Authority.Scope scope = isolated.enter()) {
                 Object mirror = constructor.newInstance();
-                Object first = apply.invoke(null, null, stealthed.packet(null, 1, 0));
+                Object first = apply.invoke(null, null, stealthed);
                 install.invoke(mirror, first);
                 check(Dungeon.hero.invisible == 1 && ActionIndicator.action == Dungeon.hero.buff(Preparation.class)
                                 && ActionIndicator.action != null && Dungeon.hero.buff(CloakOfShadows.cloakStealth.class) != null,
                         "active cloak or offered Preparation did not restore on the mirror");
 
-                Object second = apply.invoke(null, first, refreshed.packet(stealthed, 2, 1));
+                Object second = apply.invoke(null, first, refreshed);
                 refresh.invoke(mirror, second);
                 check(Dungeon.hero.invisible == 1 && Dungeon.hero.buff(CloakOfShadows.cloakStealth.class) != null,
                         "hero refresh lost or stacked cloak invisibility");
 
-                Object third = apply.invoke(null, second, revealed.packet(refreshed, 3, 2));
+                Object third = apply.invoke(null, second, strike);
                 refresh.invoke(mirror, third);
                 check(Dungeon.hero.invisible == 0 && ActionIndicator.action == null
                                 && Dungeon.hero.buff(CloakOfShadows.cloakStealth.class) == null,
@@ -940,7 +983,7 @@ public final class LateFloorProbe implements ModInitializer {
                 field(Game.class, "requestedReset").setBoolean(Game.instance, false);
                 Camera.main = new Camera(0, 0, 320, 240, 1f);
                 Object mirror = constructor.newInstance();
-                Object first = apply.invoke(null, null, intact.packet(null, 1, 0));
+                Object first = apply.invoke(null, null, intact.delta(null, 1, 0).packet());
                 install.invoke(mirror, first);
                 Char oldSpire = (Char) actor.invoke(mirror, ids[0]);
                 NativePlay.ActorProjection view = NativePlay.actorProjection();
@@ -956,20 +999,20 @@ public final class LateFloorProbe implements ModInitializer {
                 Field animation = field(MovieClip.class, "curAnim");
                 float fullFrame = ((MovieClip.Animation) animation.get(spireArt)).frames[0].left;
                 oldSpire.HP = spire.HP; // HP playback can precede installation of the delta.
-                Object second = apply.invoke(null, first, changed.packet(intact, 2, 1));
+                Object second = apply.invoke(null, first, changed.delta(intact, 2, 1).packet());
                 update.invoke(mirror, second, scene);
                 check(oldSpire.sprite == null && ((Char) actor.invoke(mirror, ids[0])).sprite == spireArt
                                 && ((MovieClip.Animation) animation.get(spireArt)).frames[0].left > fullFrame,
                         "spire health delta replaced the sprite or left it showing the undamaged frame");
                 check(((Char) actor.invoke(mirror, ids[1])).sprite == guardianArt && !guardianArt.looping(),
                         "recovering guardian did not crumple on its existing sprite");
-                Object third = apply.invoke(null, second, healed.packet(changed, 3, 2));
+                Object third = apply.invoke(null, second, healed.delta(changed, 3, 2).packet());
                 update.invoke(mirror, third, scene);
                 check(((Char) actor.invoke(mirror, ids[1])).sprite == guardianArt && guardianArt.looping(),
                         "healed guardian failed to stand up on its existing sprite");
                 Char moving = (Char) actor.invoke(mirror, ids[1]);
                 int from = moving.pos;
-                Object fourth = apply.invoke(null, third, walked.packet(healed, 4, 3));
+                Object fourth = apply.invoke(null, third, walked.delta(healed, 4, 3).packet());
                 update.invoke(mirror, fourth, scene);
                 check(NativePlay.actorProjection() == view && Actor.findById(ids[1]) == moving
                                 && moving.sprite == guardianArt && moving.pos == spire.pos
@@ -979,7 +1022,7 @@ public final class LateFloorProbe implements ModInitializer {
                 check(Actor.findChar(from) == null && Actor.findChar(spire.pos) == Actor.findById(Math.min(ids[0], ids[1]))
                                 && NativePlay.projectedActorId(oldSpire) == 0,
                         "reused projection kept a stale cell or pre-restore actor identity");
-                Object fifth = apply.invoke(null, fourth, departed.packet(walked, 5, 4));
+                Object fifth = apply.invoke(null, fourth, departed.delta(walked, 5, 4).packet());
                 update.invoke(mirror, fifth, scene);
                 check(NativePlay.actorProjection() == view && Actor.findById(ids[1]) == null
                                 && NativePlay.projectedActorId(moving) == 0 && !Actor.chars().contains(moving)
@@ -1290,7 +1333,8 @@ public final class LateFloorProbe implements ModInitializer {
                     return null;
                 });
                 snapshot();
-                check(mirrorSection(world.mirror(HERO), MirrorSections.JOURNAL).getBoolean("ghostQuestCompleted"),
+                Wire.Mirror mirror = world.mirror(HERO).delta(null, 1, 0).packet();
+                check(mirrorSection(mirror, MirrorSections.JOURNAL).getBoolean("ghostQuestCompleted"),
                         "own mirror did not unlock the rose");
                 int roseId = player().ids.get(rose), bladeId = player().ids.get(blade), armorId = player().ids.get(armor);
                 send(action(Wire.Command.ITEM_ACTION, roseId, DriedRose.AC_OUTFIT));
@@ -1849,7 +1893,8 @@ public final class LateFloorProbe implements ModInitializer {
         }
 
         private boolean mirroredMob(int id) throws Exception {
-            JSONArray mobs = mirrorSection(world.mirror(HERO), MirrorSections.ENTITIES).getJSONArray("mobs");
+            Wire.Mirror mirror = world.mirror(HERO).delta(null, 1, 0).packet();
+            JSONArray mobs = mirrorSection(mirror, MirrorSections.ENTITIES).getJSONArray("mobs");
             for (int i = 0; i < mobs.length(); i++) {
                 if (mobs.getJSONObject(i).getInt("id") == id) return true;
             }
@@ -1979,38 +2024,59 @@ public final class LateFloorProbe implements ModInitializer {
             System.out.println("PASS party revival: no remote REVIVE, native approach, damage/knockback interruption, ten turns");
         }
 
-        void runDefeatLifecycle() throws Exception {
-            try (RoomServer server = RoomServer.listen(new InetSocketAddress("127.0.0.1", 0), false, Game.version, SEED, mode)) {
+        void runDefeatLifecycle(boolean fixedSeed) throws Exception {
+            InetSocketAddress bind = new InetSocketAddress("127.0.0.1", 0);
+            try (RoomServer server = fixedSeed ? RoomServer.listen(bind, false, Game.version, SEED, mode)
+                    : RoomServer.listen(bind, false, Game.version, mode)) {
                 CadencePeer host = new CadencePeer(server, "Host");
                 CadencePeer guest = new CadencePeer(server, "Guest");
-                server.tick();
+                admitCadencePeers(server, host, guest);
                 host.submit(new Wire.Start());
-                server.tick();
+                cadenceTick(server);
+                long initialSeed = currentRunSeed(server);
+                check(!fixedSeed || initialSeed == SEED, "the first run ignored the configured seed");
                 wipe(server, host);
                 int run = host.state.run;
                 check(guest.state.phase == Wire.Phase.DEFEATED && host.snapshot.round == 0,
                         "defeat did not stop the run for both players");
                 guest.allowError = true;
                 guest.submit(new Wire.DefeatChoice(run, Wire.DefeatAction.RETURN_TO_LOBBY));
-                server.tick();
+                cadenceTick(server);
                 check(guest.error != null && host.state.phase == Wire.Phase.DEFEATED, "a guest reset the expedition");
 
                 host.submit(new Wire.DefeatChoice(run, Wire.DefeatAction.RESTART));
-                server.tick();
+                cadenceTick(server);
                 check(host.state.phase == Wire.Phase.PLAYING && guest.state.phase == Wire.Phase.PLAYING
                         && host.state.run == run + 1 && host.snapshot.depth == 1 && host.snapshot.round > 0
                         && host.snapshot.members.stream().allMatch(member -> member.hp > 0), "restart kept stale run state");
+                long restartSeed = currentRunSeed(server);
+                check((restartSeed == initialSeed) == fixedSeed, "restart did not honor the room's seed policy");
                 wipe(server, host);
                 host.submit(new Wire.DefeatChoice(run, Wire.DefeatAction.RETURN_TO_LOBBY));
-                server.tick();
+                cadenceTick(server);
                 check(host.state.phase == Wire.Phase.DEFEATED, "an earlier run's decision reset the current run");
                 host.submit(new Wire.DefeatChoice(run + 1, Wire.DefeatAction.RETURN_TO_LOBBY));
-                server.tick();
+                cadenceTick(server);
                 check(host.state.phase == Wire.Phase.LOBBY && guest.state.phase == Wire.Phase.LOBBY
                         && guest.snapshot.members.size() == 2 && host.snapshot.depth == 0, "return lost the room roster");
+
+                host.submit(new Wire.Start());
+                cadenceTick(server);
+                check(host.state.phase == Wire.Phase.PLAYING && guest.state.phase == Wire.Phase.PLAYING
+                        && host.state.run == run + 2, "lobby did not start another expedition");
+                check((currentRunSeed(server) == restartSeed) == fixedSeed, "start from lobby did not honor the room's seed policy");
             }
             foregroundIntact.run();
-            System.out.println("PASS party defeat: guest rejected, fresh restart, stale choice ignored, same lobby");
+            System.out.println("PASS party defeat: guest rejected, stale choice ignored, same lobby; "
+                    + (fixedSeed ? "explicit seed preserved" : "new seed on restart and start from lobby"));
+        }
+
+        private static long currentRunSeed(RoomServer server) throws Exception {
+            DungeonWorld active = (DungeonWorld) field(RoomServer.class, "world").get(server);
+            Authority room = (Authority) field(DungeonWorld.class, "authority").get(active);
+            try (Authority.Scope entered = room.enter()) {
+                return Dungeon.seed;
+            }
         }
 
         private void wipe(RoomServer server, CadencePeer host) throws Exception {
@@ -2027,24 +2093,26 @@ public final class LateFloorProbe implements ModInitializer {
             });
             for (int i = 0; i < 5 && host.state.phase == Wire.Phase.PLAYING; i++) {
                 host.act(Wire.Command.WAIT, 0);
-                server.tick();
+                cadenceTick(server);
             }
             check(host.state.phase == Wire.Phase.DEFEATED, "poison killed the last survivor without defeat");
         }
 
-        // Time real server ticks (including mirror encoding), not the headless setup or rendering.
+        // This headless fixture waits for remote delivery, so elapsed time includes the publication lane.
         void runHostCadence() throws Exception {
             long ms = TimeUnit.MILLISECONDS.toNanos(1), dueAt = 1000 * ms;
-            check(DungeonWorld.nextStepDeadline(dueAt + 8 * ms, dueAt, true) == dueAt + 100 * ms,
+            check(DungeonWorld.nextStepDeadline(dueAt + 8 * ms, dueAt, true, 1f) == dueAt + 100 * ms,
                     "minor render jitter drifted the next walking beat");
-            check(DungeonWorld.nextStepDeadline(dueAt + 500 * ms, dueAt, true) == dueAt + 600 * ms
-                            && DungeonWorld.nextStepDeadline(dueAt + 8 * ms, dueAt, false) == dueAt + 108 * ms,
+            check(DungeonWorld.nextStepDeadline(dueAt + 500 * ms, dueAt, true, 1f) == dueAt + 600 * ms
+                            && DungeonWorld.nextStepDeadline(dueAt + 8 * ms, dueAt, false, 2f) == dueAt + 108 * ms,
                     "suspension or non-walking action accumulated catch-up debt");
+            check(DungeonWorld.nextStepDeadline(dueAt, 0, true, 2f) == dueAt + 50 * ms,
+                    "wall-clock walking did not scale with motion speed");
             try (RoomServer server = RoomServer.listen(new InetSocketAddress("127.0.0.1", 0), false, Game.version, SEED, mode)) {
                 CadencePeer host = new CadencePeer(server, "Walker");
-                server.tick();
+                admitCadencePeers(server, host);
                 host.submit(new Wire.Start());
-                server.tick();
+                cadenceTick(server);
                 world = (DungeonWorld) field(RoomServer.class, "world").get(server);
                 authority = (Authority) field(DungeonWorld.class, "authority").get(world);
                 Level level = floor().level;
@@ -2104,7 +2172,7 @@ public final class LateFloorProbe implements ModInitializer {
                     return null;
                 });
                 host.act(Wire.Command.NATIVE_CELL, start + 1);
-                server.tick();
+                cadenceTick(server);
                 check(host.snapshot.inventory.size() >= 20 && host.snapshot.visible[pickup] == 0,
                         "expected a loaded backpack and a blocked view");
                 System.out.printf("Loaded fixture: %d carried entries, %d stationary traps/piles%n",
@@ -2112,10 +2180,10 @@ public final class LateFloorProbe implements ModInitializer {
                 Field stepDeadline = field(field(DungeonWorld.Player.class, "automatic").getType(), "nextStepAt");
                 Method publish = RoomServer.class.getDeclaredMethod("publish", long.class);
                 publish.setAccessible(true);
-                long[] finalStride = new long[2];
-                HostFrameProbe.run(world.mirror(HERO).packet(null, host.mirror.revision, 0), step -> {
+                long[] finalStride = new long[1];
+                HostFrameProbe.run(world.mirror(HERO).delta(null, host.mirror.revision, 0).packet(), step -> {
                     if (step < 0) {
-                        if (player().automatic == null) server.tick(); // Automatic continuations below use an explicit clock.
+                        if (player().automatic == null) cadenceTick(server); // Continuations below use an explicit clock.
                         return null;
                     }
                     Wire.Mirror prior = host.mirror;
@@ -2123,17 +2191,17 @@ public final class LateFloorProbe implements ModInitializer {
                         check(player().automatic != null, "distant pickup lost its continuation");
                         long deadline = stepDeadline.getLong(player().automatic);
                         if (step == HostFrameProbe.PICKUP) {
-                            check(deadline - finalStride[0] >= 100 * ms && deadline - finalStride[1] <= 100 * ms,
+                            check(deadline - finalStride[0] == 100 * ms,
                                     "pickup was not due one interval from the final stride's start");
                             advanceCadence(server, deadline - 1);
                             check(level.heaps.get(pickup) != null, "pickup advanced before the final stride beat");
                         }
-                        finalStride[0] = System.nanoTime();
+                        finalStride[0] = deadline;
                         advanceCadence(server, deadline);
-                        finalStride[1] = System.nanoTime();
                         check(player().hero.pos == pickup && (level.heaps.get(pickup) == null) == (step == HostFrameProbe.PICKUP),
                                 "pickup and approach did not occur on consecutive beats");
                         publish.invoke(server, deadline);
+                        awaitCadenceOutbox(server);
                     } else {
                         if (step == HostFrameProbe.FEATURE) {
                             mounted(() -> { level.traps.get(changed).hide(); return null; });
@@ -2144,7 +2212,7 @@ public final class LateFloorProbe implements ModInitializer {
                                     : step == HostFrameProbe.APPROACH ? pickup : start + (step & 1);
                             host.act(Wire.Command.NATIVE_CELL, to);
                         }
-                        server.tick();
+                        cadenceTick(server);
                         int pos = step == HostFrameProbe.FEATURE ? pickup : step == HostFrameProbe.GRASS || step == HostFrameProbe.APPROACH
                                 ? grass : step == HostFrameProbe.BACK ? start + 1 : start + (step & 1);
                         check(player().hero.pos == pos && !host.snapshot.combat, "benchmark did not take its intended peaceful action");
@@ -2157,7 +2225,7 @@ public final class LateFloorProbe implements ModInitializer {
                 Field due = field(RoomServer.class, "nextSnapshot");
                 for (int second = 0; second < 3; second++) {
                     due.setLong(server, System.nanoTime()); // Simulate a due one-second heartbeat without sleeping.
-                    server.tick();
+                    cadenceTick(server);
                     if (last != host.snapshot) idlePublications++;
                     last = host.snapshot;
                 }
@@ -2168,14 +2236,14 @@ public final class LateFloorProbe implements ModInitializer {
                 // still reach the client, based on its last *sent* mirror rather than the timer revision.
                 Wire.Mirror baseline = host.mirror;
                 host.submit(new Wire.WaitMe(last.round, last.depth, last.branch, false));
-                server.tick();
+                cadenceTick(server);
                 last = host.snapshot;
                 due.setLong(server, System.nanoTime());
-                server.tick();
+                cadenceTick(server);
                 check(host.snapshot != last && host.snapshot.remainingMillis > 0 && host.mirror == baseline,
                         "countdown stopped updating or changed the wire baseline");
                 mounted(() -> { RoomEffects.health(player().hero); return null; });
-                server.tick();
+                cadenceTick(server);
                 check(host.mirror != baseline && host.mirror.baseRevision == baseline.revision
                         && host.mirror.segments.stream().anyMatch(s -> s.id == RoomEffects.SEGMENT),
                         "unchanged world version swallowed pending effects or broke the delta chain");
@@ -2187,9 +2255,9 @@ public final class LateFloorProbe implements ModInitializer {
             try (RoomServer server = RoomServer.listen(new InetSocketAddress("127.0.0.1", 0), false, Game.version, SEED, mode)) {
                 CadencePeer lead = new CadencePeer(server, "Route-A");
                 CadencePeer ally = new CadencePeer(server, "Route-B");
-                server.tick();
+                admitCadencePeers(server, lead, ally);
                 lead.submit(new Wire.Start());
-                server.tick();
+                cadenceTick(server);
                 world = (DungeonWorld) field(RoomServer.class, "world").get(server);
                 authority = (Authority) field(DungeonWorld.class, "authority").get(world);
                 Hero hero = player().hero;
@@ -2209,13 +2277,13 @@ public final class LateFloorProbe implements ModInitializer {
                     return 8 + 4 * level.width();
                 });
                 floor().rosterChanged = true;
-                server.tick();
+                cadenceTick(server);
                 check(lead.snapshot.combat, "route fixture did not start in combat");
 
                 int spawn = hero.pos;
                 lead.act(Wire.Command.NATIVE_CELL, destination);
                 ally.act(Wire.Command.WAIT, 0);
-                server.tick();
+                cadenceTick(server);
                 int first = hero.pos;
                 check(first != spawn && first != destination, "initial route did not move one tile");
                 Wire.Intent remaining = ally.snapshot.members.get(0).intent;
@@ -2228,7 +2296,7 @@ public final class LateFloorProbe implements ModInitializer {
                 advanceCadence(server, System.nanoTime() + TimeUnit.SECONDS.toNanos(1));
                 check(hero.pos == first, "auto movement bypassed the teammate's combat decision");
                 ally.act(Wire.Command.WAIT, 0);
-                server.tick();
+                cadenceTick(server);
                 int second = hero.pos;
                 check(second != first && second != destination && lead.snapshot.combat,
                         "a known enemy or non-interrupting damage cancelled the route");
@@ -2242,12 +2310,12 @@ public final class LateFloorProbe implements ModInitializer {
                     return null;
                 });
                 ally.act(Wire.Command.WAIT, 0);
-                server.tick();
+                cadenceTick(server);
                 check(hero.pos == second && player().automatic == null, "new enemy did not stop the queued route");
 
                 lead.act(Wire.Command.NATIVE_CELL, destination);
                 ally.act(Wire.Command.WAIT, 0);
-                server.tick();
+                cadenceTick(server);
                 int third = hero.pos;
                 check(third != second && player().automatic != null, "click did not restart the route after discovery");
                 int hp = hero.HP;
@@ -2273,10 +2341,10 @@ public final class LateFloorProbe implements ModInitializer {
         void runIncapacitatedTurns(boolean combat) throws Exception {
             try (RoomServer server = RoomServer.listen(new InetSocketAddress("127.0.0.1", 0), false, Game.version, SEED, mode)) {
                 CadencePeer first = new CadencePeer(server, "Cadence-A");
-                if (combat) new CadencePeer(server, "Cadence-B");
-                server.tick(); // Fake peers acknowledge the in-memory room pack before START.
+                if (combat) admitCadencePeers(server, first, new CadencePeer(server, "Cadence-B"));
+                else admitCadencePeers(server, first);
                 first.submit(new Wire.Start());
-                server.tick();
+                cadenceTick(server);
                 check(server.failure() == null && first.snapshot != null && first.snapshot.depth == 1, "cadence room did not start");
                 world = (DungeonWorld) field(RoomServer.class, "world").get(server);
                 authority = (Authority) field(DungeonWorld.class, "authority").get(world);
@@ -2303,7 +2371,7 @@ public final class LateFloorProbe implements ModInitializer {
                         return null;
                     });
                     floor().rosterChanged = true;
-                    server.tick();
+                    cadenceTick(server);
                     check(first.snapshot.combat && world.incapacitated(2), "mixed combat fixture not active");
                     float idle = actorTime(ally);
                     advanceCadence(server, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(180));
@@ -2311,7 +2379,7 @@ public final class LateFloorProbe implements ModInitializer {
                     Wire.Snapshot snapshot = first.snapshot;
                     first.submit(new Wire.Action(snapshot.round, snapshot.depth, snapshot.branch, Wire.Command.SEARCH, 0));
                     float leadBefore = actorTime(lead);
-                    server.tick();
+                    cadenceTick(server);
                     check(actorTime(lead) > leadBefore && actorTime(ally) > idle,
                             "a paralysed combat teammate delayed a capable hero or did not take its forced turn");
                     mounted(() -> {
@@ -2364,10 +2432,41 @@ public final class LateFloorProbe implements ModInitializer {
             return ((Authority.ActorAccess) hero).authorityTime();
         }
 
+        private static void admitCadencePeers(RoomServer server, CadencePeer... peers) throws Exception {
+            for (int i = 0; i < 128; i++) {
+                cadenceTick(server);
+                boolean admitted = true;
+                for (CadencePeer peer : peers) {
+                    admitted &= peer.state != null && peer.snapshot != null && peer.snapshot.members.size() == peers.length;
+                }
+                if (admitted) return;
+            }
+            throw new AssertionError("cadence peers did not complete the lobby handshake");
+        }
+
+        private static void cadenceTick(RoomServer server) throws Exception {
+            server.tick();
+            awaitCadenceOutbox(server);
+        }
+
+        private static void awaitCadenceOutbox(RoomServer server) throws Exception {
+            Object outbox = field(RoomServer.class, "outbox").get(server);
+            Field jobs = field(outbox.getClass(), "jobs"), accepting = field(outbox.getClass(), "accepting");
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            do {
+                synchronized (outbox) {
+                    check(accepting.getBoolean(outbox), "the cadence fixture's remote sender stopped");
+                    if (jobs.getInt(outbox) == 0) return; // Acquire the worker's writes to the test peer.
+                }
+                Thread.sleep(1);
+            } while (System.nanoTime() < deadline);
+            throw new AssertionError("cadence fixture timed out waiting for remote delivery");
+        }
+
         private static void advanceCadence(RoomServer server, long now) throws Exception {
-            Method method = RoomServer.class.getDeclaredMethod("advanceWindows", long.class);
+            Method method = RoomServer.class.getDeclaredMethod("advanceWindows", long.class, int.class);
             method.setAccessible(true);
-            method.invoke(server, now);
+            method.invoke(server, now, -1);
         }
 
         private static final class CadencePeer implements NettyTransport.Peer {
@@ -2414,7 +2513,7 @@ public final class LateFloorProbe implements ModInitializer {
 
         private boolean automaticStep() {
             Wire.Action step = world.nextAutomaticStep(HERO, ++round, floor().depth, floor().branch,
-                    System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(1));
+                    System.nanoTime() + TimeUnit.SECONDS.toNanos(1), DungeonWorld.WalkPace.CLOCK);
             if (step == null) return false;
             send(step);
             return true;
@@ -2511,9 +2610,10 @@ public final class LateFloorProbe implements ModInitializer {
         }
 
         private void expectFlight(int seat, WorldMirror before, RoomEffects.Kind kind, int actor, int from, int to, int style) throws Exception {
-            Wire.Mirror delta = world.mirror(seat).packet(before, 2, 1);
+            before.delta(null, 1, 0);
+            WorldMirror.Delta delta = world.mirror(seat).delta(before, 2, 1);
             check(delta != null, "cast did not publish a native mirror delta");
-            for (Wire.MirrorSegment section : delta.segments) {
+            for (Wire.MirrorSegment section : delta.packet().segments) {
                 if (section.id != RoomEffects.SEGMENT) continue;
                 List<RoomEffects.Event> flights = new java.util.ArrayList<>();
                 int flight = -1, impact = -1, index = 0;
@@ -2998,14 +3098,14 @@ public final class LateFloorProbe implements ModInitializer {
             boolean prior = fov[boss.pos];
             try {
                 fov[boss.pos] = false;
-                WorldMirror hidden = world.mirror(HERO);
+                Wire.Mirror hidden = world.mirror(HERO).delta(null, 1, 0).packet();
                 check(mirrorSection(hidden, MirrorSections.ENTITIES).getInt("bossId") == 0,
                         "boss bar disclosed an unseen actor");
                 check(mirrorSection(hidden, MirrorSections.MAP).getString("music").equals(RoomMusic.CAVES_BOSS.name()),
                         "sealed caves did not choose boss music");
                 mounted(() -> { BossHealthBar.bleed(true); return null; });
                 fov[boss.pos] = true;
-                WorldMirror revealed = world.mirror(HERO);
+                Wire.Mirror revealed = world.mirror(HERO).delta(null, 1, 0).packet();
                 JSONObject visible = mirrorSection(revealed, MirrorSections.ENTITIES);
                 check(visible.getInt("bossId") == mounted(boss::id) && visible.getBoolean("bossBleeding"),
                         "boss state missing on a full mirror");
@@ -3018,12 +3118,12 @@ public final class LateFloorProbe implements ModInitializer {
             System.out.println("PASS boss presentation: visibility-cropped bar, persistent phase and native soundtrack");
         }
 
-        private static JSONObject mirrorSection(WorldMirror mirror, int key) throws Exception {
+        private static JSONObject mirrorSection(Wire.Mirror mirror, int key) throws Exception {
             return new JSONObject(new String(mirrorBytes(mirror, key), StandardCharsets.UTF_8));
         }
 
-        private static byte[] mirrorBytes(WorldMirror mirror, int key) throws Exception {
-            for (Wire.MirrorSegment section : mirror.packet(null, 1, 0).segments) {
+        private static byte[] mirrorBytes(Wire.Mirror mirror, int key) throws Exception {
+            for (Wire.MirrorSegment section : mirror.segments) {
                 if (section.id == key) return section.inflate();
             }
             throw new AssertionError("Missing mirror section " + key);
@@ -3211,7 +3311,8 @@ public final class LateFloorProbe implements ModInitializer {
                 return player().hero.belongings.getItem(EscapeCrystal.class);
             });
             for (DungeonWorld.Player explorer : explorers) {
-                String mirrored = mirrorSection(world.mirror(explorer.seat.id), MirrorSections.INVENTORY).toString();
+                Wire.Mirror mirror = world.mirror(explorer.seat.id).delta(null, 1, 0).packet();
+                String mirrored = mirrorSection(mirror, MirrorSections.INVENTORY).toString();
                 check(mirrored.contains(EscapeCrystal.class.getName()) && !mirrored.contains("\"stored_items\""),
                         "mirror omitted the crystal or disclosed its stash");
             }

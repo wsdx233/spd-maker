@@ -35,9 +35,8 @@ public final class SpdGameProvider implements GameProvider {
     private final Path launchDirectory = Path.of(System.getProperty("spd.gamedir", ".")).toAbsolutePath().normalize();
     private final boolean auditOnly = Boolean.getBoolean("spd.audit");
     private final boolean headless = Boolean.getBoolean("spd.server");
-    // AOT consumes the pre-Mixin patch bytes and the Mixin export; neither can contain dev hooks.
-    private final GameTransformer transformer = "true".equals(System.getProperty("spd.lua.dev"))
-            && System.getProperty("spd.gamePatchExport") == null
+    // Android AOT uses the audited transformation/export without PC Lua trampolines.
+    private final GameTransformer transformer = !auditOnly && System.getProperty("spd.gamePatchExport") == null
             ? new GameTransformer(heroPatch, new LuaHookPatch(launchDirectory.resolve("mods")))
             : new GameTransformer(heroPatch);
     private Set<Config> auditConfigs;

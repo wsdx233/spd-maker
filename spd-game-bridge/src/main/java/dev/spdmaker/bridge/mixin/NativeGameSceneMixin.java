@@ -39,7 +39,9 @@ import com.watabou.noosa.Gizmo;
 import com.watabou.noosa.Group;
 import com.watabou.noosa.Tilemap;
 import com.watabou.noosa.Visual;
+import dev.spdmaker.bridge.FrameTrace;
 import dev.spdmaker.bridge.NativePlay;
+import dev.spdmaker.bridge.ui.HudRenderer;
 import dev.spdmaker.bridge.ui.MenuAccess;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -53,7 +55,7 @@ import org.spongepowered.asm.mixin.injection.callback.LocalCapture;
 
 
 @Mixin(value = GameScene.class, remap = false)
-abstract class NativeGameSceneMixin implements NativePlay.SceneAccess {
+abstract class NativeGameSceneMixin implements NativePlay.SceneAccess, HudRenderer.PlayerHud {
     @Shadow private Group mobs, targetedCells, overFogEffects;
     @Shadow private StatusPane status;
     @Shadow private MenuPane menu;
@@ -115,8 +117,19 @@ abstract class NativeGameSceneMixin implements NativePlay.SceneAccess {
     private void spdBridge$applyUpdates(CallbackInfo ci) {
         NativePlay.Controller controller = NativePlay.controller();
         if (controller == null) return;
-        controller.update((GameScene) (Object) this, this);
+        long start = FrameTrace.begin();
+        try {
+            controller.update((GameScene) (Object) this, this);
+        } finally {
+            FrameTrace.end(FrameTrace.Phase.ROOM_UPDATE, start);
+        }
         if (controller.leaving()) ci.cancel();
+    }
+
+    @Inject(method = "update()V", at = @At("TAIL"))
+    private void spdBridge$finishUpdate(CallbackInfo ci) {
+        NativePlay.Controller controller = NativePlay.controller();
+        if (controller != null) controller.finishUpdate(this);
     }
 
     @Redirect(method = "update()V", at = @At(value = "INVOKE", target = "Lcom/shatteredpixel/shatteredpixeldungeon/actors/Actor;processing()Z"))
@@ -160,6 +173,8 @@ abstract class NativeGameSceneMixin implements NativePlay.SceneAccess {
     private static void spdBridge$soloExamineDiscovery(Class<?> type) {
         if (!NativePlay.active()) Bestiary.setSeen(type);
     }
+
+    @Unique @Override public StatusPane spdBridge$statusPane() { return status; }
 
     @Override public void addMob(Mob mob) { addMobSprite(mob); }
     @Override public void addHeap(Heap heap) { addHeapSprite(heap); }

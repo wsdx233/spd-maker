@@ -23,16 +23,12 @@ import dev.spdmaker.api.world.ItemOptions;
 import org.squiddev.cobalt.LuaBoolean;
 import org.squiddev.cobalt.LuaError;
 import org.squiddev.cobalt.LuaNumber;
-import org.squiddev.cobalt.LuaState;
 import org.squiddev.cobalt.LuaString;
 import org.squiddev.cobalt.LuaTable;
 import org.squiddev.cobalt.LuaValue;
-import org.squiddev.cobalt.UnwindThrowable;
 import org.squiddev.cobalt.Varargs;
 import org.squiddev.cobalt.compiler.CompileException;
-import org.squiddev.cobalt.function.Dispatch;
 import org.squiddev.cobalt.function.LuaFunction;
-import org.squiddev.cobalt.function.LuaInterpretedFunction;
 import org.squiddev.cobalt.function.RegisteredFunction;
 
 import java.io.IOException;
@@ -60,7 +56,7 @@ public final class ScriptRuntime {
     private static final Pattern LANGUAGE = Pattern.compile("[a-zA-Z0-9]+(?:[-_][a-zA-Z0-9]+)*");
     private static final int MAX_ID_BYTES = 128;
     private static final int MAX_PATH_BYTES = 1024;
-    private static final int MAX_CALLS = 2048;
+    private static final int MAX_CALLS = 65_536;
     private static final int MAX_DAMAGE = 1_000_000;
     private static final int STATE_ENTRIES = ModState.MAX_ENTRIES;
     private static final int STATE_KEY_BYTES = ModState.MAX_KEY_BYTES;
@@ -70,6 +66,11 @@ public final class ScriptRuntime {
     private static final long EXACT_LONG = 1L << 53;
 
     private ScriptRuntime() { }
+
+    /** Host setting: -1 restores the defaults; zero disables the Lua execution timeout. */
+    public static void setTimeoutMillis(long millis) {
+        LuaSandbox.setTimeoutMillis(millis);
+    }
 
     public static Program compile(String modId, byte[] source) throws IOException {
         byte[] snapshot = source != null && source.length <= LuaSandbox.SOURCE_BYTES ? source.clone() : source;
@@ -85,19 +86,18 @@ public final class ScriptRuntime {
     private static Program compile(String modId, String name, byte[] source, LuaPack pack) throws IOException {
         if (!Names.isModId(modId)) throw new IOException("Invalid Lua mod id: " + modId);
         try {
-            LuaSandbox sandbox = new LuaSandbox();
+            LuaSandbox sandbox = new LuaSandbox(modId);
             if (source == null || source.length > LuaSandbox.SOURCE_BYTES) {
-                throw new IOException("Lua source exceeds 256 KiB or is absent");
+                throw new IOException("Lua source exceeds 16 MiB or is absent");
             }
             LuaFunction entry = sandbox.load(name, source);
+            LuaModules modules = sandbox.installModules(pack, name, source.length);
             Declarations declarations = new Declarations(modId, sandbox);
-            declarations.include = new Includes(sandbox, pack, name, source.length);
-            sandbox.env.rawset("spd", declarations.library());
+            sandbox.env.rawset("spd", declarations.library(modules, pack));
             try {
-                sandbox.run(entry, NONE, LuaSandbox.ENTRY_INSTRUCTIONS);
+                sandbox.run(entry, NONE, LuaSandbox.ENTRY_TIMEOUT_MS);
             } finally {
                 declarations.open = false;
-                declarations.include = null;
             }
             declarations.validateReferences();
             if (pack != null) declarations.validateTalentIcons(pack);
@@ -120,6 +120,8 @@ public final class ScriptRuntime {
         private final LuaTitleMenu titleMenu;
         private final List<LuaEvents.Subscription<?>> listeners;
         private final LuaEvents.Callbacks callbacks;
+        private final LuaHud hud;
+        private volatile boolean retired;
 
         private Program(String modId, LuaSandbox sandbox, Declarations declarations) {
             this.modId = modId;
@@ -133,12 +135,14 @@ public final class ScriptRuntime {
             titleMenu = declarations.titleMenu;
             listeners = declarations.listeners;
             callbacks = declarations.callbacks;
+            hud = declarations.hud;
         }
 
         public void register(ModContext context) {
             if (!context.id("lua").equals(modId + ":lua")) throw new IllegalArgumentException("Wrong ModContext for " + modId);
             for (Registration registration : registrations) registration.apply(context);
             for (LuaEvents.Subscription<?> listener : listeners) listener.register(context, callbacks);
+            hud.apply(context);
             registerTitleMenu(context.titleMenu());
         }
 
@@ -153,8 +157,15 @@ public final class ScriptRuntime {
         }
 
         void retire() {
+            retired = true;
+            hud.retire();
             retireTitleMenu();
             callbacks.retire();
+        }
+
+        org.json.JSONObject evaluate(String code, dev.spdmaker.api.world.World world) throws org.json.JSONException {
+            if (retired) throw new IllegalStateException("This Lua revision is no longer active");
+            return LuaDeveloper.evaluate(modId, sandbox, callbacks, code, world);
         }
 
         /** Checks durable declarations, excluding gameplay callbacks, subscriptions and title edits. */
@@ -196,12 +207,12 @@ public final class ScriptRuntime {
         }
 
         /** State must be mutable. Existing Java values enter Lua as strings, not inferred types. */
-        public synchronized int damage(String kind, String localId, int base, Map<String, String> state) throws IOException {
+        public int damage(String kind, String localId, int base, Map<String, String> state) throws IOException {
             LuaFunction callback = damageFunction(kind, localId);
             if (callback == null) return base;
             try {
                 LuaTable staged = stage(state);
-                Varargs results = sandbox.run(callback, varargsOf(valueOf(base), staged), LuaSandbox.CALLBACK_INSTRUCTIONS);
+                Varargs results = sandbox.run(callback, varargsOf(valueOf(base), staged), LuaSandbox.CALLBACK_TIMEOUT_MS);
                 if (results.count() > 1) throw new LuaError("damage callback must return at most one value");
                 LuaValue result = results.first();
                 int resolved = result.isNil() ? base : integer(result, 0, MAX_DAMAGE, "damage result");
@@ -226,7 +237,7 @@ public final class ScriptRuntime {
         }
 
         /** The host gates dispatch and checks that hook IDs are declared in the mod manifest. */
-        public synchronized Object hook(String localId, Object original, Object[] args) throws IOException {
+        public Object hook(String localId, Object original, Object[] args) throws IOException {
             LuaFunction callback = hooks.get(localId);
             if (callback == null) return original;
             int count = args == null ? 0 : args.length;
@@ -235,7 +246,7 @@ public final class ScriptRuntime {
             values[0] = hookArgument(original);
             for (int i = 0; i < count; i++) values[i + 1] = hookArgument(args[i]);
             try {
-                Varargs results = sandbox.run(callback, varargsOf(values), LuaSandbox.CALLBACK_INSTRUCTIONS);
+                Varargs results = sandbox.run(callback, varargsOf(values), LuaSandbox.CALLBACK_TIMEOUT_MS);
                 return values[0].isNil() || results.count() != 1 ? original : hookResult(original, results.first());
             } catch (LuaError | RuntimeException e) {
                 throw scriptError(modId, "hook " + localId, e);
@@ -361,40 +372,9 @@ public final class ScriptRuntime {
         }
     }
 
-    /** Each include executes in the calling VM, with the same globals and active budget. */
-    private static final class Includes {
-        final LuaSandbox sandbox;
-        final LuaPack pack;
-        final Set<String> active = new LinkedHashSet<>();
-        int remaining;
-
-        Includes(LuaSandbox sandbox, LuaPack pack, String entry, int initialBytes) {
-            this.sandbox = sandbox;
-            this.pack = pack;
-            active.add(entry);
-            remaining = LuaSandbox.SOURCE_BYTES - initialBytes;
-        }
-
-        Varargs run(LuaState state, String name) throws LuaError, UnwindThrowable {
-            if (pack == null) throw new LuaError("spd.include requires a Lua pack");
-            if (!active.add(name)) throw new LuaError("cyclic Lua include: " + name);
-            try {
-                byte[] source = pack.script(name);
-                if (source.length > remaining) throw new LuaError("total Lua source exceeds 256 KiB");
-                remaining -= source.length; // Repeated includes are charged again.
-                return Dispatch.invoke(state, sandbox.load(name, source), NONE);
-            } catch (IOException | CompileException e) {
-                throw new LuaError("include " + name + ": " + e.getMessage());
-            } catch (StackOverflowError e) {
-                throw new LuaError("include " + name + ": source nesting is too deep");
-            } finally {
-                active.remove(name);
-            }
-        }
-    }
-
     private static final class Declarations {
         final String modId;
+        final LuaSandbox sandbox;
         final LuaEvents.Callbacks callbacks;
         final Set<String> itemIds = new LinkedHashSet<>();
         final List<Registration> registrations = new ArrayList<>();
@@ -403,19 +383,25 @@ public final class ScriptRuntime {
         final Map<String, LuaFunction> hooks = new LinkedHashMap<>();
         final Map<Operation, Set<String>> declaredIds = new LinkedHashMap<>();
         final LuaTitleMenu titleMenu;
+        final LuaHud hud;
         final List<LuaEvents.Subscription<?>> listeners = new ArrayList<>();
-        Includes include;
         boolean open = true;
         int calls;
 
         Declarations(String modId, LuaSandbox sandbox) {
             this.modId = modId;
+            this.sandbox = sandbox;
             titleMenu = new LuaTitleMenu(modId, sandbox);
             callbacks = new LuaEvents.Callbacks(modId, sandbox);
+            hud = new LuaHud(modId, (function, args) -> sandbox.run(function, args, LuaSandbox.CALLBACK_TIMEOUT_MS));
         }
 
-        LuaTable library() {
-            LuaTable table = new LuaTable();
+        LuaTable library(LuaModules modules, LuaPack pack) {
+            LuaTable table = sandbox.utilities();
+            table.rawset("hud", hud.declaration(this::checkCall));
+            table.rawset("perf", LuaHud.perf());
+            table.rawset("resource", LuaDeveloper.resources(pack));
+            table.rawset("java", LuaJava.library());
             for (Operation operation : Operation.values()) {
                 table.rawset(operation.name, RegisteredFunction.ofV(operation.name, (state, args) -> {
                     int min = operation == Operation.WEAPON || operation == Operation.MOB || operation == Operation.BUFF ? 2 : operation.arity;
@@ -435,13 +421,10 @@ public final class ScriptRuntime {
             }).create());
             table.rawset("on", RegisteredFunction.ofV("on", (state, args) -> {
                 checkCall("on", args, 2, 3);
-                listeners.add(LuaEvents.subscription(args));
+                listeners.add(LuaEvents.subscription(sandbox, args));
                 return NONE;
             }).create());
-            table.rawset("include", RegisteredFunction.ofS("include", (state, frame, args) -> {
-                checkCall("include", args, 1);
-                return include.run(state, path(args.first()));
-            }).create());
+            table.rawset("include", modules.include(args -> checkCall("include", args, 1)));
             table.rawset("title_menu", titleMenu.library(this::checkCall, resources));
             return table;
         }
@@ -469,11 +452,10 @@ public final class ScriptRuntime {
             }).create());
         }
 
-        private static void bind(Map<String, LuaFunction> callbacks, Varargs args, String name) throws LuaError {
+        private void bind(Map<String, LuaFunction> callbacks, Varargs args, String name) throws LuaError {
             String id = localId(args.first());
-            LuaValue function = args.arg(2);
-            if (!(function instanceof LuaInterpretedFunction)) throw new LuaError("spd." + name + " needs a Lua function");
-            if (callbacks.putIfAbsent(id, (LuaFunction) function) != null) throw new LuaError("duplicate " + name + ": " + id);
+            LuaFunction function = sandbox.callable(args.arg(2), "spd." + name + " needs a Lua function or callable value");
+            if (callbacks.putIfAbsent(id, function) != null) throw new LuaError("duplicate " + name + ": " + id);
         }
 
         private void declare(Operation operation, Varargs args) throws LuaError {

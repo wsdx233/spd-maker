@@ -25,7 +25,6 @@ import org.squiddev.cobalt.LuaTable;
 import org.squiddev.cobalt.LuaValue;
 import org.squiddev.cobalt.Varargs;
 import org.squiddev.cobalt.function.LuaFunction;
-import org.squiddev.cobalt.function.LuaInterpretedFunction;
 import org.squiddev.cobalt.function.RegisteredFunction;
 
 import java.util.ArrayList;
@@ -42,8 +41,8 @@ import static org.squiddev.cobalt.ValueFactory.valueOf;
 
 /** Callback-local capabilities. Lua gets tables, never Java userdata or Java object access. */
 final class LuaHandles implements AutoCloseable {
-    private static final int MAX_LIST = 64;
-    private static final int MAX_BOUND_METHODS = 16_384;
+    private static final int MAX_LIST = 4096;
+    private static final int MAX_BOUND_METHODS = 262_144;
     private static final int MAX_QUICKSLOT = 5; // Native 4.0.2 exposes six slots.
     private final String modId;
     private final LuaEvents.Callbacks callbacks;
@@ -557,13 +556,13 @@ final class LuaHandles implements AutoCloseable {
 
     private int levelSteps(LuaValue value) throws LuaError {
         int steps = value.isNil() ? 1 : natural(value, "levels");
-        callbacks.chargeWork(steps);
+        // Native upgrades do their work in a single Java call, outside the VM instruction checks.
+        if (steps > 65_536) throw new LuaError("too many levels to change in one operation");
         return steps;
     }
 
-    static LuaFunction function(LuaValue value) throws LuaError {
-        if (!(value instanceof LuaInterpretedFunction)) throw new LuaError("expected a Lua function");
-        return (LuaFunction) value;
+    private LuaFunction function(LuaValue value) throws LuaError {
+        return callbacks.callable(value, "expected a Lua function or callable value");
     }
 
     static LuaValue text(String value) { return value == null ? NIL : valueOf(value); }

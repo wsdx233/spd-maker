@@ -1,5 +1,6 @@
 package dev.spdmaker.lua;
 
+import dev.spdmaker.api.runtime.ModDiagnostics;
 import org.junit.Test;
 
 import java.io.IOException;
@@ -35,7 +36,14 @@ public class LuaConsumableSpecsTest {
         assertThrows(IOException.class, () -> compile("spd.item('i', {actions={'DROP'}})"));
         assertThrows(IOException.class, () -> compile("spd.item('i', {actions={'read','READ'}})"));
         assertThrows(IOException.class, () -> compile("spd.item('i', {default_action='read'})"));
-        assertThrows(IOException.class, () -> compile("spd.runestone('r', {on_activte=function() end})"));
+    }
+
+    @Test public void warnsOnUnknownFieldsWithoutChangingRegistration() throws IOException {
+        ScriptRuntime.Program original = compile("spd.runestone('r', {})");
+        ScriptRuntime.Program extended = compile("spd.runestone('r', {on_activte=function() end})");
+        assertTrue(original.sameRegistrations(extended));
+        assertTrue(ModDiagnostics.since(0).stream().anyMatch(entry ->
+                entry.message.startsWith("Warning: consumable_test ") && entry.message.contains("on_activte")));
     }
 
     private static ScriptRuntime.Program compile(String source) throws IOException {

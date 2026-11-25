@@ -16,9 +16,9 @@ import com.watabou.noosa.NinePatch;
 import static dev.spdmaker.mp.client.HudText.text;
 import com.watabou.noosa.Camera;
 import com.watabou.noosa.ColorBlock;
+import com.watabou.glscripts.Script;
 import com.watabou.gltextures.SmartTexture;
 import com.watabou.gltextures.TextureCache;
-import com.watabou.glwrap.Matrix;
 import com.watabou.glwrap.Quad;
 import com.watabou.glwrap.Vertexbuffer;
 import com.watabou.noosa.Game;
@@ -28,6 +28,7 @@ import com.watabou.noosa.NoosaScript;
 import com.watabou.noosa.Visual;
 import com.watabou.utils.PointF;
 import com.watabou.utils.RectF;
+import dev.spdmaker.bridge.FrameTrace;
 import dev.spdmaker.bridge.HeroArchetypes;
 import dev.spdmaker.bridge.RoomEffects;
 import dev.spdmaker.mp.protocol.Wire;
@@ -263,7 +264,17 @@ final class NativePartyOverlay {
         private final RoomClient client;
         private final NativeRoom room;
         private final NativeMirror mirror;
-        private final Group routes = new Group(), boxes = new Group(), symbols = new Group();
+        private final Group routes = new Group() {
+            @Override public void draw() {
+                long start = FrameTrace.begin();
+                try {
+                    super.draw();
+                } finally {
+                    FrameTrace.end(FrameTrace.Phase.ROUTE_DRAW, start);
+                }
+            }
+        };
+        private final Group boxes = new Group(), symbols = new Group();
         private final RouteArrow[] arrows = new RouteArrow[Wire.MAX_PLAYERS];
         private final List<ColorBlock> pixels = new ArrayList<>();
         private final ColorBlock rejected = new ColorBlock(TILE, TILE, 0xFFD62E36);
@@ -345,6 +356,15 @@ final class NativePartyOverlay {
         }
 
         private void updateRoutes(Wire.Snapshot view) {
+            long start = FrameTrace.begin();
+            try {
+                prepareRoutes(view);
+            } finally {
+                FrameTrace.end(FrameTrace.Phase.ROUTE_DRAW, start);
+            }
+        }
+
+        private void prepareRoutes(Wire.Snapshot view) {
             for (RouteArrow arrow : arrows) if (arrow != null) {
                 arrow.visible = false;
                 if (view == null) arrow.previous = null;
@@ -547,6 +567,7 @@ final class NativePartyOverlay {
                 float tipX = xs[last], tipY = ys[last];
                 float dx = tipX - xs[last - 1], dy = tipY - ys[last - 1];
                 float length = length(dx, dy);
+                if (length < MIN_LENGTH) return;
                 dx /= length;
                 dy /= length;
                 float headSize = Math.min(1f, length / (HEAD_LENGTH + 1.25f));
@@ -588,12 +609,8 @@ final class NativePartyOverlay {
             private boolean append(Wire.Snapshot view, int cell) {
                 // Don't double back over the segment that is still being played.
                 if (cell == previousTailCell || !known(view, cell) || !neighbor(tailCell, cell, view.width)) return false;
-                float nextX = x(cell, view), nextY = y(cell, view);
-                int last = count - 1;
-                if (length(nextX - xs[last], nextY - ys[last]) >= MIN_LENGTH) {
-                    xs[count] = nextX;
-                    ys[count++] = nextY;
-                }
+                xs[count] = x(cell, view);
+                ys[count++] = y(cell, view);
                 previousTailCell = tailCell;
                 tailCell = cell;
                 return true;
@@ -626,14 +643,14 @@ final class NativePartyOverlay {
 
         private static float length(float x, float y) { return (float) Math.sqrt(x * x + y * y); }
 
-        /** Tessellate one joined outline ring, then one fill, without alpha overlap at bends or caps. */
+        /** One joined outline ring and one fill, with no alpha overlap at bends or caps. */
         private static final class RouteStroke extends Visual {
+            private static final int START = 1, CAP = 2, JOIN = 3;
             private final int rgb, dark;
-            private final SmartTexture white = TextureCache.createSolid(0xFFFFFFFF);
             private final FloatBuffer vertices = Quad.createSet(3 * MAX_POINTS + 1);
             private Vertexbuffer buffer;
             private int outlineQuads, fillQuads, size;
-            private float tipScale;
+            private float tipScale, secondLength, secondNX, secondNY;
             private final float[] pathX = new float[MAX_POINTS], pathY = new float[MAX_POINTS];
             private final float[] nx = new float[MAX_POINTS], ny = new float[MAX_POINTS];
 
@@ -641,91 +658,133 @@ final class NativePartyOverlay {
                 super(0, 0, 0, 0);
                 this.rgb = rgb;
                 this.dark = dark;
-                Matrix.setIdentity(matrix);
             }
 
             void place(float[] xs, float[] ys, int count, float alpha, float tipScale) {
                 alpha(alpha);
-                boolean changed = size != count || this.tipScale != tipScale;
-                for (int i = 0; i < count; i++) changed |= pathX[i] != xs[i] || pathY[i] != ys[i];
-                if (!changed) return;
-                size = count;
-                this.tipScale = tipScale;
-                System.arraycopy(xs, 0, pathX, 0, count);
-                System.arraycopy(ys, 0, pathY, 0, count);
+                // The two-point mesh has no fixed vertices, even while the head shrinks.
+                boolean changed = size != count || count > 2 && this.tipScale != tipScale;
+                for (int i = 1; count > 2 && i < count && !changed; i++) {
+                    changed = pathX[i] != xs[i] || pathY[i] != ys[i];
+                }
+                if (changed) rebuild(xs, ys, count, tipScale);
 
                 float dx = xs[1] - xs[0], dy = ys[1] - ys[0], len = length(dx, dy);
+                float alongX = len == 0 ? secondNY : dx / len;
+                float alongY = len == 0 ? -secondNX : dy / len;
                 float cap = Math.min(BORDER, len * .45f);
-                nx[0] = -dy / len;
-                ny[0] = dx / len;
-                float capX = xs[0] + cap * dx / len, capY = ys[0] + cap * dy / len;
-                float prevX = nx[0], prevY = ny[0], prevLen = len - cap;
-                for (int i = 1; i < count - 1; i++) {
-                    dx = xs[i + 1] - xs[i];
-                    dy = ys[i + 1] - ys[i];
-                    len = length(dx, dy);
-                    float curX = -dy / len, curY = dx / len;
-                    float bisector = 1 + prevX * curX + prevY * curY;
-                    float mx = (prevX + curX) / Math.max(.001f, bisector);
-                    float my = (prevY + curY) / Math.max(.001f, bisector);
-                    // Shortening the live first/last segment must not fold its neighboring quads over themselves.
-                    float extension = OUTER * Math.abs(mx * prevY - my * prevX);
-                    float limit = .45f * Math.min(prevLen, len);
-                    float clip = extension > limit ? limit / extension : 1;
-                    nx[i] = mx * clip;
-                    ny[i] = my * clip;
-                    prevX = curX;
-                    prevY = curY;
-                    prevLen = len;
-                }
-                nx[count - 1] = prevX * tipScale;
-                ny[count - 1] = prevY * tipScale;
+                float firstNX = -alongY, firstNY = alongX;
+                float joinNX = firstNX, joinNY = firstNY;
                 if (count == 2) {
-                    nx[0] *= tipScale;
-                    ny[0] *= tipScale;
+                    firstNX *= tipScale;
+                    firstNY *= tipScale;
+                    joinNX = firstNX;
+                    joinNY = firstNY;
+                } else {
+                    // Limit the live miter as the first segment shortens so the quads never fold over.
+                    float miter = Math.max(.001f, 1 + firstNX * secondNX + firstNY * secondNY);
+                    joinNX = (firstNX + secondNX) / miter;
+                    joinNY = (firstNY + secondNY) / miter;
+                    float clip = miterClip(joinNX, joinNY, firstNX, firstNY, len - cap, secondLength);
+                    joinNX *= clip;
+                    joinNY *= clip;
+                }
+                section(START, xs[0], ys[0], firstNX, firstNY);
+                section(CAP, xs[0] + cap * alongX, ys[0] + cap * alongY, firstNX, firstNY);
+                section(JOIN, xs[1], ys[1], joinNX, joinNY);
+            }
+
+            private void section(int index, float x, float y, float normalX, float normalY) {
+                // The stroke shader reads the model uniform as center.xy/normal.xy columns.
+                int column = 4 * (index - 1);
+                matrix[column] = x;
+                matrix[column + 1] = y;
+                matrix[column + 2] = normalX;
+                matrix[column + 3] = normalY;
+            }
+
+            private static float miterClip(float mx, float my, float nx, float ny, float before, float after) {
+                float extension = OUTER * Math.abs(mx * ny - my * nx);
+                float limit = .45f * Math.min(before, after);
+                return extension > limit ? limit / extension : 1;
+            }
+
+            private void rebuild(float[] xs, float[] ys, int count, float tipScale) {
+                size = count;
+                this.tipScale = tipScale;
+                if (count > 2) {
+                    System.arraycopy(xs, 1, pathX, 1, count - 1);
+                    System.arraycopy(ys, 1, pathY, 1, count - 1);
+                    float dx = xs[2] - xs[1], dy = ys[2] - ys[1];
+                    secondLength = length(dx, dy);
+                    secondNX = -dy / secondLength;
+                    secondNY = dx / secondLength;
+                    float prevX = secondNX, prevY = secondNY, prevLen = secondLength;
+                    for (int i = 2; i < count - 1; i++) {
+                        dx = xs[i + 1] - xs[i];
+                        dy = ys[i + 1] - ys[i];
+                        float len = length(dx, dy);
+                        float curX = -dy / len, curY = dx / len;
+                        float miter = Math.max(.001f, 1 + prevX * curX + prevY * curY);
+                        float mx = (prevX + curX) / miter, my = (prevY + curY) / miter;
+                        float clip = miterClip(mx, my, prevX, prevY, prevLen, len);
+                        nx[i] = mx * clip;
+                        ny[i] = my * clip;
+                        prevX = curX;
+                        prevY = curY;
+                        prevLen = len;
+                    }
+                    nx[count - 1] = prevX * tipScale;
+                    ny[count - 1] = prevY * tipScale;
                 }
 
                 ((Buffer) vertices).clear();
-                quad(xs[0], ys[0], 0, capX, capY, 0, OUTER, -OUTER);
-                for (int i = 1; i < count; i++) {
-                    float ax = i == 1 ? capX : xs[i - 1], ay = i == 1 ? capY : ys[i - 1];
-                    quad(ax, ay, i - 1, xs[i], ys[i], i, OUTER, INNER);
-                    quad(ax, ay, i - 1, xs[i], ys[i], i, -INNER, -OUTER);
+                quad(START, CAP, OUTER, -OUTER);
+                for (int end = JOIN; end <= count + 1; end++) {
+                    quad(end - 1, end, OUTER, INNER);
+                    quad(end - 1, end, -INNER, -OUTER);
                 }
                 outlineQuads = 2 * (count - 1) + 1;
-                for (int i = 1; i < count; i++) {
-                    float ax = i == 1 ? capX : xs[i - 1], ay = i == 1 ? capY : ys[i - 1];
-                    quad(ax, ay, i - 1, xs[i], ys[i], i, INNER, -INNER);
-                }
+                for (int end = JOIN; end <= count + 1; end++) quad(end - 1, end, INNER, -INNER);
                 fillQuads = count - 1;
                 if (buffer == null) buffer = new Vertexbuffer(vertices);
                 else buffer.updateVertices(vertices, 0, vertices.position());
             }
 
-            private void quad(float ax, float ay, int a, float bx, float by, int b, float outer, float inner) {
-                vertex(ax + nx[a] * outer, ay + ny[a] * outer);
-                vertex(bx + nx[b] * outer, by + ny[b] * outer);
-                vertex(bx + nx[b] * inner, by + ny[b] * inner);
-                vertex(ax + nx[a] * inner, ay + ny[a] * inner);
+            private void quad(int a, int b, float outer, float inner) {
+                vertex(a, outer);
+                vertex(b, outer);
+                vertex(b, inner);
+                vertex(a, inner);
             }
 
-            private void vertex(float x, float y) { vertices.put(x).put(y).put(.5f).put(.5f); }
+            private void vertex(int section, float width) {
+                if (section <= JOIN) {
+                    vertices.put(0f).put(0f).put(section).put(width);
+                } else {
+                    int i = section - 2;
+                    vertices.put(pathX[i] + nx[i] * width).put(pathY[i] + ny[i] * width).put(0f).put(0f);
+                }
+            }
 
             // World-space vertices, not Visual's zero-sized screen-culling bounds.
             @Override public boolean isVisible() { return visible; }
 
             @Override public void draw() {
                 if (buffer == null) return;
-                white.bind();
-                NoosaScript script = NoosaScript.get();
-                script.camera(camera());
+                Camera camera = camera();
+                if (camera == null) camera = Camera.main;
+                // Keep Noosa's camera/scissor cache in sync with the ordinary images around the stroke.
+                NoosaScript.get().camera(camera);
+                RouteStrokeScript script = Script.use(RouteStrokeScript.class);
+                if (camera != null && camera.matrix != null) script.uCamera.valueM4(camera.matrix);
                 script.uModel.valueM4(matrix);
                 drawPass(script, dark, outlineQuads, 0);
                 drawPass(script, rgb, fillQuads, outlineQuads);
             }
 
-            private void drawPass(NoosaScript script, int color, int count, int offset) {
-                script.lighting((color >> 16 & 255) / 255f, (color >> 8 & 255) / 255f, (color & 255) / 255f, am, 0, 0, 0, 0);
+            private void drawPass(RouteStrokeScript script, int color, int count, int offset) {
+                script.uColorM.value4f((color >> 16 & 255) / 255f, (color >> 8 & 255) / 255f, (color & 255) / 255f, am);
                 script.drawQuadSet(buffer, count, offset);
             }
 
@@ -737,5 +796,26 @@ final class NativePartyOverlay {
 
         private static float x(int cell, Wire.Snapshot view) { return (cell % view.width + .5f) * TILE; }
         private static float y(int cell, Wire.Snapshot view) { return (cell / view.width + .5f) * TILE; }
+    }
+
+    /** Static world vertices use section 0; three live cross-sections share uniform center/normal pairs. */
+    public static final class RouteStrokeScript extends NoosaScript {
+        @Override protected String shader() {
+            return "uniform mat4 uCamera;\n"
+                    + "uniform mat4 uModel;\n"
+                    + "attribute vec4 aXYZW;\n"
+                    + "attribute vec2 aUV;\n"
+                    + "void main() {\n"
+                    + "  vec2 p = aXYZW.xy;\n"
+                    + "  if (aUV.x > 0.5) {\n"
+                    + "    vec4 s = aUV.x < 1.5 ? uModel[0] : (aUV.x < 2.5 ? uModel[1] : uModel[2]);\n"
+                    + "    p = s.xy + aUV.y * s.zw;\n"
+                    + "  }\n"
+                    + "  gl_Position = uCamera * vec4(p, 0.0, 1.0);\n"
+                    + "}\n//\n"
+                    + "#ifdef GL_ES\nprecision mediump float;\n#endif\n"
+                    + "uniform vec4 uColorM;\n"
+                    + "void main() { gl_FragColor = uColorM; }\n";
+        }
     }
 }

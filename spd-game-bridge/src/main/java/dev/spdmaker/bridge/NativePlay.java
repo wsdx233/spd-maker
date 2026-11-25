@@ -65,6 +65,7 @@ public final class NativePlay {
         void created(GameScene scene);
         boolean leaving();
         void update(GameScene scene, SceneAccess access);
+        void finishUpdate(SceneAccess access);
         void updateInterlevel();
         void updateAlchemy(AlchemyScene scene);
         void alchemyAction(int target);

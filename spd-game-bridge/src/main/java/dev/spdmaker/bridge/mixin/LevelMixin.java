@@ -43,6 +43,13 @@ abstract class LevelMixin implements ModDataComponent.Holder {
         return spdBridge$data;
     }
 
+    @Redirect(method = "updateFieldOfView", at = @At(value = "INVOKE",
+            target = "Lcom/shatteredpixel/shatteredpixeldungeon/mechanics/ShadowCaster;castShadow(III[Z[ZI)V"),
+            require = 1, allow = 1)
+    private void spdBridge$castRoomSight(int x, int y, int width, boolean[] visible, boolean[] blocking, int radius) {
+        Authority.castSight((Level) (Object) this, x, y, width, visible, blocking, radius);
+    }
+
     @Redirect(method = "createMob()Lcom/shatteredpixel/shatteredpixeldungeon/actors/mobs/Mob;", at = @At(value = "INVOKE",
             target = "Lcom/watabou/utils/Reflection;newInstance(Ljava/lang/Class;)Ljava/lang/Object;"))
     private Object spdBridge$rollMob(Class<?> vanillaType) {

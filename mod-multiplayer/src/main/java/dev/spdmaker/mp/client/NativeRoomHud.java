@@ -15,6 +15,7 @@ import com.watabou.noosa.Group;
 import com.watabou.noosa.Image;
 import com.watabou.utils.RectF;
 import com.watabou.utils.Signal;
+import dev.spdmaker.bridge.FrameTrace;
 import dev.spdmaker.bridge.NativePlay;
 import dev.spdmaker.mp.protocol.Wire;
 import java.util.ArrayList;
@@ -70,8 +71,13 @@ final class NativeRoomHud extends Group {
     }
 
     @Override public void draw() {
-        layoutHud(); // Native tags and the wrapping log can change during vanilla's update.
-        super.draw();
+        long start = FrameTrace.begin();
+        try {
+            layoutHud(); // Native tags and the wrapping log can change during vanilla's update.
+            super.draw();
+        } finally {
+            FrameTrace.end(FrameTrace.Phase.ROOM_HUD, start);
+        }
     }
 
     private void layoutHud() {
