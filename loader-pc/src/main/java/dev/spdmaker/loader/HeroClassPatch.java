@@ -1,8 +1,5 @@
 package dev.spdmaker.loader;
 
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.function.Consumer;
@@ -10,7 +7,6 @@ import java.util.function.Function;
 import java.util.function.IntFunction;
 
 import net.fabricmc.loader.impl.game.patch.GamePatch;
-import net.fabricmc.loader.impl.game.patch.GameTransformer;
 import net.fabricmc.loader.impl.launch.FabricLauncher;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
@@ -110,17 +106,11 @@ final class HeroClassPatch extends GamePatch implements Opcodes {
         patch(source, emit, "ui/Icons", node -> mapSwitches(node, "get"));
     }
 
-    void export(Path output, GameTransformer transformer) throws IOException {
-        for (String internalName : patched) {
-            Path target = output.resolve(internalName + ".class");
-            Files.createDirectories(target.getParent());
-            Files.write(target, transformer.transform(internalName.replace('/', '.')));
-        }
-    }
+    Set<String> targets() { return patched; }
 
     private void patch(Function<String, ClassNode> source, Consumer<ClassNode> emit,
             String relativeName, Consumer<ClassNode> action) {
-        ClassNode node = source.apply((SPD + relativeName).replace('/', '.'));
+        ClassNode node = source.apply(SPD + relativeName);
         if (node == null) throw new IllegalStateException("Missing SPD hero patch target: " + relativeName);
         action.accept(node);
         emit.accept(node);

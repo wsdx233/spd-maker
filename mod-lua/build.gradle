@@ -1,16 +1,35 @@
 apply from: rootProject.file('gradle/pc-java.gradle')
 
-configurations { cobalt }
+configurations {
+    cobalt
+    luaGenerated { transitive = false }
+    luaTestOverlay { transitive = false }
+}
 dependencies {
     compileOnly project(':spd-api')
+    compileOnly files(spdGameJar)
+    luaGenerated project(path: ':spd-instrumentation', configuration: 'luaGenerated')
+    luaTestOverlay project(path: ':spd-instrumentation', configuration: 'luaOverlay')
     compileOnly 'org.json:json:20170516'
     cobalt 'cc.tweaked:cobalt:0.9.10@jar'
     // The embedded engine requires Java 17; our own sources still target Java 11 / ART.
     compileOnly files(configurations.cobalt)
     testImplementation project(':spd-api')
+    testImplementation project(':spd-game-bridge')
     testImplementation 'junit:junit:4.13.2'
     testImplementation files(configurations.cobalt)
+    testCompileOnly files(spdGameJar)
     testRuntimeOnly 'org.json:json:20170516'
+    testRuntimeOnly files(spdGameJar)
+}
+
+// A single build output supplies both precompiled classes and their dispatch tables.
+sourceSets.main.output.dir(configurations.luaGenerated)
+tasks.named('test', Test) {
+    classpath = files(configurations.luaTestOverlay, classpath)
+    def examples = rootProject.file('example-mods')
+    inputs.files(fileTree(examples) { exclude '**/build/**', '**/.gradle/**' })
+    systemProperty 'spd.testExamples', examples.absolutePath
 }
 
 // Keep a single implementation on Knot and ART, without a module descriptor or a JNI backend.

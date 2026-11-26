@@ -28,6 +28,8 @@ import com.watabou.gltextures.TextureCache;
 import com.watabou.noosa.Game;
 import com.watabou.noosa.Image;
 import com.watabou.utils.RectF;
+import dev.spdmaker.api.ModRuntime;
+import dev.spdmaker.api.SpriteRegistry;
 import dev.spdmaker.bridge.FrameTrace;
 import dev.spdmaker.bridge.NativePlay;
 import dev.spdmaker.bridge.RoomEffects.Event;
@@ -718,10 +720,13 @@ final class NativeRoom implements NativePlay.Controller {
     }
 
     @Override public SmartTexture weaponTexture(String id) {
+        SpriteRegistry.ItemImage local = ModRuntime.sprites().item(id);
+        if (local != null && client.hasMatchedAsset(local.texture)) return TextureCache.get(local.texture);
         return roomTexture(client.itemTexture(id));
     }
 
     @Override public SmartTexture assetTexture(String qualifiedPath) {
+        if (client.hasMatchedAsset(qualifiedPath)) return TextureCache.get(qualifiedPath);
         return roomTexture(client.assetTexture(qualifiedPath));
     }
 

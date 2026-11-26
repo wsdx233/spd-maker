@@ -5,9 +5,8 @@ include ':spd-api', ':spd-game-bridge', ':loader-pc:api-host', ':loader-android-
 include ':example-mods:hero-demo'
 include ':example-mods:milestone3-java'
 include ':example-mods:content-showcase:java'
-include ':mod-lua'
-include ':mp-protocol', ':mp-transport', ':mod-multiplayer'
-
+include ':mod-lua', ':mod-multiplayer', ':mp-protocol', ':mp-transport'
+include ':spd-instrumentation'
 dependencyResolutionManagement {
     repositories {
         maven { url = uri('https://maven.fabricmc.net/'); content { includeGroup 'net.fabricmc' } }

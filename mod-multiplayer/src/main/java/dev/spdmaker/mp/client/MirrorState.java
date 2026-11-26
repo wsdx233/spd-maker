@@ -12,6 +12,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 /** The connection's atomic, bounded native baseline. No game objects are deserialized here. */
@@ -22,6 +23,7 @@ final class MirrorState {
     final int revision, depth, branch;
     final int baselineRevision;
     final byte[] effects;
+    final Set<String> matchedMods;
     // Indexed by segment ID minus one: owned binary/remote bytes or immutable local JSON.
     private final Object[] sections;
     private final List<EffectFrame> history;
@@ -29,7 +31,7 @@ final class MirrorState {
     NativeMirror.Snapshot prepared;
 
     private MirrorState(int revision, int depth, int branch, int baselineRevision, Object[] sections,
-                        byte[] effects, List<EffectFrame> history) {
+                        byte[] effects, List<EffectFrame> history, Set<String> matchedMods) {
         this.revision = revision;
         this.depth = depth;
         this.branch = branch;
@@ -37,9 +39,14 @@ final class MirrorState {
         this.sections = sections;
         this.effects = effects;
         this.history = history;
+        this.matchedMods = matchedMods;
     }
 
     static MirrorState apply(MirrorState current, Wire.Mirror frame) throws IOException {
+        return apply(current, frame, Collections.emptySet());
+    }
+
+    private static MirrorState apply(MirrorState current, Wire.Mirror frame, Set<String> matchedMods) throws IOException {
         checkLineage(current, frame.revision, frame.baseRevision, frame.depth, frame.branch);
         Object[] replacements = new Object[MirrorSections.FEATURES];
         int remaining = Wire.MAX_MIRROR_UNCOMPRESSED_BYTES;
@@ -58,11 +65,11 @@ final class MirrorState {
             replacements[id - 1] = segment.inflate();
             remaining -= segment.uncompressedLength;
         }
-        return apply(current, frame.revision, frame.baseRevision, frame.depth, frame.branch, replacements);
+        return apply(current, frame.revision, frame.baseRevision, frame.depth, frame.branch, replacements, matchedMods);
     }
 
-    static MirrorState prepareRemote(MirrorState current, Wire.Mirror frame) throws IOException {
-        MirrorState next = apply(current, frame);
+    static MirrorState prepareRemote(MirrorState current, Wire.Mirror frame, Set<String> matchedMods) throws IOException {
+        MirrorState next = apply(current, frame, matchedMods);
         next.prepared = NativeMirror.prepare(next, current == null ? null : current.prepared);
         if (next.effects != null) {
             next.history.get(next.history.size() - 1).decoded = RoomEffects.decodeWire(next.effects, next.prepared.cells());
@@ -70,9 +77,9 @@ final class MirrorState {
         return next;
     }
 
-    static MirrorState applyLocal(MirrorState current, LocalMirror frame) throws IOException {
+    static MirrorState applyLocal(MirrorState current, LocalMirror frame, Set<String> matchedMods) throws IOException {
         checkLineage(current, frame.revision, frame.baseRevision, frame.depth, frame.branch);
-        return apply(current, frame.revision, frame.baseRevision, frame.depth, frame.branch, frame.takeSections());
+        return apply(current, frame.revision, frame.baseRevision, frame.depth, frame.branch, frame.takeSections(), matchedMods);
     }
 
     private static void checkLineage(MirrorState current, int revision, int baseRevision, int depth, int branch) throws IOException {
@@ -84,7 +91,7 @@ final class MirrorState {
 
     /** Both transports install only bounded, validated replacements, with unchanged sections shared. */
     private static MirrorState apply(MirrorState current, int revision, int baseRevision, int depth, int branch,
-                                     Object[] next) throws IOException {
+                                     Object[] next, Set<String> matchedMods) throws IOException {
         boolean reset = baseRevision == 0;
         if (next == null || next.length != MirrorSections.FEATURES) throw new IOException("Invalid native mirror sections");
         byte[] effects = binary(next[RoomEffects.SEGMENT - 1]);
@@ -122,7 +129,8 @@ final class MirrorState {
             nextHistory.add(new EffectFrame(revision, now, effects));
             history = nextHistory;
         }
-        return new MirrorState(revision, depth, branch, reset ? revision : current.baselineRevision, next, effects, history);
+        return new MirrorState(revision, depth, branch, reset ? revision : current.baselineRevision, next, effects, history,
+                matchedMods);
     }
 
     private static byte[] binary(Object section) throws IOException {

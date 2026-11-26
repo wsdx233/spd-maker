@@ -106,8 +106,8 @@ def runtimeJar = tasks.register('kernelRuntimeJar', Jar) {
         exclude 'dev/spdmaker/bridge/mixin/**'
     }
     from(zipTree(luaJar)) {
-        include 'dev/spdmaker/lua/**/*.class', 'org/squiddev/cobalt/**/*.class',
-                'cc/tweaked/cobalt/**/*.class', 'META-INF/LICENSE-Cobalt.txt'
+        include 'dev/spdmaker/lua/**/*.class', 'dev/spdmaker/lua/universal-methods.tsv', 'dev/spdmaker/lua/proxies.tsv',
+                'org/squiddev/cobalt/**/*.class', 'cc/tweaked/cobalt/**/*.class', 'META-INF/LICENSE-Cobalt.txt'
         exclude stringEntry
     }
     from(zipTree(new File(dist, 'builtin/mod-multiplayer.jar'))) {
@@ -126,7 +126,6 @@ def buildApk = tasks.register('buildKernelDebug', GradleBuild) {
     startParameter.projectProperties += [
         kernelGame: game.absolutePath,
         kernelWoven: woven.get().asFile.absolutePath,
-        kernelWeavePlan: weavePlan.absolutePath,
         kernelRuntime: runtimeJar.get().archiveFile.get().asFile.absolutePath,
         kernelPcLibraries: new File(dist, 'lib').absolutePath,
         kernelHost: project.file('src/main/java').absolutePath,
@@ -157,7 +156,6 @@ def buildTier3 = tasks.register('buildTier3KernelDebug', GradleBuild) {
     startParameter.projectProperties += [
         kernelGame: game.absolutePath,
         kernelWoven: woven.get().asFile.absolutePath,
-        kernelWeavePlan: weavePlan.absolutePath,
         kernelRuntime: runtimeJar.get().archiveFile.get().asFile.absolutePath,
         kernelPcLibraries: new File(dist, 'lib').absolutePath,
         kernelHost: project.file('src/main/java').absolutePath,

@@ -3,6 +3,7 @@
   "id": "fps-indicator",
   "version": "1.0.0",
   "environment": "client",
+  "multiplayer": "client_only",
   "platform": "universal",
   "depends": { "spd_lua": "=1.0.0" },
   "lua_entry": "main.lua"

@@ -10,12 +10,16 @@ public final class LauncherLua {
     public static String validate(File root) throws IOException {
         LuaPack pack = LuaPack.directory(root, "android");
         LuaPack.Manifest manifest = pack.manifest;
-        if (manifest == null || !manifest.hooks.isEmpty()) {
-            throw new IOException("Expected an Android-compatible Lua pack without bytecode hooks.");
-        }
+        if (manifest == null) throw new IOException("Expected an Android-compatible Lua pack.");
         ScriptRuntime.Program program = ScriptRuntime.compile(pack);
-        if (!program.hookIds().isEmpty()) throw new IOException("Android does not support Lua bytecode hooks.");
-        pack.validate(program.requiredResources());
-        return manifest.id;
+        try {
+            if (!program.hookIds().isEmpty()) {
+                throw new IOException("Legacy spd.hook requires PC; use spd.hook_method on Android.");
+            }
+            pack.validate(program.requiredResources());
+            return manifest.id;
+        } finally {
+            program.retire();
+        }
     }
 }

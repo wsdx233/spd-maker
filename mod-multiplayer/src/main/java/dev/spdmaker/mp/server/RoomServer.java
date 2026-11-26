@@ -40,6 +40,7 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
     private final Long fixedSeed;
     private final Wire.Mode mode;
     private final LuaMods.RoomShare share;
+    private final Map<String, String> requiredMods;
     private final List<Pack> packs = new ArrayList<>();
     private final ArrayBlockingQueue<Inbound> inbox = new ArrayBlockingQueue<>(128);
     private final RemoteOutbox outbox = new RemoteOutbox();
@@ -68,11 +69,13 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
     private volatile boolean closed;
     private String failure;
 
-    private RoomServer(String version, Long fixedSeed, Wire.Mode mode, LuaMods.RoomShare share) {
+    private RoomServer(String version, Long fixedSeed, Wire.Mode mode, LuaMods.RoomShare share) throws IOException {
         this.version = version;
         this.fixedSeed = fixedSeed;
         this.mode = java.util.Objects.requireNonNull(mode);
         this.share = share;
+        requiredMods = share.requiredMods();
+        Wire.validateRequiredMods(requiredMods);
         for (LuaRoomPacks.Archive archive : share.archives()) packs.add(new Pack(archive));
     }
 
@@ -129,7 +132,7 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
     @Override public void opened(NettyTransport.Peer peer) { enqueue(peer, 0, null); }
     @Override public void closed(NettyTransport.Peer peer) { enqueue(peer, 1, null); }
     @Override public void received(NettyTransport.Peer peer, byte[] payload) {
-        if (payload.length > MAX_INBOUND) peer.close();
+        if (payload.length > MAX_INBOUND && !Wire.isBoundedHelloFrame(payload)) peer.close();
         else enqueue(peer, 2, payload);
     }
 
@@ -399,6 +402,11 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
             reject(connection, "Incompatible multiplayer protocol or SPD version", now);
             return;
         }
+        Wire.ModMismatch mismatch = RoomRules.requiredModMismatch(requiredMods, hello.requiredMods);
+        if (mismatch != null) {
+            reject(connection, mismatch, now);
+            return;
+        }
         String name = hello.name.trim();
         if (!RoomRules.name(name) || HeroArchetypes.roomClass(hello.heroClass) == null
                 || hello.heroClass == Wire.MODDED_HERO && !hello.archetypeId.equals(HeroArchetypes.configuredId())) {
@@ -433,7 +441,7 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         }
         connection.player = player;
         connection.deadline = now + RoomRules.PACK_DEADLINE_NANOS;
-        if (send(connection, new Wire.Welcome(player.id, player.token))) nextPack(connection);
+        if (send(connection, new Wire.Welcome(player.id, player.token, requiredMods))) nextPack(connection);
     }
 
     private void nextPack(Connection connection) {
@@ -985,7 +993,11 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
     }
 
     private void reject(Connection connection, String reason, long now) {
-        if (send(connection, new Wire.Error(reason))) connection.deadline = now + ERROR_LINGER;
+        reject(connection, new Wire.Error(reason), now);
+    }
+
+    private void reject(Connection connection, Wire.Packet packet, long now) {
+        if (send(connection, packet)) connection.deadline = now + ERROR_LINGER;
         connection.rejected = true;
     }
 

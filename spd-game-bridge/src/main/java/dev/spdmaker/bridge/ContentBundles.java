@@ -6,6 +6,7 @@ import com.watabou.utils.Reflection;
 import dev.spdmaker.api.ModRuntime;
 import dev.spdmaker.api.Names;
 import dev.spdmaker.api.item.ItemSpec;
+import dev.spdmaker.lua.LuaProxyRuntime;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -64,13 +65,15 @@ public final class ContentBundles {
     }
 
     public static String id(Object object) {
-        return object instanceof Content ? ((Content) object).contentId() : null;
+        return object instanceof Content ? ((Content) object).contentId() : LuaProxyRuntime.classId(object);
     }
 
     /** Creates a fresh item by ID; unknown or non-item IDs return null. */
     public static Item newItem(String id) {
         if (!Names.isQualifiedId(id)) return null;
         if (id.startsWith("vanilla:")) return VanillaIds.newItem(id);
+        Object proxy = LuaProxyRuntime.newItem(id);
+        if (proxy instanceof Item) return (Item) proxy;
         ItemSpec spec = ModRuntime.itemSpec(id);
         if (spec == null) {
             if (ModRuntime.plant(id) != null) return LevelFeatures.newSeed(id);

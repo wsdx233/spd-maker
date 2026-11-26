@@ -112,6 +112,7 @@ import dev.spdmaker.bridge.RoomItemArt;
 import dev.spdmaker.bridge.RoomMusic;
 import dev.spdmaker.bridge.RoomVisuals;
 import dev.spdmaker.bridge.SentryPresentation;
+import dev.spdmaker.lua.LuaProxyRuntime;
 import dev.spdmaker.mp.protocol.MirrorGrid;
 import dev.spdmaker.mp.protocol.MirrorSections;
 import dev.spdmaker.mp.protocol.Wire;
@@ -711,6 +712,7 @@ final class NativeMirror {
 
         Snapshot(MirrorState state, Snapshot previous) throws IOException, JSONException {
             this.state = state;
+            if (previous != null && !state.matchedMods.equals(previous.state.matchedMods)) previous = null;
             if (state.depth < 1 || state.depth > FloorSpec.MAX_DEPTH || state.branch < 0 || state.branch > FloorSpec.MAX_BRANCH) {
                 throw invalid("floor identifier");
             }
@@ -753,7 +755,7 @@ final class NativeMirror {
 
         private <T> Part<T> part(int id, Part<T> retained, PartReader<T> reader) throws IOException, JSONException {
             if (retained == null) {
-                Check check = new Check(map, remaining);
+                Check check = new Check(map, remaining, state.matchedMods);
                 JSONObject raw = id == MirrorSections.MAP ? map.meta.raw : json(state.text(id));
                 check.tree(raw, 0, id == MirrorSections.INVENTORY);
                 retained = new Part<>(reader.read(check, raw), check);
@@ -1655,7 +1657,7 @@ final class NativeMirror {
         boolean changed = false;
         for (Blob blob : level.blobs.values()) {
             RegisteredBlob.RoomArt art = blob instanceof RegisteredBlob ? ((RegisteredBlob) blob).roomArt() : null;
-            BlobData data = new BlobData(blob.getClass(), art, fov.length);
+            BlobData data = new BlobData(blob.getClass(), art, null, fov.length);
             for (int i = 0; i < fov.length; i++) {
                 int density = blob.cur[i];
                 if (fov[i] && (cells == null || !cells.get(i))) {
@@ -1668,7 +1670,8 @@ final class NativeMirror {
         for (BlobData blob : reveal) {
             for (int cell = cells.nextSetBit(0); cell >= 0; cell = cells.nextSetBit(cell + 1)) {
                 if (blob.density[cell] == 0) continue;
-                BlobData data = next.computeIfAbsent(blob.key(), key -> new BlobData(blob.type, blob.art, fov.length));
+                BlobData data = next.computeIfAbsent(blob.key(), key -> new BlobData(blob.type, blob.art, blob.lua, fov.length));
+                if (blob.lua != null) data.lua = blob.lua;
                 data.density[cell] = blob.density[cell];
                 data.volume += blob.density[cell];
                 changed = true;
@@ -1695,8 +1698,16 @@ final class NativeMirror {
                     if (blob != null) remove(blob.emitter);
                     blob = RegisteredBlob.mirror(record.art);
                 }
-            } else if (blob == null) blob = Reflection.newInstance(record.type);
+            } else if (blob == null || record.lua != null && !Objects.equals(LuaProxyRuntime.classId(blob),
+                    record.lua.optString(LuaProxyRuntime.CLASS_KEY))) {
+                if (blob != null) remove(blob.emitter);
+                blob = Reflection.newInstance(record.type);
+            }
             if (blob == null) throw invalid("could not create native blob");
+            if (record.lua != null) {
+                LuaProxyRuntime.restoreMirrorState((LuaProxyRuntime.Instance) blob,
+                        record.lua.optString(LuaProxyRuntime.CLASS_KEY), record.lua.optString(LuaProxyRuntime.STATE_KEY));
+            }
             blob.cur = record.density.clone(); // The validated record can also be read by the receive lane.
             blob.volume = record.volume;
             blob.area.setEmpty();
@@ -2102,12 +2113,14 @@ final class NativeMirror {
     private static final class BlobData {
         final Class<? extends Blob> type;
         final RegisteredBlob.RoomArt art;
+        JSONObject lua;
         final int[] density;
         int volume;
 
-        BlobData(Class<? extends Blob> type, RegisteredBlob.RoomArt art, int cells) {
+        BlobData(Class<? extends Blob> type, RegisteredBlob.RoomArt art, JSONObject lua, int cells) {
             this.type = type;
             this.art = art;
+            this.lua = lua;
             density = new int[cells];
         }
 
@@ -2159,13 +2172,15 @@ final class NativeMirror {
 
     private static final class Check {
         private final MapData map;
+        private final Set<String> matchedMods;
         private final IdentityHashMap<JSONObject, Class<?>> types = new IdentityHashMap<>();
         private final IdentityHashMap<JSONObject, Map<String, Class<?>>> references = new IdentityHashMap<>();
         private int nodes;
         private final int budget;
-        Check(MapData map, int budget) {
+        Check(MapData map, int budget, Set<String> matchedMods) {
             this.map = map;
             this.budget = budget;
+            this.matchedMods = matchedMods;
         }
 
         MapMetadata map() throws IOException {
@@ -2437,7 +2452,7 @@ final class NativeMirror {
                             string(data, ContentBundles.ROOM_DESCRIPTION, ContentBundles.MAX_ROOM_DESCRIPTION),
                             integer(data, RegisteredBlob.ROOM_COLOR, 0, 0xFFFFFF), style);
                 }
-                BlobData blob = new BlobData(type, art, map.cells);
+                BlobData blob = new BlobData(type, art, data.has(LuaProxyRuntime.CLASS_KEY) ? data : null, map.cells);
                 if (!blobTypes.add(blob.key())) throw invalid("duplicate blob");
                 for (int i = 0; i < cur.length(); i++) {
                     int volume = integer(cur.opt(i), 0, 65_535, "blob volume");
@@ -2487,7 +2502,18 @@ final class NativeMirror {
                 JSONObject data = (JSONObject) value;
                 if (data.length() > 512) throw invalid("unsupported native record");
                 Class<?> owner = null;
-                if (data.has(ContentBundles.ID) || data.has(ContentBundles.KIND)) {
+                if (data.has(LuaProxyRuntime.CLASS_KEY) || data.has(LuaProxyRuntime.STATE_KEY)) {
+                    if (data.has(ContentBundles.ID) || data.has(ContentBundles.KIND)) throw invalid("mixed mod record types");
+                    String id = string(data, LuaProxyRuntime.CLASS_KEY, Wire.MAX_CONTENT_ID);
+                    int split = id.indexOf(':');
+                    if (split <= 0 || !matchedMods.contains(id.substring(0, split))) {
+                        throw invalid("Lua class owner did not match the room manifest: " + id);
+                    }
+                    owner = LuaProxyRuntime.mirrorType(id, string(data, TYPE, 200));
+                    if (owner == null || !allowedObject(owner) || !(data.opt(LuaProxyRuntime.STATE_KEY) instanceof String)) {
+                        throw invalid("unmatched Lua class record: " + id);
+                    }
+                } else if (data.has(ContentBundles.ID) || data.has(ContentBundles.KIND)) {
                     owner = registeredRecord(data);
                 } else if (data.has(TYPE)) {
                     owner = vanillaType(string(data, TYPE, 200));
@@ -2504,6 +2530,8 @@ final class NativeMirror {
                     String key = it.next();
                     if (key.length() > 160) throw invalid("record key too long");
                     Object child = data.opt(key);
+                    if (owner != null && LuaProxyRuntime.Instance.class.isAssignableFrom(owner)
+                            && key.equals(LuaProxyRuntime.STATE_KEY)) continue; // Bounded by mirror payload and scalar state limits.
                     if (owner == SentryRoom.Sentry.class && key.equals("room")) {
                         charge(6, depth + 2); // Fixed object with five validated scalar fields.
                         continue;
@@ -2544,6 +2572,9 @@ final class NativeMirror {
                     }
                     if (Armor.class.isAssignableFrom(owner) && data.has("glyph")) {
                         type(object(data.opt("glyph"), "armor glyph"), Armor.Glyph.class);
+                    }
+                    if (Armor.class.isAssignableFrom(owner) && data.has(LuaProxyRuntime.CLASS_KEY)) {
+                        integer(data, "spd.lua.armor_tier", 1, 5);
                     }
                     if (Weapon.class.isAssignableFrom(owner) && data.has("enchantment")) {
                         type(object(data.opt("enchantment"), "weapon enchantment"), Weapon.Enchantment.class);

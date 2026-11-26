@@ -2,6 +2,7 @@ package dev.spdmaker.mp.client;
 
 import dev.spdmaker.bridge.FrameTrace;
 import dev.spdmaker.bridge.HeroArchetypes;
+import dev.spdmaker.lua.LuaMods;
 import dev.spdmaker.lua.LuaRoomPacks;
 import dev.spdmaker.mp.RoomRules;
 import dev.spdmaker.mp.protocol.Wire;
@@ -34,6 +35,7 @@ public final class RoomClient implements AutoCloseable {
 
     private final URI uri;
     private final RoomServer localServer;
+    private final LuaMods.ClientRoom luaRoom;
     private final String version;
     private final String name;
     private final int heroClass;
@@ -70,6 +72,7 @@ public final class RoomClient implements AutoCloseable {
     private long snapshotReceived;
     private int answeredPrompt;
     private int quickslotInFlight;
+    private Wire.ModMismatch modMismatch;
     private boolean welcomed;
     private boolean ready;
     private boolean joined;
@@ -90,7 +93,17 @@ public final class RoomClient implements AutoCloseable {
         if (version.isEmpty() || !RoomRules.name(this.name) || HeroArchetypes.roomClass(heroClass) == null) {
             throw new IllegalArgumentException("Choose a valid player name and class");
         }
-        connect(System.nanoTime());
+        luaRoom = LuaMods.beginClientRoom();
+        try {
+            Wire.validateRequiredMods(luaRoom.requiredMods());
+            connect(System.nanoTime());
+        } catch (IOException error) {
+            luaRoom.close();
+            throw new IllegalArgumentException(error.getMessage(), error);
+        } catch (RuntimeException | LinkageError error) {
+            luaRoom.close();
+            throw error;
+        }
     }
 
     public Wire.Snapshot snapshot() { return snapshot; }
@@ -157,6 +170,7 @@ public final class RoomClient implements AutoCloseable {
     }
     byte[] itemTexture(String contentId) { return textures.get(contentId); }
     byte[] assetTexture(String qualifiedPath) { return assets.get(qualifiedPath); }
+    boolean hasMatchedAsset(String path) { return luaRoom.hasMatchedAsset(path); }
 
     Wire.MarkCell mapMark(int color, long now) {
         return joined && now - markExpires[color] < 0 ? marks[color] : null;
@@ -184,7 +198,7 @@ public final class RoomClient implements AutoCloseable {
                 if (event == null) break;
                 if (event.kind == Event.OPEN) {
                     peer = event.peer;
-                    send(new Wire.Hello(Wire.VERSION, version, name, token, heroClass, archetypeId));
+                    send(new Wire.Hello(Wire.VERSION, version, name, token, heroClass, archetypeId, luaRoom.requiredMods()));
                 } else if (event.kind == Event.CLOSED) {
                     offline(now, "Disconnected");
                 } else if (event.kind == Event.LOCAL_SNAPSHOT || event.kind == Event.LOCAL_MIRROR) {
@@ -196,7 +210,7 @@ public final class RoomClient implements AutoCloseable {
                         try {
                             LocalMirror frame = (LocalMirror) event.data;
                             checkMirror(frame.revision, frame.depth, frame.branch);
-                            acceptMirror(MirrorState.applyLocal(mirror, frame), frame.baseRevision);
+                            acceptMirror(MirrorState.applyLocal(mirror, frame, luaRoom.matchedMods()), frame.baseRevision);
                             deadline = now + RoomRules.IDLE_NANOS;
                         } finally {
                             FrameTrace.end(FrameTrace.Phase.MIRROR_INGEST, start);
@@ -229,7 +243,10 @@ public final class RoomClient implements AutoCloseable {
     }
 
     private void accept(Wire.Packet packet, long now) throws IOException {
-        if (packet instanceof Wire.Error) {
+        if (packet instanceof Wire.ModMismatch) {
+            if (welcomed) throw new IOException("Unexpected required Lua mismatch");
+            rejectMods((Wire.ModMismatch) packet);
+        } else if (packet instanceof Wire.Error) {
             String text = ((Wire.Error) packet).reason;
             if (!RoomRules.chat(text)) throw new IOException("Invalid error text");
             if (joined) {
@@ -243,6 +260,12 @@ public final class RoomClient implements AutoCloseable {
             Wire.Welcome hello = (Wire.Welcome) packet;
             if (!RoomRules.token(hello.resumeToken) || (!token.isEmpty() && (!token.equals(hello.resumeToken)
                     || playerId != hello.playerId))) throw new IOException("Unexpected room identity");
+            Wire.ModMismatch mismatch = RoomRules.requiredModMismatch(hello.requiredMods, luaRoom.requiredMods());
+            if (mismatch != null) {
+                rejectMods(mismatch);
+                return;
+            }
+            luaRoom.markMatched();
             playerId = hello.playerId;
             token = hello.resumeToken;
             welcomed = true;
@@ -250,7 +273,8 @@ public final class RoomClient implements AutoCloseable {
             if (packet instanceof Wire.PackStart && download == null) {
                 Wire.PackStart pack = (Wire.PackStart) packet;
                 boolean textures = LuaRoomPacks.WEAPON_TEXTURES.equals(pack.id);
-                if (!LuaRoomPacks.isPackId(pack.id) || (!textures && sharedLuaCount() >= LuaRoomPacks.MAX_PACKS)
+                if (!LuaRoomPacks.isPackId(pack.id) || luaRoom.requiredMods().containsKey(pack.id)
+                        || (!textures && sharedLuaCount() >= LuaRoomPacks.MAX_PACKS)
                         || !packIds.add(pack.id) || pack.length > LuaRoomPacks.MAX_TRANSFER_BYTES - transferBytes) {
                     throw new IOException("Invalid room pack declaration");
                 }
@@ -465,7 +489,7 @@ public final class RoomClient implements AutoCloseable {
     }
 
     private void connect(long now) {
-        Attempt opening = new Attempt(local());
+        Attempt opening = new Attempt(local(), luaRoom.requiredMods());
         attempt = opening;
         deadline = now + RoomRules.PACK_DEADLINE_NANOS;
         if (local()) opening.connect(uri, localServer);
@@ -484,6 +508,13 @@ public final class RoomClient implements AutoCloseable {
         } else fail(cause);
     }
 
+    Wire.ModMismatch modMismatch() { return modMismatch; }
+
+    private void rejectMods(Wire.ModMismatch mismatch) {
+        modMismatch = mismatch;
+        fail("Required Lua mods do not match");
+    }
+
     private void fail(String message) {
         close();
         status = message;
@@ -494,6 +525,7 @@ public final class RoomClient implements AutoCloseable {
         attempt = null;
         peer = null;
         joined = ready = welcomed = false;
+        luaRoom.clearMatch();
         pingMillis = -1;
         nextPing = 0;
         download = null;
@@ -529,6 +561,7 @@ public final class RoomClient implements AutoCloseable {
         chat.clear();
         messageView = Collections.emptyList();
         status = "Room closed";
+        luaRoom.close();
     }
 
     private static void background(String name, Runnable task) {
@@ -555,12 +588,14 @@ public final class RoomClient implements AutoCloseable {
         final ArrayBlockingQueue<Event> events;
         private final ArrayBlockingQueue<Event> raw;
         private final Thread decoder;
+        private final Map<String, String> requiredMods;
         volatile Exception failure;
         volatile int decodingMirrorRevision;
         private volatile boolean cancelled;
         private NettyTransport.Endpoint endpoint;
 
-        Attempt(boolean local) {
+        Attempt(boolean local, Map<String, String> requiredMods) {
+            this.requiredMods = requiredMods;
             events = new ArrayBlockingQueue<>(local ? 24 : 8);
             raw = local ? null : new ArrayBlockingQueue<>(24);
             decoder = local ? null : new Thread(this::decode, "spd-room-decode");
@@ -570,6 +605,7 @@ public final class RoomClient implements AutoCloseable {
         private void decode() {
             MirrorState baseline = null;
             Wire.RoomState state = null;
+            boolean matched = false;
             try {
                 while (!cancelled) {
                     Event event = raw.take();
@@ -580,10 +616,20 @@ public final class RoomClient implements AutoCloseable {
                     }
                     try {
                         Wire.Packet packet = Wire.decode((byte[]) event.data);
+                        if (!matched) {
+                            if (packet instanceof Wire.Welcome) {
+                                matched = requiredMods.equals(((Wire.Welcome) packet).requiredMods);
+                            } else if (!(packet instanceof Wire.Error) && !(packet instanceof Wire.ModMismatch)) {
+                                throw new IOException("Expected required Lua manifest");
+                            }
+                            events.put(new Event(Event.PACKET, event.peer, packet));
+                            if (!matched) return; // The owner reports the rejection; do not decode further frames.
+                            continue;
+                        }
                         if (packet instanceof Wire.Mirror) {
                             Wire.Mirror frame = (Wire.Mirror) packet;
                             decodingMirrorRevision = frame.revision;
-                            baseline = MirrorState.prepareRemote(baseline, frame);
+                            baseline = MirrorState.prepareRemote(baseline, frame, requiredMods.keySet());
                             events.put(new Event(Event.REMOTE_MIRROR, event.peer, baseline));
                         } else {
                             if (packet instanceof Wire.RoomState) {

@@ -78,10 +78,96 @@ function spd.mob_damage(id, handler) end
 ---@param handler SpdDamageCallback
 function spd.buff_damage(id, handler) end
 
----Bind an ID declared under lua_hooks. PC startup weaving only.
+---Bind a legacy PC startup return hook from `lua_hooks` in spd.mod.json. Use hook_method for portable live hooks.
 ---@param id string
 ---@param handler SpdReturnHook
 function spd.hook(id, handler) end
+
+---@class SpdHookContext Valid only inside its `before` callback. Arguments are indexed from 1, not including self.
+---@field cancel fun(self: SpdHookContext, value?: any) Skip the Java body and after callbacks. Match the Java return type.
+---@field get fun(self: SpdHookContext, index: integer):any Read the current argument, including earlier edits.
+---@field set fun(self: SpdHookContext, index: integer, value: any) Replace one argument with a compatible Java value.
+
+---@alias SpdMethodBefore fun(self: SpdJavaRef|nil, ctx: SpdHookContext, ...: any)
+---@alias SpdMethodAfter fun(self: SpdJavaRef|nil, original: any, ...: any):any
+
+---@class SpdHookCallbacks
+---@field before? SpdMethodBefore
+---@field after? SpdMethodAfter
+
+---@class SpdMethodHook
+---@field id integer Build-local method ID. Do not persist it.
+---@field close fun(self?: SpdMethodHook) Unbind this listener; idempotent. Reload/unload also unbinds it.
+
+---Intercept an indexed Java method on PC and Android. Omit the descriptor only for an unambiguous name
+---on the declaring class. Static methods pass nil as self. `after` sees the effective arguments and runs
+---on normal return only. No Lua return values keep the current result; `return nil` replaces a reference
+---result with null. Room authority runs only hooks from host_only and both_required mods; client_only
+---hooks run locally, never on the authority or during mirror restore. See SpdLuaMultiplayer.
+---@overload fun(class_name: string, method_name: string, callbacks: SpdHookCallbacks):SpdMethodHook
+---@overload fun(class_name: string, method_name: string, descriptor: string|nil, callbacks: SpdHookCallbacks):SpdMethodHook
+---@overload fun(class_name: string, method_name: string, before: SpdMethodBefore):SpdMethodHook
+---@overload fun(class_name: string, method_name: string, before: SpdMethodBefore, after: SpdMethodAfter):SpdMethodHook
+---@param class_name string Java binary name or JVM internal name.
+---@param method_name string Method declared on class_name.
+---@param descriptor string|nil JVM descriptor, e.g. '(I)Z'.
+---@param before SpdMethodBefore|nil
+---@param after? SpdMethodAfter
+---@return SpdMethodHook
+function spd.hook_method(class_name, method_name, descriptor, before, after) end
+
+---@class SpdLuaClass
+---@field id string Qualified ID, e.g. 'shadow_knife:knife'. Item classes can be used with spd.grant, loot and other item factories accepting an ID.
+---@field new fun(...: any):SpdJavaRef Pass Java constructor arguments. Only callable after the revision is active.
+
+---@alias SpdLuaBase 'Item'|'MeleeWeapon'|'MissileWeapon'|'Wand'|'Artifact'|'Armor'|'Ring'|'Buff'|'FlavourBuff'|'Mob'|'Trap'|'Plant'|'Blob'|'Window'
+---@alias SpdSuper fun(...: any):any Call the superclass implementation; no arguments reuses the original ones. Only valid within the override.
+---@alias SpdClassMethod fun(self: SpdJavaRef, super: SpdSuper, ...: any):any
+
+---Declare a subclass of a prebuilt base by short or binary name. Method keys are names or
+---`name` + JVM descriptor if overloaded (e.g. `upgrade()Lcom/.../Item;`, with the full internal name).
+---Abstract methods need an implementation. Unimplemented concrete methods call the Java parent.
+---`methods.__init(self)` runs on new instances, not on restore. Keep the ID and base unchanged when
+---reloading to apply new methods to existing instances and saves. `super()` is not required for replacements.
+---`Armor.new()` defaults to tier 1; `Armor.new(tier)` sets a tier that survives Bundle round trips.
+---Matched room mirrors run only presentation methods. Item actions invoke execute on the authority,
+---not on the mirror. Do not use presentation method calls to advance charges or other gameplay state.
+---@param id string Mod-local class ID.
+---@param super_name SpdLuaBase|string
+---@param methods table<string, SpdClassMethod|fun(self: SpdJavaRef)>
+---@return SpdLuaClass
+function spd.class(id, super_name, methods) end
+
+---@class SpdLuaClassState
+---@field get fun(self: SpdLuaClassState, key: string):string|nil
+---@field put fun(self: SpdLuaClassState, key: string, value: SpdScalar|nil) Pass nil to delete.
+
+---Per-instance scalar state for named Lua subclasses owned by this Mod. Games save it in Bundle
+---alongside the class ID for Bundlable bases (Window is not Bundlable). Values read as strings.
+---In `multiplayer: both_required`, clients receive the state of visible instances, read-only,
+---for presentation. Keep authority-only logic in `execute`, gameplay callbacks, and hooks.
+---@param instance SpdJavaRef
+---@return SpdLuaClassState
+function spd.class_state(instance) end
+
+---@alias SpdLuaMultiplayer 'client_only'|'host_only'|'both_required'|'unsupported'
+-- The optional `multiplayer` field in spd.mod.json is independent of `environment`.
+-- client_only: executes only on the local client, never in the authority or mirror decoder.
+--   May register spd.messages/spd.overlay and local UI/HUD, but not shared gameplay definitions.
+-- host_only: executes only on the authority; guests do not install it, and their local copy is silent.
+--   May declare formal spd.* registrations (presentation PNGs share via LuaRoomPacks) plus authority
+--   hooks/Java, but synchronized non-Window spd.class bases still require both_required.
+-- `multiplayer_safe: true` remains an alias for client_only with environment=client.
+-- both_required: all peers install the same LuaPack (SHA-256 of manifest, scripts and resources).
+-- Hooks and gameplay run only on the authority; matched proxies run presentation methods such as
+-- name, desc, image, status, actions, actionName and defaultAction on the mirror. Actions are sent
+-- to the authority, which verifies inventory ownership and available actions before executing.
+-- unsupported: disable the mod before joining or hosting. Undeclared mods using Java, hooks or
+-- spd.class default to unsupported. Undeclared formal-API mods retain their presentation asset sharing.
+-- No room sends executable Lua. Active Lua revisions are pinned through the room and reconnects.
+-- Hook targets and method bodies can be changed on reload without restarting. Registry changes
+-- or installing/removing a Mod apply on the title menu; legacy manifest return hooks still need restart.
+
 
 ---@class SpdTitleTranslation
 ---@field key string Mod-local key from spd.messages, selected in the current game language.
@@ -764,13 +850,50 @@ function spd.resource.exists(path) end
 ---@return string[] paths Full package-relative paths.
 function spd.resource.list(directory) end
 
----@class SpdJavaRef Opaque reference to a Java class (for static access) or object.
+---@class SpdJavaRef Java object identity, wrapped as Lua userdata.
+---@field [string] any Read/write Java fields with dot notation; invoke instance methods with obj:method(...).
 
----Only available with development reflection enabled outside multiplayer. Use only with trusted code.
+---@class SpdJavaClass: SpdJavaRef
+
+---Trusted local reflection on PC and Android, enabled by default in single-player. Use explicit
+---get_field/set_field/call when a method is shadowed by a field of the same name. Array indices are 1-based.
+---Java text is UTF-8 in Lua; pass binary data as Java byte arrays, not strings.
+---In a matched room, presentation overrides may use Java to build their display, but never install
+---a gameplay continuation with java.proxy. Keep gameplay and class_state writes on the authority.
 spd.java = {}
 
----@param name string Fully qualified class name visible to the game class loader.
+---@param name string Java binary name, using '$' for nested classes.
+---@return SpdJavaClass
+function spd.java.import(name) end
+
+---@param class_name string|SpdJavaClass
+---@param ... any Constructor arguments.
 ---@return SpdJavaRef
+function spd.java.new(class_name, ...) end
+
+---@param object SpdJavaRef|nil
+---@param class_name string|SpdJavaClass
+---@return boolean
+function spd.java.instanceof(object, class_name) end
+
+---@alias SpdJavaDispatch fun(self: SpdJavaRef, method_name: string, ...: any):any
+
+---Make a Java interface proxy (e.g. com.watabou.utils.Callback) or an adapter for
+---CellSelector$Listener or WndBag$ItemSelector. Function form receives (self, method_name, ...);
+---table form maps method names to functions taking (self, ...). Callbacks are retired on reload/unload.
+---@param interface_name string|SpdJavaClass
+---@param callback SpdJavaDispatch|table<string, function>
+---@return SpdJavaRef
+function spd.java.proxy(interface_name, callback) end
+
+---Weak identity-keyed, per-revision extension table. Not persisted; use a Bundle hook for vanilla
+---objects or class_state for named Lua subclasses. Avoid storing a strong reference back to object.
+---@param object SpdJavaRef
+---@return table
+function spd.java.ext(object) end
+
+---@param name string Fully qualified class name visible to the game class loader.
+---@return SpdJavaClass
 function spd.java.find_class(name) end
 
 ---@param target SpdJavaRef Pass a class for static fields, or an object for instance fields.
@@ -789,7 +912,7 @@ function spd.java.set_field(target, field, value) end
 ---@return SpdScalar|SpdJavaRef|nil
 function spd.java.call(target, method, ...) end
 
----@param class SpdJavaRef
+---@param class SpdJavaClass
 ---@param ... SpdScalar|SpdJavaRef|nil
 ---@return SpdJavaRef
 function spd.java.new_instance(class, ...) end

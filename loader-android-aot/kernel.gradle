@@ -80,7 +80,7 @@ class KernelPatches implements Opcodes {
                 String path = name + '.class'
                 def androidClass = new File(compiled, path)
                 def entry = jar.getEntry(path)
-                if (!entry || !jar.getInputStream(entry).withCloseable { Arrays.equals(it.bytes, androidClass.bytes) }) {
+                if (!entry || !androidClass.isFile() || !jar.getInputStream(entry).withCloseable { Arrays.equals(it.bytes, androidClass.bytes) }) {
                     throw new GradleException("AOT base mismatch for $name: use a Phase 0 jar built from the pinned commit with the same JDK")
                 }
                 def node = parse(new File(woven, path).bytes)
@@ -168,6 +168,7 @@ abstract class Tier3Partition extends DefaultTask {
         // launcher, trust store, compiler isolation and API contracts stay parent-owned.
         return path.startsWith('com/shatteredpixel/shatteredpixeldungeon/') || path.startsWith('com/watabou/') ||
                 path.startsWith('dev/spdmaker/bridge/') ||
+                path.startsWith('dev/spdmaker/lua/generated/') ||
                 (path.startsWith('dev/spdmaker/mp/') && !path.startsWith('dev/spdmaker/mp/protocol/')) ||
                 path.matches('dev/spdmaker/android/(GameActivity|AndroidHost|FrameTraceExport)(\\$.*)?\\.class')
     }
@@ -203,11 +204,13 @@ abstract class Tier3Partition extends DefaultTask {
         }
         ['dev/spdmaker/android/GameActivity.class', 'dev/spdmaker/android/AndroidHost.class',
          'dev/spdmaker/bridge/ui/PlatformHostBridge.class',
+         'dev/spdmaker/lua/generated/ItemProxy.class',
          'com/shatteredpixel/shatteredpixeldungeon/ShatteredPixelDungeon.class', 'com/watabou/noosa/Game.class'].each {
             if (!names.contains(it) || !Tier3Partition.game(it)) throw new GradleException("Missing dynamic runtime class: $it")
         }
         ['androidx/activity/result/ActivityResultRegistry.class', 'dev/spdmaker/android/InstanceStore.class',
          'dev/spdmaker/android/Tier3Runtime.class', 'dev/spdmaker/android/Tier3Archive.class',
+         'dev/spdmaker/lua/LuaProxyRuntime.class',
          'dev/spdmaker/api/SpdMod.class', 'dev/spdmaker/api/ResourceSource.class'].each {
             if (!names.contains(it) || Tier3Partition.game(it)) throw new GradleException("Missing APK-side host class: $it")
         }
@@ -387,23 +390,23 @@ gradle.rootProject { root ->
 gradle.beforeProject { p ->
     if (p.path in [':core', ':SPD-classes']) {
         p.pluginManager.withPlugin('java-library') {
-            def weavePlan = p.file(p.property('kernelWeavePlan'))
-            def targets = new JsonSlurper().parse(weavePlan)[p.name]
-            if (targets == null) throw new GradleException("Missing AOT weave plan for ${p.path}")
-            if (p.path == ':core') {
-                // javac can see the interfaces added to Bundle and other SPD-classes types.
-                p.dependencies.add('compileOnly', p.files(p.property('kernelRuntime')))
-            }
+            def exported = p.file(p.property('kernelWoven'))
+            def woven = new File(exported, p.name)
+            def manifest = new File(exported, 'targets.json')
+            // Core javac can see the interfaces added to Bundle and other SPD-classes types.
+            if (p.path == ':core') p.dependencies.add('compileOnly', p.files(p.property('kernelRuntime')))
             p.tasks.named('compileJava', JavaCompile) {
-                def woven = p.file(p.property('kernelWoven'))
                 def game = p.file(p.property('kernelGame'))
                 inputs.dir(woven)
                 inputs.file(game)
-                inputs.file(weavePlan)
-                // On changes we need fresh, pristine javac outputs, never the
-                // already-woven classes from an earlier incremental compile.
+                inputs.file(manifest)
+                // Always compare against pristine javac bytes, not a previous woven output.
                 options.incremental = false
-                doLast { KernelPatches.weave(destinationDirectory.get().asFile, game, woven, targets) }
+                doLast {
+                    def targets = new JsonSlurper().parse(manifest)[p.name]
+                    if (targets == null) throw new GradleException("Missing AOT weave plan for ${p.path}")
+                    KernelPatches.weave(destinationDirectory.get().asFile, game, woven, targets)
+                }
             }
         }
     } else if (p.path == ':android') {

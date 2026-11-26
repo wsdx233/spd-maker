@@ -341,10 +341,15 @@ public final class ModRuntime {
     }
 
     public static void fireHeroStart(HeroStart.Grant grant) {
+        fireHeroStart(grant, id -> false);
+    }
+
+    /** The game bridge also accepts items supplied by portable low-level Lua classes. */
+    public static void fireHeroStart(HeroStart.Grant grant, java.util.function.Predicate<String> extraItem) {
         Registry r = current();
         HeroStart.Grant checked = new HeroStart.Grant() {
             private void check(String id) {
-                if (!isRegisteredItem(id) && !(Names.isQualifiedId(id) && id.startsWith("vanilla:"))) {
+                if (!isRegisteredItem(id) && !extraItem.test(id) && !(Names.isQualifiedId(id) && id.startsWith("vanilla:"))) {
                     throw new IllegalArgumentException("Not a registered or vanilla item: " + id);
                 }
             }

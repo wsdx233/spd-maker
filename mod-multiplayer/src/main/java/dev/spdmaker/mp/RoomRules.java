@@ -1,8 +1,14 @@
 package dev.spdmaker.mp;
 
+import dev.spdmaker.mp.protocol.Wire;
+
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
 import java.util.regex.Pattern;
 
 public final class RoomRules {
@@ -40,6 +46,22 @@ public final class RoomRules {
 
     public static boolean token(String value) {
         return TOKEN.matcher(value).matches();
+    }
+
+    /** Compare frozen manifests; names are sorted for stable diagnostics. */
+    public static Wire.ModMismatch requiredModMismatch(Map<String, String> host, Map<String, String> client) {
+        if (host.equals(client)) return null;
+        List<String> missing = new ArrayList<>(), extra = new ArrayList<>(), changed = new ArrayList<>();
+        for (Map.Entry<String, String> entry : host.entrySet()) {
+            String digest = client.get(entry.getKey());
+            if (digest == null) missing.add(entry.getKey());
+            else if (!digest.equals(entry.getValue())) changed.add(entry.getKey());
+        }
+        for (String id : client.keySet()) if (!host.containsKey(id)) extra.add(id);
+        Collections.sort(missing);
+        Collections.sort(extra);
+        Collections.sort(changed);
+        return new Wire.ModMismatch(missing, extra, changed);
     }
 
     public static byte[] sha256(byte[] data) {

@@ -5,4 +5,5 @@ dependencies {
     compileOnly project(':mod-lua')
     testImplementation files(spdGameJar)
     testImplementation 'junit:junit:4.13.2'
+    testRuntimeOnly project(':mod-lua')
 }

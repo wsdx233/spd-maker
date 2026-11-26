@@ -329,7 +329,7 @@ final class LuaTitleMenu {
         try {
             Runnable dialog;
             synchronized (sandbox) {
-                if (retired) return;
+                if (retired || !sandbox.callbacksAllowed()) return;
                 Action previous = activeAction;
                 Action action = new Action(id, sandbox.depth() + 1);
                 activeAction = action;
@@ -341,7 +341,7 @@ final class LuaTitleMenu {
                 }
             }
             // Only open a window after Lua returns successfully, and never call the host from inside the VM.
-            if (dialog != null && !retired) dialog.run();
+            if (dialog != null && !retired && sandbox.callbacksAllowed()) dialog.run();
         } catch (LuaError | RuntimeException e) {
             report(id, name, e);
         }
@@ -354,7 +354,7 @@ final class LuaTitleMenu {
             @Override public T get() {
                 try {
                     synchronized (sandbox) {
-                        if (retired || failed) return fallback;
+                        if (retired || failed || !sandbox.callbacksAllowed()) return fallback;
                         try {
                             Varargs result = sandbox.run(callback, NONE, LuaSandbox.CALLBACK_TIMEOUT_MS);
                             if (result.count() > 1) throw new LuaError(name + " must return at most one value");

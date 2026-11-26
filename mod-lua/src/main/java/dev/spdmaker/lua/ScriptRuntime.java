@@ -85,8 +85,10 @@ public final class ScriptRuntime {
 
     private static Program compile(String modId, String name, byte[] source, LuaPack pack) throws IOException {
         if (!Names.isModId(modId)) throw new IOException("Invalid Lua mod id: " + modId);
+        LuaSandbox sandbox = null;
+        boolean prepared = false;
         try {
-            LuaSandbox sandbox = new LuaSandbox(modId);
+            sandbox = new LuaSandbox(modId, pack == null ? null : pack.manifest.multiplayer);
             if (source == null || source.length > LuaSandbox.SOURCE_BYTES) {
                 throw new IOException("Lua source exceeds 16 MiB or is absent");
             }
@@ -100,12 +102,16 @@ public final class ScriptRuntime {
                 declarations.open = false;
             }
             declarations.validateReferences();
+            declarations.validateMultiplayer();
             if (pack != null) declarations.validateTalentIcons(pack);
+            prepared = true;
             return new Program(modId, sandbox, declarations);
         } catch (IOException | CompileException | LuaError | RuntimeException e) {
             throw scriptError(modId, "entry", e);
         } catch (StackOverflowError e) {
             throw new IOException("Lua mod " + modId + " entry: source nesting is too deep", e);
+        } finally {
+            if (!prepared && sandbox != null) sandbox.retire();
         }
     }
 
@@ -117,6 +123,8 @@ public final class ScriptRuntime {
         private final Map<String, Map<String, LuaFunction>> damage;
         private final Map<String, LuaFunction> hooks;
         private final Set<String> hookIds;
+        private final LuaUniversalHooks.Scope universalHooks;
+        private final LuaProxyRuntime.Scope proxyClasses;
         private final LuaTitleMenu titleMenu;
         private final List<LuaEvents.Subscription<?>> listeners;
         private final LuaEvents.Callbacks callbacks;
@@ -132,6 +140,8 @@ public final class ScriptRuntime {
             damage = declarations.damage;
             hooks = declarations.hooks;
             hookIds = Collections.unmodifiableSet(hooks.keySet());
+            universalHooks = declarations.universalHooks;
+            proxyClasses = declarations.proxyClasses;
             titleMenu = declarations.titleMenu;
             listeners = declarations.listeners;
             callbacks = declarations.callbacks;
@@ -156,15 +166,25 @@ public final class ScriptRuntime {
             titleMenu.retire();
         }
 
+        void publish() {
+            proxyClasses.publish();
+            universalHooks.publish();
+        }
+
+        LuaMultiplayerMode multiplayerMode() {
+            return sandbox.mode != null ? sandbox.mode : sandbox.usesLowLevel() ? LuaMultiplayerMode.UNSUPPORTED : null;
+        }
+
         void retire() {
             retired = true;
+            sandbox.retire();
             hud.retire();
             retireTitleMenu();
             callbacks.retire();
         }
 
         org.json.JSONObject evaluate(String code, dev.spdmaker.api.world.World world) throws org.json.JSONException {
-            if (retired) throw new IllegalStateException("This Lua revision is no longer active");
+            if (retired || !sandbox.callbacksAllowed()) throw new IllegalStateException("This Lua revision is disabled or retired");
             return LuaDeveloper.evaluate(modId, sandbox, callbacks, code, world);
         }
 
@@ -203,13 +223,13 @@ public final class ScriptRuntime {
         }
 
         public boolean hasDamage(String kind, String localId) {
-            return damageFunction(kind, localId) != null;
+            return sandbox.callbacksAllowed() && damageFunction(kind, localId) != null;
         }
 
         /** State must be mutable. Existing Java values enter Lua as strings, not inferred types. */
         public int damage(String kind, String localId, int base, Map<String, String> state) throws IOException {
             LuaFunction callback = damageFunction(kind, localId);
-            if (callback == null) return base;
+            if (callback == null || !sandbox.callbacksAllowed()) return base;
             try {
                 LuaTable staged = stage(state);
                 Varargs results = sandbox.run(callback, varargsOf(valueOf(base), staged), LuaSandbox.CALLBACK_TIMEOUT_MS);
@@ -239,7 +259,7 @@ public final class ScriptRuntime {
         /** The host gates dispatch and checks that hook IDs are declared in the mod manifest. */
         public Object hook(String localId, Object original, Object[] args) throws IOException {
             LuaFunction callback = hooks.get(localId);
-            if (callback == null) return original;
+            if (callback == null || !sandbox.callbacksAllowed()) return original;
             int count = args == null ? 0 : args.length;
             if (count > HOOK_ARGS) throw new IOException("Too many arguments for Lua hook " + modId + ':' + localId);
             LuaValue[] values = new LuaValue[count + 1];
@@ -377,11 +397,13 @@ public final class ScriptRuntime {
         final LuaSandbox sandbox;
         final LuaEvents.Callbacks callbacks;
         final Set<String> itemIds = new LinkedHashSet<>();
+        final Map<Operation, Set<String>> declaredIds = new LinkedHashMap<>();
         final List<Registration> registrations = new ArrayList<>();
         final Set<String> resources = new LinkedHashSet<>();
         final Map<String, Map<String, LuaFunction>> damage = new LinkedHashMap<>();
         final Map<String, LuaFunction> hooks = new LinkedHashMap<>();
-        final Map<Operation, Set<String>> declaredIds = new LinkedHashMap<>();
+        final LuaUniversalHooks.Scope universalHooks;
+        final LuaProxyRuntime.Scope proxyClasses;
         final LuaTitleMenu titleMenu;
         final LuaHud hud;
         final List<LuaEvents.Subscription<?>> listeners = new ArrayList<>();
@@ -393,7 +415,27 @@ public final class ScriptRuntime {
             this.sandbox = sandbox;
             titleMenu = new LuaTitleMenu(modId, sandbox);
             callbacks = new LuaEvents.Callbacks(modId, sandbox);
-            hud = new LuaHud(modId, (function, args) -> sandbox.run(function, args, LuaSandbox.CALLBACK_TIMEOUT_MS));
+            universalHooks = new LuaUniversalHooks.Scope(sandbox);
+            proxyClasses = new LuaProxyRuntime.Scope(sandbox);
+            sandbox.onRetire(universalHooks::close);
+            sandbox.onRetire(proxyClasses::close);
+            hud = new LuaHud(modId, (function, args) -> {
+                if (sandbox.callbacksAllowed()) sandbox.run(function, args, LuaSandbox.CALLBACK_TIMEOUT_MS);
+            });
+        }
+
+        void validateMultiplayer() throws LuaError {
+            LuaMultiplayerMode mode = sandbox.mode;
+            if (mode != LuaMultiplayerMode.CLIENT_ONLY && mode != LuaMultiplayerMode.HOST_ONLY) return;
+            if (mode == LuaMultiplayerMode.CLIENT_ONLY) {
+                for (Registration registration : registrations) {
+                    if (registration.operation != Operation.MESSAGES && registration.operation != Operation.OVERLAY) {
+                        throw new LuaError("multiplayer=client_only cannot register " + registration.operation.name
+                                + " in the shared gameplay registry; use host_only or both_required");
+                    }
+                }
+            }
+            proxyClasses.validateMultiplayer(mode);
         }
 
         LuaTable library(LuaModules modules, LuaPack pack) {
@@ -401,7 +443,7 @@ public final class ScriptRuntime {
             table.rawset("hud", hud.declaration(this::checkCall));
             table.rawset("perf", LuaHud.perf());
             table.rawset("resource", LuaDeveloper.resources(pack));
-            table.rawset("java", LuaJava.library());
+            table.rawset("java", LuaJava.library(sandbox));
             for (Operation operation : Operation.values()) {
                 table.rawset(operation.name, RegisteredFunction.ofV(operation.name, (state, args) -> {
                     int min = operation == Operation.WEAPON || operation == Operation.MOB || operation == Operation.BUFF ? 2 : operation.arity;
@@ -416,9 +458,21 @@ public final class ScriptRuntime {
             bindDamage(table, Operation.BUFF);
             table.rawset("hook", RegisteredFunction.ofV("hook", (state, args) -> {
                 checkCall("hook", args, 2);
+                sandbox.useLowLevel();
                 bind(hooks, args, "hook");
                 return NONE;
             }).create());
+            table.rawset("hook_method", RegisteredFunction.ofV("hook_method", (state, args) ->
+                    universalHooks.declare(args, open)).create());
+            table.rawset("class", RegisteredFunction.ofV("class", (state, args) -> {
+                checkCall("class", args, 3);
+                String id = localId(args.first());
+                LuaProxyRuntime.Definition definition = proxyClasses.declare(id, args.arg(2).checkString(), args.arg(3).checkTable());
+                if (definition.item) uniqueItem(id);
+                return definition.handle();
+            }).create());
+            table.rawset("class_state", RegisteredFunction.of("class_state", (state, object) ->
+                    LuaProxyRuntime.state(sandbox, object)).create());
             table.rawset("on", RegisteredFunction.ofV("on", (state, args) -> {
                 checkCall("on", args, 2, 3);
                 listeners.add(LuaEvents.subscription(sandbox, args));

@@ -18,7 +18,7 @@ public final class DebugConfig {
                         String password, long timeoutMs) {
         this.development = development;
         this.enabled = development && enabled;
-        this.reflection = development && reflection;
+        this.reflection = reflection;
         this.bind = bind.isEmpty() ? "0.0.0.0" : bind;
         this.port = port;
         this.password = password;
@@ -35,7 +35,7 @@ public final class DebugConfig {
         boolean dev = Boolean.parseBoolean(settings.getProperty("development", Boolean.toString(devDefault)));
         // The old push flag never opts a user into the more capable debugger.
         boolean enabled = Boolean.parseBoolean(settings.getProperty("remote_debug", "false"));
-        boolean reflection = Boolean.parseBoolean(settings.getProperty("reflection", "false"));
+        boolean reflection = Boolean.parseBoolean(settings.getProperty("reflection", "true"));
         long timeout = -1;
         try { timeout = Math.max(-1, Long.parseLong(settings.getProperty("timeout_ms", "-1"))); }
         catch (NumberFormatException ignored) { /* Retain the default on a damaged setting. */ }

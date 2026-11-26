@@ -27,7 +27,37 @@ tasks.named('jar', Jar) {
 }
 
 // Layout tests exercise native logical-pixel bounds without loading libGDX or starting a game.
+configurations.testImplementation.extendsFrom(configurations.headless)
 dependencies {
     testImplementation files(spdGameJar)
+    testImplementation project(':mod-lua')
+    testImplementation project(':spd-api')
+    testImplementation project(':spd-game-bridge')
     testImplementation 'junit:junit:4.13.2'
 }
+
+// Exercise the real authority/Bundle Mixins with headless libGDX, without starting a graphical game.
+def woven = project(':loader-android-aot').layout.buildDirectory.dir('woven')
+def roomGame = tasks.register('wovenRoomTestGame', Jar) {
+    dependsOn ':loader-android-aot:exportMixins'
+    archiveFileName = 'game.jar'
+    destinationDirectory = layout.buildDirectory.dir('room-test')
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    // Native mirror validation requires both woven and untouched types to share a code source.
+    from(woven.map { it.dir('core') }, woven.map { it.dir('SPD-classes') })
+    from({ zipTree(spdGameJar) }) {
+        exclude 'META-INF/MANIFEST.MF', 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA'
+    }
+}
+def roomLuaTest = tasks.register('roomLuaTest', Test) {
+    dependsOn tasks.named('testClasses'), roomGame
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = files(roomGame) + sourceSets.test.runtimeClasspath - files(spdGameJar)
+    include '**/ShadowKnifeRoomTest.class'
+    def example = rootProject.file('example-mods/shadow-knife')
+    inputs.dir(example)
+    systemProperty 'spd.testShadowKnife', example.absolutePath
+}
+dependencies { testRuntimeOnly spongeMixin }
+tasks.named('test', Test) { exclude '**/ShadowKnifeRoomTest.class' }
+tasks.named('check') { dependsOn roomLuaTest }

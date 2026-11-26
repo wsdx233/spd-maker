@@ -1,0 +1,11 @@
+{
+  "$schema": "../../schemas/spd.mod.schema.json",
+  "id": "shadow_knife",
+  "version": "1.0.0",
+  "name": "Shadow Knife",
+  "platform": "universal",
+  "environment": "client",
+  "multiplayer": "both_required",
+  "depends": { "spd_lua": "=1.0.0" },
+  "lua_entry": "main.lua"
+}

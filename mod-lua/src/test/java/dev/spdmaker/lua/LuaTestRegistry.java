@@ -16,10 +16,15 @@ final class LuaTestRegistry {
     static synchronized void install(String id, SpdMod mod, ResourceSource source) {
         if (!frozen) {
             ModRuntime.load(id, mod, source);
-            ModRuntime.freeze();
-            frozen = true;
+            freeze();
         } else {
             ModRuntime.replaceMods(Map.of(), List.of(ModRuntime.prepareMod(id, mod, source)));
         }
+    }
+
+    static synchronized void freeze() {
+        if (frozen) return;
+        ModRuntime.freeze();
+        frozen = true;
     }
 }

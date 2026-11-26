@@ -1,14 +1,21 @@
 plugins { id 'application' }
 apply from: rootProject.file('gradle/pc-java.gradle')
 
+configurations { universalOverlay { transitive = false } }
+
 // fabric-loader's POM does not declare its launcher runtime dependencies.
 // Versions match the published 0.18.4 installer JSON. MixinExtras is a nested
 // mod in the loader JAR; do not also add it to the application class path.
 dependencies {
     implementation fabricLoader
     implementation spongeMixin
+    universalOverlay project(path: ':spd-instrumentation', configuration: 'luaOverlay')
     implementation 'org.ow2.asm:asm-util:9.9'
     implementation 'org.ow2.asm:asm-commons:9.9'
+}
+
+tasks.named('jar', Jar) {
+    from(configurations.universalOverlay) { into 'META-INF/spd-overlay' }
 }
 
 application {

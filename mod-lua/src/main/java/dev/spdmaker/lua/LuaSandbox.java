@@ -31,8 +31,10 @@ import java.nio.CharBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
+import java.util.List;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.TimeUnit;
@@ -52,7 +54,15 @@ final class LuaSandbox {
     private static final int CHECK_INTERVAL = 20_000;
     private static final int MAX_REENTRANCY = 16;
     private static volatile long timeoutOverrideMs = -1;
+    private static final ThreadLocal<LuaSandbox> PRESENTING = new ThreadLocal<>();
 
+    final String modId;
+    final LuaMultiplayerMode mode;
+    private final Object lifetime = new Object();
+    private final List<Runnable> cleanups = new ArrayList<>();
+    private final Set<Runnable> callbacks = Collections.newSetFromMap(new WeakHashMap<>());
+    private volatile boolean lowLevelUsed;
+    private volatile boolean retired;
     private final LuaState state = new LuaState();
     final LuaTable env = state.globals();
     private final LuaTable time;
@@ -69,6 +79,12 @@ final class LuaSandbox {
     };
 
     LuaSandbox(String modId) throws LuaError {
+        this(modId, null);
+    }
+
+    LuaSandbox(String modId, LuaMultiplayerMode mode) throws LuaError {
+        this.modId = modId;
+        this.mode = mode;
         // Never install SystemBaseLib (loadfile/dofile/host I/O), or a bytecode format.
         CoreLibraries.debugGlobals(state);
         Bit32Lib.add(state);
@@ -94,6 +110,62 @@ final class LuaSandbox {
         installCoroutines();
         time = readOnlyTime();
         json = LuaJson.library(this);
+    }
+
+    boolean usesLowLevel() { return lowLevelUsed; }
+    boolean lowLevelAllowed() { return !retired && LuaMods.lowLevelAllowed(mode); }
+    boolean javaAllowed() { return LuaMods.reflectionEnabled() && lowLevelAllowed(); }
+    boolean presenting() { return !retired && PRESENTING.get() == this; }
+    boolean callbacksAllowed() {
+        return mode == null && !lowLevelUsed ? !retired && LuaMods.legacyCallbacksAllowed() : lowLevelAllowed();
+    }
+
+    Varargs present(LuaFunction function, Varargs args) throws LuaError {
+        LuaSandbox previous = PRESENTING.get();
+        PRESENTING.set(this);
+        try { return run(function, args, CALLBACK_TIMEOUT_MS); }
+        finally {
+            if (previous == null) PRESENTING.remove();
+            else PRESENTING.set(previous);
+        }
+    }
+
+    void useLowLevel() throws LuaError {
+        lowLevelUsed = true;
+        if (!lowLevelAllowed()) throw new LuaError("Low-level Lua is disabled in this room or revision");
+    }
+
+    void checkJava() throws LuaError {
+        if (!LuaMods.reflectionEnabled()) throw new LuaError("Java reflection is disabled for this instance");
+        if (!presenting()) useLowLevel();
+    }
+
+    void onRetire(Runnable cleanup) {
+        synchronized (lifetime) {
+            if (!retired) { cleanups.add(cleanup); return; }
+        }
+        cleanup.run();
+    }
+
+    // The game may keep a callback after its Lua revision ends; release its VM at retirement.
+    void trackUntilRetired(Runnable callback) {
+        synchronized (lifetime) {
+            if (!retired) { callbacks.add(callback); return; }
+        }
+        callback.run();
+    }
+
+    void retire() {
+        List<Runnable> closing;
+        synchronized (lifetime) {
+            if (retired) return;
+            retired = true;
+            closing = new ArrayList<>(cleanups);
+            closing.addAll(callbacks);
+            cleanups.clear();
+            callbacks.clear();
+        }
+        for (Runnable cleanup : closing) cleanup.run();
     }
 
     static void setTimeoutMillis(long millis) {
@@ -133,6 +205,7 @@ final class LuaSandbox {
     }
 
     synchronized Varargs run(LuaFunction function, Varargs args, long defaultTimeoutMs) throws LuaError {
+        if (retired) throw new LuaError("Lua revision is retired");
         Invocation parent = active;
         if (parent != null && parent.depth >= MAX_REENTRANCY) throw new LuaError("Lua callback nesting limit exceeded");
         long override = timeoutOverrideMs;

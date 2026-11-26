@@ -33,8 +33,9 @@ JAVA_OPTS="-Dspd.gameJar=$PWD/build/vanilla/spd-4.0.2.jar -Dspd.gamedir=$PWD/bui
 - **资源**：提供单个武器 PNG，不要编辑原版大图集。已实例化的纹理要求 PNG 尺寸不变才会就地刷新；路径大小写必须一致。`spd.messages("zh", …)` 加载 UTF-8 `.properties`，局部键如 `blade.name` 和 `blade.desc`；未翻译条目回退到英语。`spd.overlay` 按精确路径覆盖 PNG、文本和音频，不能改变资源类型。
   通用资源（JSON、字体、着色器等）可用 `spd.resource.read_text/read_bytes/exists/list` 读取自己 Mod 的内容；Java 对应 `context.resources()`。`list` 接收目录路径（`""` 表示根），返回完整的包内相对路径。PC 的 `mods/` 和包内资源可以使用符号链接；循环会报错，打包保存目标内容而不是链接。
 - **热更新**：开发模式下同结构的 Lua 回调、相同尺寸的 PNG、文本和音频可就地更新。新增 ID、改变注册或贴图尺寸时在标题菜单软重载；局内排队，返回标题后应用。Java、Mixin 及 `lua_hooks` 的织入点变更仍需重启。失败保留上次有效版本；错误和堆栈可在「模组 → 开发」或调试日志查看。
-- **联机**：房主是唯一的游戏逻辑权威。客户端只接收展示资源 ZIP，不执行房主发来的 Lua，不安装 Java/DEX，也不写入本地 Mod 目录。`environment: client` 的 HUD 等 Mod 由每个玩家自行安装。房主开房时固定资源版本，改动后重新开房；Android Tier 3 仅在全部启用的 Mixin 明确声明 `multiplayer_safe: true`（或 `client_only: true`）时允许联机，这一声明不是对代码的隔离。
-  联机协议 v31 要求 PC、Android 内核与独立房服更新到同一版本。展示贴图通过完整内容 ID 或限定资源路径查找。未提供时使用原版外观；自定义职业参战仍需本地与房主安装匹配的定义。音频不会随房间分发。
+- **联机**：房主是唯一的玩法权威。纯 Lua Mod 可在 `spd.mod.json` 声明 `multiplayer`：`client_only` 仅本地生效（可声明 `spd.messages` / `spd.overlay` 与本地 UI/HUD）；`host_only` 仅权威执行，队友无需安装（可使用正式 `spd.*` 静态注册并自动向队友同步展示贴图，也可配合 `spd.hook_method` / `spd.java`）；`both_required` 要求双方装有内容完全相同的包；`unsupported` 必须先禁用。`client_only` 不得注册共享玩法；会进入镜像的 `spd.class`（`Window` 除外）需使用 `both_required`。旧的 `multiplayer_safe: true` 等同于 `client_only`，仍要求 `environment: client`。
+  未声明的正式 API Mod 沿用房主运行、同步展示资源的规则；未声明的底层 Lua 默认阻止建房和入房。匹配模式的客户端只执行本地 Proxy 展示方法，`class_state` 在镜像只读；回合动作仍由房主验证和执行。参与握手的 SHA-256 覆盖 LuaPack 中的原始 manifest、脚本和资源，不受 ZIP 时间戳、压缩或成员顺序影响。房间不发送可执行 Lua；对局/重连期间冻结活跃版本。
+  联机协议 v32 要求 PC、Android 内核与独立房服同步升级。Android Tier 3 仍要求全部启用的 Mixin 明确声明 `multiplayer_safe: true`（或 `client_only: true`），该声明不是代码沙箱。
 
 ## 局域网远程调试
 

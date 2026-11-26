@@ -38,6 +38,7 @@ import dev.spdmaker.bridge.RoomActionIndicator;
 import dev.spdmaker.bridge.RoomEffects;
 import dev.spdmaker.bridge.RoomMusic;
 import dev.spdmaker.bridge.RoomVisuals;
+import dev.spdmaker.lua.LuaProxyRuntime;
 import dev.spdmaker.mp.protocol.MirrorGrid;
 import dev.spdmaker.mp.protocol.MirrorSections;
 import dev.spdmaker.mp.protocol.Wire;
@@ -302,6 +303,10 @@ final class WorldMirror {
                                 ContentBundles.ROOM_DESCRIPTION, RegisteredBlob.ROOM_COLOR, RegisteredBlob.ROOM_STYLE)) {
                             put(clipped, key, blob.opt(key));
                         }
+                    }
+                    if (blob.has(LuaProxyRuntime.CLASS_KEY)) {
+                        put(clipped, LuaProxyRuntime.CLASS_KEY, blob.opt(LuaProxyRuntime.CLASS_KEY));
+                        put(clipped, LuaProxyRuntime.STATE_KEY, blob.opt(LuaProxyRuntime.STATE_KEY));
                     }
                     blobs.put(clipped);
                 }
@@ -709,6 +714,7 @@ final class WorldMirror {
             Bundle record = blobRecord(blob.getClass().getName(), blob.id(), blob.cur, visible);
             if (record != null) {
                 if (blob instanceof RegisteredBlob) ((RegisteredBlob) blob).writeRoomArt(record);
+                if (blob instanceof LuaProxyRuntime.Instance) LuaProxyRuntime.writeBundle((LuaProxyRuntime.Instance) blob, record);
                 data.put(payload(record));
             }
         }

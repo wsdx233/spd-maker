@@ -267,6 +267,8 @@ public final class ModsScene extends PixelScene {
 
         private void mods(Body body) {
             if (host.multiplayerBlocked()) body.note(text("multiplayer_blocked"), WARNING);
+            List<String> blockers = LuaMods.multiplayerBlockers();
+            if (!blockers.isEmpty()) body.note(text("lua_multiplayer_blocked", String.join(", ", blockers)), WARNING);
             if (snapshot.mods.isEmpty()) body.note(text("empty_mods"), MUTED);
             for (Mod mod : snapshot.mods) {
                 float top = body.pos;
@@ -287,6 +289,11 @@ public final class ModsScene extends PixelScene {
                         (int)Math.ceil(badge.height()) + 4);
                 RenderedTextBlock status = label(body, text(mod.enabled ? "on" : "off"), 6,
                         mod.enabled ? OK : MUTED, 26, badge.bottom() + 4, textWidth);
+                String multiplayer = mod.kind == Kind.LUA ? LuaMods.multiplayerStatus(mod.id) : null;
+                if (multiplayer != null) {
+                    status = label(body, text("lua_multiplayer_" + multiplayer), 6,
+                            multiplayer.equals("unsupported") ? WARNING : MUTED, 26, status.bottom() + 2, textWidth);
+                }
                 if (manageable) {
                     body.rowButton("", text(mod.enabled ? "disable_mod" : "enable_mod", mod.id),
                             mod.enabled ? Icons.CHECKED : Icons.UNCHECKED,

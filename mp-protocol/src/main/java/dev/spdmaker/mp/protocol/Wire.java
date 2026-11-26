@@ -11,7 +11,12 @@ import java.nio.charset.CoderResult;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.regex.Pattern;
 import java.util.zip.CRC32;
 import java.util.zip.DataFormatException;
 import java.util.zip.Inflater;
@@ -33,7 +38,11 @@ import java.util.zip.Inflater;
  * DTO lists are immutable and detached from caller-owned list storage.</p>
  */
 public final class Wire {
-    public static final int VERSION = 31; // Room packs are presentation-only ZIPs.
+    public static final int VERSION = 32; // Required Lua manifests precede room admission.
+    public static final int MAX_REQUIRED_MODS = 64;
+    private static final int MAX_LUA_ID = 64;
+    private static final Pattern LUA_ID = Pattern.compile("[a-z][a-z0-9_-]*");
+    private static final Pattern LUA_DIGEST = Pattern.compile("[0-9a-f]{64}");
     public static final int MAX_FRAME = 128 * 1024;
     public static final int CHUNK_SIZE = 32 * 1024;
     public static final int MAX_PACK = 64 * 1024 * 1024;
@@ -101,6 +110,15 @@ public final class Wire {
     private static final int MAP_MARK = 21;
     private static final int ROOM_STATE = 22;
     private static final int DEFEAT_CHOICE = 23;
+
+    private static final int MOD_MISMATCH = 24;
+    // Type, version, identity strings, class, archetype, manifest count and entries.
+    private static final int MAX_HELLO_FRAME = 1 + 5 + (2 + MAX_ID) + (1 + MAX_NAME)
+            + (2 + MAX_RESUME) + 1 + (2 + MAX_ID) + 1 + MAX_REQUIRED_MODS * (2 + MAX_LUA_ID + 64);
+
+    public static boolean isBoundedHelloFrame(byte[] frame) {
+        return frame.length > 0 && frame.length <= MAX_HELLO_FRAME && frame[0] == HELLO;
+    }
 
     private Wire() {
     }
@@ -179,24 +197,40 @@ public final class Wire {
         public final String resumeToken;
         public final int heroClass;
         public final String archetypeId;
+        public final Map<String, String> requiredMods;
 
-        public Hello(int version, String gameVersion, String name, String resumeToken, int heroClass, String archetypeId) {
+        public Hello(int version, String gameVersion, String name, String resumeToken, int heroClass,
+                     String archetypeId, Map<String, String> requiredMods) {
             this.version = version;
             this.gameVersion = gameVersion;
             this.name = name;
             this.resumeToken = resumeToken;
             this.heroClass = heroClass;
             this.archetypeId = archetypeId;
+            this.requiredMods = immutableMods(requiredMods);
         }
     }
 
     public static final class Welcome implements Packet {
         public final int playerId;
         public final String resumeToken;
+        public final Map<String, String> requiredMods;
 
-        public Welcome(int playerId, String resumeToken) {
+        public Welcome(int playerId, String resumeToken, Map<String, String> requiredMods) {
             this.playerId = playerId;
             this.resumeToken = resumeToken;
+            this.requiredMods = immutableMods(requiredMods);
+        }
+    }
+
+    /** Required Lua differences, from the joining player's perspective. */
+    public static final class ModMismatch implements Packet {
+        public final List<String> missing, extra, changed;
+
+        public ModMismatch(List<String> missing, List<String> extra, List<String> changed) {
+            this.missing = Collections.unmodifiableList(new ArrayList<>(missing));
+            this.extra = Collections.unmodifiableList(new ArrayList<>(extra));
+            this.changed = Collections.unmodifiableList(new ArrayList<>(changed));
         }
     }
 
@@ -872,9 +906,11 @@ public final class Wire {
             w.string(p.resumeToken, MAX_RESUME, "resume token");
             w.uint(p.heroClass, 0, MODDED_HERO, "hero class");
             if (p.heroClass == MODDED_HERO) w.string(p.archetypeId, MAX_ID, "archetype ID");
+            if (p.version == VERSION) writeMods(w, p.requiredMods);
         } else if (packet instanceof Welcome) {
             Welcome p = (Welcome) packet;
             w.octet(WELCOME);
+            writeMods(w, p.requiredMods);
             w.uint(p.playerId, 1, Integer.MAX_VALUE, "player ID");
             w.string(p.resumeToken, MAX_RESUME, "resume token");
         } else if (packet instanceof PackStart) {
@@ -971,6 +1007,13 @@ public final class Wire {
             w.octet(MAP_MARK);
             w.uint(p.playerId, 1, Integer.MAX_VALUE, "marker ID");
             writeMark(w, p.target);
+        } else if (packet instanceof ModMismatch) {
+            ModMismatch p = (ModMismatch) packet;
+            validateMismatch(p);
+            w.octet(MOD_MISMATCH);
+            writeModIds(w, p.missing);
+            writeModIds(w, p.extra);
+            writeModIds(w, p.changed);
         } else if (packet instanceof Error) {
             w.octet(ERROR);
             w.string(((Error) packet).reason, MAX_REASON, "error reason");
@@ -1019,12 +1062,21 @@ public final class Wire {
                 String resume = r.string(MAX_RESUME, "resume token");
                 int heroClass = r.uint(0, MODDED_HERO, "hero class");
                 String archetype = heroClass == MODDED_HERO ? r.string(MAX_ID, "archetype ID") : "";
-                packet = new Hello(version, gameVersion, name, resume, heroClass, archetype);
+                Map<String, String> mods = version == VERSION ? readMods(r) : Collections.emptyMap();
+                packet = new Hello(version, gameVersion, name, resume, heroClass, archetype, mods);
                 break;
             }
-            case WELCOME:
-                packet = new Welcome(r.uint(1, Integer.MAX_VALUE, "player ID"), r.string(MAX_RESUME, "resume token"));
+            case WELCOME: {
+                Map<String, String> mods = readMods(r);
+                packet = new Welcome(r.uint(1, Integer.MAX_VALUE, "player ID"), r.string(MAX_RESUME, "resume token"), mods);
                 break;
+            }
+            case MOD_MISMATCH: {
+                ModMismatch mismatch = new ModMismatch(readModIds(r), readModIds(r), readModIds(r));
+                validateMismatch(mismatch);
+                packet = mismatch;
+                break;
+            }
             case PACK_START:
                 packet = new PackStart(r.string(MAX_ID, "pack ID"), r.uint(1, MAX_PACK, "pack length"),
                         r.bytes(HASH_BYTES));
@@ -1110,6 +1162,82 @@ public final class Wire {
         }
         require(!r.in.hasRemaining(), "Trailing packet bytes");
         return packet;
+    }
+
+    public static void validateRequiredMods(Map<String, String> mods) throws IOException {
+        require(mods != null, "Missing required Lua manifest");
+        range(mods.size(), 0, MAX_REQUIRED_MODS, "required Lua mod count");
+        for (Map.Entry<String, String> entry : mods.entrySet()) {
+            validateModId(entry.getKey());
+            validateModDigest(entry.getValue());
+        }
+    }
+
+    private static Map<String, String> immutableMods(Map<String, String> mods) {
+        try {
+            validateRequiredMods(mods);
+        } catch (IOException e) {
+            throw new IllegalArgumentException(e.getMessage(), e);
+        }
+        return mods.isEmpty() ? Collections.emptyMap() : Collections.unmodifiableMap(new LinkedHashMap<>(mods));
+    }
+
+    private static void validateModId(String id) throws IOException {
+        require(id != null && id.length() <= MAX_LUA_ID && LUA_ID.matcher(id).matches(), "Invalid required Lua mod ID");
+    }
+
+    private static void validateModDigest(String digest) throws IOException {
+        require(digest != null && LUA_DIGEST.matcher(digest).matches(), "Invalid required Lua mod digest");
+    }
+
+    private static void writeMods(Writer w, Map<String, String> mods) throws IOException {
+        w.uint(mods.size(), 0, MAX_REQUIRED_MODS, "required Lua mod count");
+        for (Map.Entry<String, String> entry : mods.entrySet()) {
+            w.string(entry.getKey(), MAX_LUA_ID, "required Lua mod ID");
+            w.string(entry.getValue(), 64, "required Lua mod digest");
+        }
+    }
+
+    private static Map<String, String> readMods(Reader r) throws IOException {
+        int count = r.count(MAX_REQUIRED_MODS, 67, "required Lua mod count");
+        Map<String, String> mods = new LinkedHashMap<>();
+        for (int i = 0; i < count; i++) {
+            String id = r.string(MAX_LUA_ID, "required Lua mod ID");
+            validateModId(id);
+            String digest = r.string(64, "required Lua mod digest");
+            validateModDigest(digest);
+            require(mods.put(id, digest) == null, "Duplicate required Lua mod ID");
+        }
+        return mods;
+    }
+
+    private static void writeModIds(Writer w, List<String> ids) throws IOException {
+        w.uint(ids.size(), 0, MAX_REQUIRED_MODS, "Lua mismatch count");
+        for (String id : ids) w.string(id, MAX_LUA_ID, "Lua mismatch ID");
+    }
+
+    private static List<String> readModIds(Reader r) throws IOException {
+        int count = r.count(MAX_REQUIRED_MODS, 2, "Lua mismatch count");
+        List<String> ids = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) ids.add(r.string(MAX_LUA_ID, "Lua mismatch ID"));
+        return ids;
+    }
+
+    private static void validateMismatch(ModMismatch p) throws IOException {
+        require((long) p.missing.size() + p.changed.size() <= MAX_REQUIRED_MODS
+                && (long) p.extra.size() + p.changed.size() <= MAX_REQUIRED_MODS, "Oversized Lua mismatch");
+        Set<String> seen = new HashSet<>();
+        validateModIds(p.missing, seen);
+        validateModIds(p.extra, seen);
+        validateModIds(p.changed, seen);
+        require(!seen.isEmpty(), "Empty Lua mismatch");
+    }
+
+    private static void validateModIds(List<String> ids, Set<String> seen) throws IOException {
+        for (String id : ids) {
+            validateModId(id);
+            require(seen.add(id), "Duplicate Lua mismatch ID");
+        }
     }
 
     private static void writeMark(Writer w, MarkCell target) throws IOException {

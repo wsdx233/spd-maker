@@ -8,6 +8,7 @@ import com.shatteredpixel.shatteredpixeldungeon.items.bags.Bag;
 import dev.spdmaker.api.HeroStart;
 import dev.spdmaker.api.ModRuntime;
 import dev.spdmaker.api.world.ItemOptions;
+import dev.spdmaker.lua.LuaProxyRuntime;
 
 import java.util.IdentityHashMap;
 import java.util.Map;
@@ -22,7 +23,7 @@ public final class StartingInventory {
             @Override public void accept(String id, ItemOptions options) {
                 grant(hero.belongings.backpack, id, options);
             }
-        });
+        }, LuaProxyRuntime::isItem);
     }
 
     static void grant(Bag backpack, String id, ItemOptions options) {

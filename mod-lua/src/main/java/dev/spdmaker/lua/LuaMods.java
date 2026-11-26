@@ -23,20 +23,27 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 
 /** Owns process-local revisions. Durable game objects refer only to a qualified ID and scalar state. */
 public final class LuaMods {
+    private static final int MAX_REQUIRED_MODS = 64; // Matches the bounded wire map.
     private static volatile Map<String, Installed> installed = Collections.emptyMap();
     private static volatile RenderThread render;
     private static ScheduledExecutorService reloads;
     private static boolean loaded;
     private static boolean pc;
     private static volatile boolean development;
-    private static volatile boolean reflection;
+    private static volatile boolean reflection = true;
     private static volatile ClassLoader gameLoader = LuaMods.class.getClassLoader();
     private static ScriptRuntime.Program debugProgram;
     private static volatile RoomShare roomShare;
+    private static volatile int clientRooms;
+    private static volatile int matchedClients;
+    private static volatile BooleanSupplier roomAuthority = () -> false;
+    private static volatile BooleanSupplier roomMirror = () -> false;
+    private static volatile BooleanSupplier roomRender = () -> false;
     private static volatile long lastReloadMillis;
     private static Map<String, String> nativeVersions = Collections.emptyMap();
     private static Map<String, ModDependencies.Entry> nativeEntries = Collections.emptyMap();
@@ -117,6 +124,7 @@ public final class LuaMods {
                     if (entry.java != null) entry.java.register.register(context);
                     if (mod != null) mod.active.program.register(context);
                 }, mod == null ? entry.java.source : mod.active.pack);
+                if (mod != null) mod.active.program.publish();
                 active.put(id, entry.version());
                 if (entry.pinned) {
                     nativeLoaded.put(id, entry.version());
@@ -188,6 +196,13 @@ public final class LuaMods {
     private static boolean reconcile(File mods, Predicate<String> reserved, String only, boolean forced) throws IOException {
         RenderThread renderer = render;
         if (renderer == null) throw new IOException("Lua render thread is not ready");
+        synchronized (LuaMods.class) {
+            if (inRoom()) {
+                rescanPending = true;
+                notice("Lua changes queued until multiplayer ends.");
+                return false;
+            }
+        }
         Map<String, Installed> old = installed;
         Map<String, Revision> expected = new TreeMap<>();
         old.forEach((id, entry) -> expected.put(id, entry.active));
@@ -242,7 +257,7 @@ public final class LuaMods {
         FutureTask<Boolean> publication = new FutureTask<>(() -> {
             synchronized (LuaMods.class) {
                 if (installed != old) throw new IOException("Lua mod list changed; retry the update");
-                if (roomShare != null || live == null && !renderer.idleMenu()) {
+                if (inRoom() || live == null && !renderer.idleMenu()) {
                     rescanPending = true;
                     notice("Lua changes queued; return to the title menu to apply them.");
                     return false;
@@ -263,6 +278,7 @@ public final class LuaMods {
                 else ModRuntime.replacePresentation(updated, expected.get(updated).pack, additions.get(0));
                 installed = Collections.unmodifiableMap(next);
                 for (String id : removals.keySet()) old.get(id).active.program.retire();
+                for (Revision revision : revisions) revision.program.publish();
                 if (only == null) rescanPending = false;
                 lastReloadMillis = System.currentTimeMillis();
                 notice("Updated active Lua mods (" + next.size() + ')');
@@ -292,7 +308,120 @@ public final class LuaMods {
     public static void setReflection(boolean enabled) { reflection = enabled; }
     public static void setGameLoader(ClassLoader loader) { gameLoader = loader; }
     static ClassLoader gameLoader() { return gameLoader; }
-    static boolean reflection() { return development && reflection && roomShare == null && !dev.spdmaker.api.Perf.isMultiplayer(); }
+    static boolean reflectionEnabled() { return reflection; }
+
+    static boolean inRoom() { return roomShare != null || clientRooms != 0 || dev.spdmaker.api.Perf.isMultiplayer(); }
+
+    static boolean lowLevelAllowed(LuaMultiplayerMode mode) {
+        if (roomMirror.getAsBoolean()) return false;
+        boolean authority = roomAuthority.getAsBoolean();
+        if (!authority && !inRoom()) return true;
+        if (mode == LuaMultiplayerMode.CLIENT_ONLY) return !authority && clientRooms != 0;
+        return authority && roomShare != null
+                && (mode == LuaMultiplayerMode.HOST_ONLY || mode == LuaMultiplayerMode.BOTH_REQUIRED);
+    }
+
+    static boolean legacyCallbacksAllowed() { return !roomMirror.getAsBoolean(); }
+
+    static boolean mirrorRestoring() { return roomMirror.getAsBoolean(); }
+
+    static boolean roomPresentation() {
+        return matchedClients != 0 && !roomAuthority.getAsBoolean()
+                && (roomMirror.getAsBoolean() || roomRender.getAsBoolean());
+    }
+
+    /** The game owns these thread-local lane checks; being in a room alone grants no gameplay access. */
+    public static void setRoomScopes(BooleanSupplier authority, BooleanSupplier mirror, BooleanSupplier render) {
+        roomAuthority = authority;
+        roomMirror = mirror;
+        roomRender = render;
+    }
+
+    /** Pin the exact revisions offered in every Hello, including automatic reconnects. */
+    public static synchronized ClientRoom beginClientRoom() {
+        ClientRoom room = new ClientRoom(requiredModsForRoom());
+        clientRooms++;
+        return room;
+    }
+
+    public static final class ClientRoom implements AutoCloseable {
+        private final Map<String, String> requiredMods;
+        private boolean closed;
+        private volatile boolean matched;
+        private ClientRoom(Map<String, String> requiredMods) { this.requiredMods = requiredMods; }
+        public Map<String, String> requiredMods() { return requiredMods; }
+
+        /** Called only after Welcome has matched this lease's pinned map exactly. */
+        public void markMatched() {
+            synchronized (LuaMods.class) {
+                if (closed || matched) return;
+                matched = true;
+                matchedClients++;
+            }
+        }
+
+        public void clearMatch() {
+            synchronized (LuaMods.class) {
+                if (!matched) return;
+                matched = false;
+                matchedClients--;
+            }
+        }
+
+        public Set<String> matchedMods() {
+            return matched ? requiredMods.keySet() : Collections.emptySet();
+        }
+
+        public boolean hasMatchedAsset(String path) {
+            if (!matched || path == null || !path.endsWith(".png")) return false;
+            int split = path.indexOf(':');
+            if (split <= 0 || !requiredMods.containsKey(path.substring(0, split))) return false;
+            Installed mod = installed.get(path.substring(0, split));
+            return mod != null && mod.active.pack.exists(path.substring(split + 1));
+        }
+
+        @Override public void close() {
+            synchronized (LuaMods.class) {
+                if (closed) return;
+                clearMatch();
+                closed = true;
+                clientRooms--;
+                resumeRoomReloads();
+            }
+        }
+    }
+
+    /** Effective mode of the active revision, not of a disk edit queued during a room. */
+    public static String multiplayerStatus(String id) {
+        Installed mod = installed.get(id);
+        if (mod == null) return null;
+        LuaMultiplayerMode mode = mod.active.program.multiplayerMode();
+        return mode == null ? "legacy" : mode.id;
+    }
+
+    public static List<String> multiplayerBlockers() {
+        List<String> blockers = new ArrayList<>();
+        installed.forEach((id, mod) -> {
+            if (mod.active.program.multiplayerMode() == LuaMultiplayerMode.UNSUPPORTED) blockers.add(id);
+        });
+        return blockers;
+    }
+
+    private static Map<String, String> requiredModsForRoom() {
+        List<String> blockers = multiplayerBlockers();
+        if (!blockers.isEmpty()) {
+            throw new IllegalStateException("Disable Lua mods that do not support multiplayer: " + String.join(", ", blockers));
+        }
+        Map<String, String> required = new TreeMap<>();
+        installed.forEach((id, mod) -> {
+            Revision revision = mod.active;
+            if (revision.pack.manifest.multiplayer == LuaMultiplayerMode.BOTH_REQUIRED) {
+                required.put(id, revision.pack.contentSha256());
+            }
+        });
+        if (required.size() > MAX_REQUIRED_MODS) throw new IllegalStateException("Too many required Lua mods (maximum 64)");
+        return Collections.unmodifiableMap(required);
+    }
 
     /** Render-lane only. A remote request cannot evaluate while development is disabled. */
     public static org.json.JSONObject evaluate(String id, String source, dev.spdmaker.api.world.World world)
@@ -314,12 +443,19 @@ public final class LuaMods {
 
     /** Woken by scene creation, never does file or VM initialization work on the render thread. */
     public static synchronized void atIdleMenu() {
-        if (!rescanPending || reloads == null || roomShare != null) return;
+        if (!rescanPending || reloads == null || inRoom()) return;
         rescanPending = false;
         reloads.execute(() -> {
             try { rescan(modsDirectory, reservedId); }
             catch (IOException | RuntimeException error) { report("Queued Lua reload", error); }
         });
+    }
+
+    // Both leases can coexist on a local host and must release the revision before any reload.
+    private static void resumeRoomReloads() {
+        if (inRoom()) return;
+        atIdleMenu();
+        for (Installed mod : installed.values()) request(mod);
     }
 
     /** PC trampoline dispatch; the installed manifest must declare the hook. */
@@ -374,11 +510,13 @@ public final class LuaMods {
         }, 0, pc ? 400 : 180, TimeUnit.MILLISECONDS);
     }
 
-    /** Pin active Lua revisions while an authority advertises their exact archives. */
+    /** Pin active Lua revisions and collect presentation archives for legacy content. */
     public static RoomShare shareForRoom() throws IOException {
-        RoomShare share = new RoomShare();
+        RoomShare share;
         synchronized (LuaMods.class) {
             if (roomShare != null) throw new IOException("Another room already pins the Lua runtime");
+            try { share = new RoomShare(requiredModsForRoom()); }
+            catch (IllegalStateException error) { throw new IOException(error.getMessage(), error); }
             roomShare = share;
         }
         try {
@@ -390,7 +528,12 @@ public final class LuaMods {
                 Revision revision = mod.active;
                 LuaPack pack = revision.pack;
                 LuaPack.Manifest info = pack.manifest;
-                if (!info.platform.equals("universal") || info.side.equals("client") || !info.hooks.isEmpty()) continue;
+                // Matched and client-only mods already have local assets where their code runs.
+                // Share presentation-only PNG packs for host_only and undeclared formal-API content.
+                boolean hostOnly = info.multiplayer == LuaMultiplayerMode.HOST_ONLY;
+                boolean legacyShared = info.multiplayer == null && info.platform.equals("universal")
+                        && !info.side.equals("client") && revision.program.multiplayerMode() == null;
+                if (!hostOnly && !legacyShared) continue;
                 Map<String, byte[]> items = revision.program.roomItems(pack);
                 Map<String, byte[]> assets = pack.roomAssets();
                 if (items.isEmpty() && assets.isEmpty()) continue;
@@ -408,22 +551,24 @@ public final class LuaMods {
             }
             share.archives = Collections.unmodifiableList(packs);
             return share;
-        } catch (IOException | RuntimeException e) {
+        } catch (IOException | RuntimeException | LinkageError e) {
             share.close();
             throw e;
         }
     }
 
     public static final class RoomShare implements AutoCloseable {
+        private final Map<String, String> requiredMods;
         private List<LuaRoomPacks.Archive> archives;
-        private RoomShare() { }
+        private RoomShare(Map<String, String> requiredMods) { this.requiredMods = requiredMods; }
+        public Map<String, String> requiredMods() { return requiredMods; }
         public List<LuaRoomPacks.Archive> archives() { return archives; }
 
         @Override public void close() {
             synchronized (LuaMods.class) {
                 if (roomShare == this) {
                     roomShare = null;
-                    reloadAll();
+                    resumeRoomReloads();
                 }
             }
         }
@@ -447,8 +592,8 @@ public final class LuaMods {
     }
 
     public static void reloadAll() {
-        if (roomShare != null) {
-            notice("Warning: Lua reload is paused while hosting a room.");
+        if (inRoom()) {
+            notice("Warning: Lua reload is paused in multiplayer.");
             return;
         }
         if (installed.isEmpty()) notice("No Lua scripts to reload");
@@ -465,7 +610,7 @@ public final class LuaMods {
     }
 
     private static void scan(Installed mod, boolean forced) {
-        if (mod.publishing || roomShare != null) return;
+        if (mod.publishing || inRoom()) return;
         if (mod.pinned || !mod.folder.exists()) return;
         Revision previous = mod.active;
         try {
@@ -486,6 +631,7 @@ public final class LuaMods {
     /** Validate an uploaded archive without registering or publishing it. */
     public static String validateArchive(File archive, boolean desktop) throws IOException {
         Revision revision = prepare(LuaPack.archive(archive, desktop ? "pc" : "android"));
+        revision.program.retire();
         return revision.pack.manifest.id;
     }
 
@@ -626,11 +772,12 @@ public final class LuaMods {
             try {
                 for (byte[] png : assets.pngs) renderer.validatePng(png);
                 synchronized (LuaMods.class) {
-                    if (roomShare != null) throw new IOException("Lua revisions are pinned while hosting a room");
+                    if (inRoom()) throw new IOException("Lua revisions are pinned in multiplayer");
                     if (installed.get(id) != mod || mod.active != previous) throw new IOException("Lua mod was changed or disabled");
                     ModRuntime.replacePresentation(id, previous.pack, context);
                     previous.program.retire();
                     mod.active = candidate;
+                    candidate.program.publish();
                 }
                 refreshAssets(renderer, !assets.pngs.isEmpty(), assets.audioChanged, id);
                 lastReloadMillis = System.currentTimeMillis();

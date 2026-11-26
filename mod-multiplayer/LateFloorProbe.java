@@ -2480,7 +2480,9 @@ public final class LateFloorProbe implements ModInitializer {
             CadencePeer(RoomServer server, String name) throws IOException {
                 this.server = server;
                 server.opened(this);
-                submit(new Wire.Hello(Wire.VERSION, RoomRules.gameVersion(Game.version), name, "", 0, ""));
+                try (LuaMods.ClientRoom room = LuaMods.beginClientRoom()) {
+                    submit(new Wire.Hello(Wire.VERSION, RoomRules.gameVersion(Game.version), name, "", 0, "", room.requiredMods()));
+                }
             }
 
             void submit(Wire.Packet packet) throws IOException { server.received(this, Wire.encode(packet)); }

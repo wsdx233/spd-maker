@@ -223,7 +223,7 @@ final class LuaEvents {
         }
 
         LuaValue content(String label, LuaFunction callback, ActionContext context, boolean keepContextSlot, Object[] args) {
-            if (retired || callback == null) return NIL;
+            if (retired || !sandbox.callbacksAllowed() || callback == null) return NIL;
             try (LuaHandles scope = new LuaHandles(modId, this)) {
                 int offset = context != null || keepContextSlot ? 1 : 0;
                 LuaValue[] values = new LuaValue[args.length + offset];
@@ -262,7 +262,7 @@ final class LuaEvents {
         void setMetatable(LuaTable table, LuaTable meta) { sandbox.setMetatable(table, meta); }
 
         private <E extends Events.Event> void event(Subscription<E> listener, E event) {
-            if (retired) return;
+            if (retired || !sandbox.callbacksAllowed()) return;
             try (LuaHandles scope = new LuaHandles(modId, this)) {
                 Payload p = new Payload(scope, listener.type.name, event);
                 ActionContext ctx = event.context(modId);
@@ -280,7 +280,7 @@ final class LuaEvents {
         }
 
         void deferred(World world, LuaFunction callback, Function<LuaHandles, LuaValue> argument) {
-            if (retired) return;
+            if (retired || !sandbox.callbacksAllowed()) return;
             try (LuaHandles scope = new LuaHandles(modId, this)) {
                 scope.setWorld(world);
                 sandbox.run(callback, varargsOf(argument.apply(scope), scope.context(null, world, null)), LuaSandbox.CALLBACK_TIMEOUT_MS);
@@ -290,7 +290,7 @@ final class LuaEvents {
         }
 
         boolean filter(World world, LuaFunction callback, ItemHandle item) {
-            if (retired) return false;
+            if (retired || !sandbox.callbacksAllowed()) return false;
             try (LuaHandles scope = new LuaHandles(modId, this)) {
                 scope.setWorld(world);
                 Varargs result = sandbox.run(callback, varargsOf(scope.item(item), scope.context(null, world, null)), LuaSandbox.CALLBACK_TIMEOUT_MS);

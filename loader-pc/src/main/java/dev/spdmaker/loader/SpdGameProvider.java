@@ -35,10 +35,8 @@ public final class SpdGameProvider implements GameProvider {
     private final Path launchDirectory = Path.of(System.getProperty("spd.gamedir", ".")).toAbsolutePath().normalize();
     private final boolean auditOnly = Boolean.getBoolean("spd.audit");
     private final boolean headless = Boolean.getBoolean("spd.server");
-    // Android AOT uses the audited transformation/export without PC Lua trampolines.
-    private final GameTransformer transformer = !auditOnly && System.getProperty("spd.gamePatchExport") == null
-            ? new GameTransformer(heroPatch, new LuaHookPatch(launchDirectory.resolve("mods")))
-            : new GameTransformer(heroPatch);
+    private GameTransformer transformer;
+    private UniversalClassPatch universalPatch;
     private Set<Config> auditConfigs;
     private DesktopGameJar game;
     private Collection<Path> parentLibraries;
@@ -83,6 +81,10 @@ public final class SpdGameProvider implements GameProvider {
         arguments.parse(args);
         try {
             game = DesktopGameJar.locate();
+            universalPatch = new UniversalClassPatch(game.path);
+            transformer = auditOnly
+                    ? new GameTransformer(universalPatch, heroPatch)
+                    : new GameTransformer(universalPatch, heroPatch, new LuaHookPatch(launchDirectory.resolve("mods")));
             LibClassifier<ParentLibrary> classifier = new LibClassifier<>(ParentLibrary.class, EnvType.CLIENT, this);
             classifier.process(launcher.getClassPath());
             if (classifier.has(ParentLibrary.SPD)) {
@@ -132,7 +134,7 @@ public final class SpdGameProvider implements GameProvider {
             String exportPath = System.getProperty("spd.gamePatchExport");
             if (exportPath != null) {
                 try {
-                    heroPatch.export(Path.of(exportPath), transformer);
+                    universalPatch.export(Path.of(exportPath), transformer, heroPatch.targets());
                 } catch (IOException e) {
                     throw new FormattedException("Cannot export SPD game patches", e);
                 }

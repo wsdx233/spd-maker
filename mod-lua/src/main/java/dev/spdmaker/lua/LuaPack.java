@@ -11,6 +11,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Arrays;
@@ -40,6 +42,7 @@ final class LuaPack implements ResourceSource {
 
     final Manifest manifest;
     private final Map<String, byte[]> files;
+    private String contentSha256;
 
     private LuaPack(Builder builder, String platform) throws IOException {
         files = Collections.unmodifiableMap(builder.files);
@@ -152,6 +155,41 @@ final class LuaPack implements ResourceSource {
 
     private static void checkPath(String path) throws IOException {
         if (path.length() > 1024 || !Names.isResourcePath(path)) throw new IOException("Invalid Lua resource path: " + path);
+    }
+
+    /** SHA-256 of the canonical path and raw bytes of each file in snapshot order. */
+    synchronized String contentSha256() {
+        if (contentSha256 != null) return contentSha256;
+        MessageDigest digest;
+        try {
+            digest = MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new AssertionError(e);
+        }
+        // Builder uses a TreeMap of validated, canonical relative paths.
+        for (Map.Entry<String, byte[]> file : files.entrySet()) {
+            byte[] path = file.getKey().getBytes(StandardCharsets.UTF_8);
+            byte[] bytes = file.getValue();
+            hashLength(digest, path.length);
+            digest.update(path);
+            hashLength(digest, bytes.length);
+            digest.update(bytes);
+        }
+        char[] hex = new char[64];
+        int offset = 0;
+        for (byte b : digest.digest()) {
+            hex[offset++] = Character.forDigit((b & 0xff) >>> 4, 16);
+            hex[offset++] = Character.forDigit(b & 0x0f, 16);
+        }
+        return contentSha256 = new String(hex);
+    }
+
+    private static void hashLength(MessageDigest digest, int length) {
+        // Unsigned 32-bit lengths, encoded in network byte order.
+        digest.update((byte) (length >>> 24));
+        digest.update((byte) (length >>> 16));
+        digest.update((byte) (length >>> 8));
+        digest.update((byte) length);
     }
 
     boolean sameFiles(LuaPack other) {
@@ -311,16 +349,21 @@ final class LuaPack implements ResourceSource {
         final String platform;
         final String side;
         final String entry;
+        final boolean multiplayerSafe;
+        final LuaMultiplayerMode multiplayer;
         final Map<String, String> dependencies;
         final Map<String, String> hooks;
 
         private Manifest(String id, String version, String platform, String side, String entry,
+                         boolean multiplayerSafe, LuaMultiplayerMode multiplayer,
                          Map<String, String> dependencies, Map<String, String> hooks) {
             this.id = id;
             this.version = version;
             this.platform = platform;
             this.side = side;
             this.entry = entry;
+            this.multiplayerSafe = multiplayerSafe;
+            this.multiplayer = multiplayer;
             this.dependencies = dependencies;
             this.hooks = hooks;
         }
@@ -339,6 +382,23 @@ final class LuaPack implements ResourceSource {
                 if (!Names.isModId(id) || id.length() > 64 || !Names.isResourcePath(entry) || !entry.endsWith(".lua")) {
                     throw new IOException("Invalid Lua manifest for " + id);
                 }
+                boolean multiplayerSafe = false;
+                if (json.has("multiplayer_safe")) {
+                    Object flag = json.get("multiplayer_safe");
+                    if (!(flag instanceof Boolean)) throw new IOException("multiplayer_safe must be a boolean: " + id);
+                    if (Boolean.TRUE.equals(flag) && !side.equals("client")) {
+                        throw new IOException("multiplayer_safe=true requires environment=client: " + id);
+                    }
+                    multiplayerSafe = (Boolean) flag;
+                }
+                LuaMultiplayerMode multiplayer = json.has("multiplayer")
+                        ? LuaMultiplayerMode.parse(json.get("multiplayer"), id) : null;
+                if (multiplayerSafe) {
+                    if (multiplayer != null && multiplayer != LuaMultiplayerMode.CLIENT_ONLY) {
+                        throw new IOException("multiplayer conflicts with multiplayer_safe=true: " + id);
+                    }
+                    multiplayer = LuaMultiplayerMode.CLIENT_ONLY;
+                }
                 Map<String, String> deps = ModDependencies.read(json);
                 Map<String, String> hooks = new TreeMap<>();
                 if (json.has("lua_hooks")) {
@@ -351,7 +411,7 @@ final class LuaPack implements ResourceSource {
                     }
                 }
                 if (!platform.equals("pc") && !hooks.isEmpty()) throw new IOException("Lua return hooks require PC: " + id);
-                return new Manifest(id, version, target, side, entry, deps, hooks);
+                return new Manifest(id, version, target, side, entry, multiplayerSafe, multiplayer, deps, hooks);
             } catch (JSONException e) {
                 throw new IOException("Invalid Lua mod manifest: " + e.getMessage(), e);
             }
@@ -360,6 +420,7 @@ final class LuaPack implements ResourceSource {
         boolean same(Manifest other) {
             return other != null && id.equals(other.id) && version.equals(other.version) &&
                     platform.equals(other.platform) && side.equals(other.side) && entry.equals(other.entry)
+                    && multiplayerSafe == other.multiplayerSafe && multiplayer == other.multiplayer
                     && dependencies.equals(other.dependencies) && hooks.equals(other.hooks);
         }
 

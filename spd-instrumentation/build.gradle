@@ -1,0 +1,37 @@
+apply plugin: 'java'
+
+repositories { mavenCentral() }
+dependencies {
+    implementation 'org.ow2.asm:asm:9.9'
+    implementation 'org.ow2.asm:asm-tree:9.9'
+    implementation 'org.ow2.asm:asm-util:9.9'
+    implementation 'org.ow2.asm:asm-analysis:9.9'
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.release = 11
+    options.encoding = 'UTF-8'
+}
+
+def vanilla = rootProject.file(providers.gradleProperty('spdGameJar').getOrElse('build/vanilla/spd-4.0.2.jar'))
+def overlay = layout.buildDirectory.dir('lua-bytecode/overlay')
+def generated = layout.buildDirectory.dir('lua-bytecode/generated')
+tasks.register('generateLuaBytecode', JavaExec) {
+    group = 'build'
+    description = 'Weave the pinned vanilla game and generate portable Lua proxy classes.'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'dev.spdmaker.instrumentation.GenerateLuaBytecode'
+    inputs.file(vanilla).withPathSensitivity(PathSensitivity.NONE)
+    outputs.dirs(overlay, generated)
+    args vanilla.absolutePath, overlay.get().asFile.absolutePath, generated.get().asFile.absolutePath
+    doFirst { project.delete(overlay, generated) }
+}
+
+configurations {
+    luaOverlay { canBeResolved = false; canBeConsumed = true }
+    luaGenerated { canBeResolved = false; canBeConsumed = true }
+}
+artifacts {
+    luaOverlay(overlay.get().asFile) { builtBy tasks.named('generateLuaBytecode') }
+    luaGenerated(generated.get().asFile) { builtBy tasks.named('generateLuaBytecode') }
+}

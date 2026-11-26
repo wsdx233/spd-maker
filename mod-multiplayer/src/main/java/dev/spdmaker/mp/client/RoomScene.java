@@ -77,6 +77,7 @@ public final class RoomScene extends PixelScene {
     private int shownId, shownPacks = -1;
     private long shownPing = Long.MIN_VALUE;
     private String lastStatus;
+    private Wire.ModMismatch shownMismatch;
     private Object[] shownFeedback;
     private boolean setupRefreshed;
     private int shownHero, shownHostOptions;
@@ -626,6 +627,9 @@ public final class RoomScene extends PixelScene {
             fit(status, localizedStatus(currentStatus), width - 50);
             if (snapshot == null) fit(modeLabel, state.server != null ? modeText(state.mode) : "—", 29);
         }
+        Wire.ModMismatch mismatch = client.modMismatch();
+        if (mismatch != null && mismatch != shownMismatch) showMismatch(mismatch);
+        shownMismatch = mismatch;
         int packs = client.sharedLuaCount();
         long ms = client.pingMillis();
         if (rosterChanged || ms != shownPing || packs != shownPacks) {
@@ -650,6 +654,43 @@ public final class RoomScene extends PixelScene {
         if (previous != null && second != secondMessage) {
             secondMessage = second;
             fit(previous, second == null ? "" : RoomLobbyChat.messageLine(second), width - 13);
+        }
+    }
+
+    private void showMismatch(Wire.ModMismatch mismatch) {
+        int w = Math.min(220, width - 8), h = Math.min(150, height - 12);
+        int chars = Math.max(1, (w - 10) / 6);
+        StringBuilder body = new StringBuilder();
+        appendMismatch(body, "mods_missing", mismatch.missing, chars);
+        appendMismatch(body, "mods_extra", mismatch.extra, chars);
+        appendMismatch(body, "mods_changed", mismatch.changed, chars);
+        Window window = new Window();
+        RenderedTextBlock title = renderTextBlock(t("incompatible_mods"), 7);
+        title.maxWidth(w);
+        title.hardlight(GOLD);
+        window.add(title);
+        int y = (int) Math.ceil(title.bottom()) + 4;
+        Component content = new Component();
+        RenderedTextBlock details = label(content, 6, INK, 0, 0);
+        details.text(body.toString(), w - 4);
+        content.setSize(w, (int) Math.ceil(details.bottom()) + 2);
+        ScrollPane pane = new ScrollPane(content);
+        window.add(pane);
+        pane.setRect(0, y, w, Math.max(1, Math.min(h - y, (int) content.height())));
+        window.resize(w, (int) pane.bottom());
+        show(window);
+    }
+
+    private static void appendMismatch(StringBuilder body, String label, List<String> ids, int chars) {
+        if (ids.isEmpty()) return;
+        if (body.length() > 0) body.append("\n\n");
+        body.append(t(label));
+        for (String id : ids) {
+            for (int from = 0; from < id.length(); from += chars) {
+                body.append('\n');
+                if (from != 0) body.append("  ");
+                body.append(id, from, Math.min(id.length(), from + chars));
+            }
         }
     }
 
@@ -678,6 +719,7 @@ public final class RoomScene extends PixelScene {
             case "Invalid local room command": return t("invalid_command");
             case "Invalid room message": return t("invalid_room_message");
             case "Incompatible multiplayer protocol or SPD version": return t("incompatible_version");
+            case "Required Lua mods do not match": return t("incompatible_mods");
             case "Choose a valid player name and class": return t("invalid_player");
             case "Invalid player name or class (custom heroes require the same archetype on the server)":
                 return t("incompatible_hero");

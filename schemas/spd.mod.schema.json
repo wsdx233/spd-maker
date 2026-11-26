@@ -39,6 +39,14 @@
       "$ref": "#/$defs/resourcePath",
       "pattern": "\\.lua$"
     },
+    "multiplayer": {
+      "enum": ["client_only", "host_only", "both_required", "unsupported"],
+      "description": "Lua multiplayer participation, independent of environment. client_only runs locally; host_only runs on the authority without requiring guest installation; both_required checks identical package SHA-256 hashes before admission; unsupported must be disabled. Rooms never transfer executable Lua."
+    },
+    "multiplayer_safe": {
+      "type": "boolean",
+      "description": "Legacy opt-in equivalent to multiplayer=client_only when true; requires environment=client. False does not opt in. Never enables hooks, proxies or Java access in room authority or mirror decoding."
+    },
     "lua_hooks": {
       "description": "PC startup return hooks keyed by local ID. Each key must have a matching spd.hook declaration and exact supported JVM method signature. Do not use nonempty hooks in portable gameplay mods.",
       "type": "object",
@@ -56,7 +64,12 @@
     }
   },
   "allOf": [
+    { "if": { "required": ["multiplayer"] }, "then": { "required": ["lua_entry"] } },
     { "if": { "required": ["lua_hooks"] }, "then": { "required": ["lua_entry"] } },
+    {
+      "if": { "required": ["multiplayer_safe"], "properties": { "multiplayer_safe": { "const": true } } },
+      "then": { "required": ["lua_entry"], "properties": { "environment": { "const": "client" }, "multiplayer": { "const": "client_only" } } }
+    },
     {
       "if": { "required": ["lua_entry"] },
       "then": {

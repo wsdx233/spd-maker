@@ -13,6 +13,7 @@ import com.watabou.utils.Callback;
 import dev.spdmaker.bridge.GameEvents;
 import dev.spdmaker.bridge.Authority;
 import dev.spdmaker.bridge.NativePlay;
+import dev.spdmaker.bridge.MirrorBundles;
 import dev.spdmaker.bridge.RoomEffects;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -28,6 +29,10 @@ abstract class ItemMixin implements Authority.ItemAccess {
 
     @Inject(method = "execute(Lcom/shatteredpixel/shatteredpixeldungeon/actors/hero/Hero;)V", at = @At("HEAD"), cancellable = true)
     private void spdBridge$sendDefaultAction(Hero hero, CallbackInfo ci) {
+        if (MirrorBundles.active() != null) {
+            ci.cancel();
+            return;
+        }
         Item item = (Item) (Object) this;
         if (NativePlay.active() && NativePlay.useItem(item, hero, item.defaultAction())) ci.cancel();
     }
