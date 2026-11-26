@@ -2,9 +2,16 @@ package dev.spdmaker.bridge.mixin;
 
 import com.shatteredpixel.shatteredpixeldungeon.Assets;
 import com.shatteredpixel.shatteredpixeldungeon.actors.Char;
+import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Hero;
+import com.shatteredpixel.shatteredpixeldungeon.effects.particles.ShadowParticle;
 import com.shatteredpixel.shatteredpixeldungeon.levels.Level;
 import com.shatteredpixel.shatteredpixeldungeon.levels.traps.DisintegrationTrap;
+import com.shatteredpixel.shatteredpixeldungeon.levels.traps.GrimTrap;
+import com.shatteredpixel.shatteredpixeldungeon.levels.traps.PoisonDartTrap;
 import com.shatteredpixel.shatteredpixeldungeon.levels.traps.Trap;
+import com.shatteredpixel.shatteredpixeldungeon.levels.traps.WornDartTrap;
+import com.shatteredpixel.shatteredpixeldungeon.messages.Messages;
+import com.shatteredpixel.shatteredpixeldungeon.utils.GLog;
 import dev.spdmaker.bridge.Authority;
 import dev.spdmaker.bridge.RoomAudio;
 import dev.spdmaker.bridge.RoomEffects;
@@ -29,7 +36,29 @@ abstract class AuthorityDartTrapMixin {
             "Lcom/shatteredpixel/shatteredpixeldungeon/actors/Char;damage(ILjava/lang/Object;)V"), require = 1, allow = 1)
     private void spdBridge$showImmediateShot(Char target, int damage, Object cause) {
         // The animation callback lives in a separate class. This hook observes only the immediate path.
-        if (Authority.active() && cause instanceof Trap) RoomEffects.trapShot((Trap) cause, target);
+        if (Authority.active() && cause instanceof Trap) {
+            Trap trap = (Trap) cause;
+            RoomEffects.trapShot(trap, target);
+            target.damage(damage, cause);
+            if (trap instanceof GrimTrap) {
+                RoomAudio.captureAt(target.pos, target instanceof Hero ? Assets.Sounds.CURSED : Assets.Sounds.BURNING,
+                        1f, 1f, 1f, 0f);
+                if (target instanceof Hero && !target.isAlive()) {
+                    GLog.n(Messages.get(GrimTrap.class, "ondeath"));
+                }
+                if (target.sprite != null) target.sprite.emitter().burst(ShadowParticle.UP, 10);
+            } else {
+                RoomAudio.captureAt(target.pos, Assets.Sounds.HIT, 1f, 1f, 1f, 0f);
+                if (target instanceof Hero && !target.isAlive()) {
+                    GLog.n(Messages.get(trap instanceof PoisonDartTrap ? PoisonDartTrap.class : WornDartTrap.class, "ondeath"));
+                }
+                if (target.sprite != null) {
+                    target.sprite.bloodBurstA(target.sprite.center(), damage);
+                    target.sprite.flash();
+                }
+            }
+            return;
+        }
         target.damage(damage, cause);
     }
 }

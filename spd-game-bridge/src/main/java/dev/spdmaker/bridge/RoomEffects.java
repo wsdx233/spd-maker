@@ -451,6 +451,14 @@ public final class RoomEffects {
                 actor.pos, color, Math.min(count, MAX_PARTICLES), 0, 0, "", false);
     }
 
+    public static void splash(int cell, int color, int count) {
+        RoomEffects room = Authority.effects();
+        Level level = Dungeon.level;
+        if (room != null && level != null && cell(cell, level.length()) && count > 0) {
+            room.capture(Kind.SPLASH, null, null, cell, cell, color, Math.min(count, MAX_PARTICLES), 0, 0, "", false);
+        }
+    }
+
     /** A headless emitter captures only bounded bursts, never simulates or retains particle state. */
     public static Emitter emitter(Char actor, int cell, ParticleOrigin origin) {
         RoomEffects room = Authority.effects();
@@ -511,6 +519,16 @@ public final class RoomEffects {
         if (art == null) return;
         room.capture(Kind.PROJECTILE, source, target, from, to, art.image, RoomProjectile.profile(item, source),
                 art.color, art.period, art.id, false);
+    }
+
+    /** ScorpioSprite.ScorpioShot is a non-static inner class; emit its profile without allocating a sprite. */
+    public static void scorpioShot(Char source, int to, Char target) {
+        RoomEffects room = Authority.effects();
+        Level level = Dungeon.level;
+        if (room == null || level == null || source == null || source.pos == to
+                || !cell(source.pos, level.length()) || !cell(to, level.length())) return;
+        room.capture(Kind.PROJECTILE, source, target, source.pos, to, ItemSpriteSheet.FISHING_SPEAR,
+                RoomProjectile.SCORPIO, 0, 0, "", false);
     }
 
     private static boolean itemCue(Kind kind) {
@@ -605,7 +623,9 @@ public final class RoomEffects {
         switch (style) {
             case MagicMissile.MAGIC_MISSILE: case MagicMissile.FORCE: case MagicMissile.CORROSION:
             case MagicMissile.SHADOW: case MagicMissile.FROST: case MagicMissile.EARTH: case MagicMissile.WARD:
-            case MagicMissile.LIGHT_MISSILE:
+            case MagicMissile.LIGHT_MISSILE: case MagicMissile.FIRE: case MagicMissile.ELMO:
+            case MagicMissile.SHAMAN_RED: case MagicMissile.SHAMAN_BLUE: case MagicMissile.SHAMAN_PURPLE:
+            case MagicMissile.SHAMAN_ELMO:
                 return true;
             default:
                 return false;
@@ -945,7 +965,7 @@ public final class RoomEffects {
                     && RoomVisuals.valid(e.kind, e.actor, e.value, e.icon, e.first, e.second);
         }
         boolean log = e.kind == Kind.LOG || e.kind == Kind.LINE;
-        boolean optionalActor = e.kind == Kind.PARTICLES || e.kind == Kind.LIGHTNING;
+        boolean optionalActor = e.kind == Kind.PARTICLES || e.kind == Kind.LIGHTNING || e.kind == Kind.SPLASH;
         boolean cellOnly = e.kind == Kind.TRAP || e.kind == Kind.TRAP_SHOT || e.kind == Kind.DROP || e.kind == Kind.ITEM_FALL;
         if (log ? e.actor != 0 || e.from != -1 || e.to != -1
                 : (cellOnly ? e.actor != 0 : optionalActor ? e.actor < 0 : e.actor <= 0)

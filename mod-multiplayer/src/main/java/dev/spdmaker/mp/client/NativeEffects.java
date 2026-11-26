@@ -457,6 +457,12 @@ final class NativeEffects {
         actor.HP = 0;
         NativePlay.updateProjectedCell(actor, event.from);
         idleAfter.remove(sprite);
+        if (actor == Dungeon.hero && event.kind == Kind.DEATH) {
+            // Vanilla keeps the local hero sprite attached in its fallen pose; destroying it hides the hero after revival.
+            sprite.place(event.from);
+            sprite.die();
+            return;
+        }
         if (active.size() >= MAX_ACTIVE || deadSprites.size() >= MAX_ACTIVE) return;
         SpritePresentation presentation = (SpritePresentation) sprite;
         float lifetime = event.kind == Kind.MOB_FALL ? presentation.spdBridge$roomFall(event.from)
@@ -561,6 +567,9 @@ final class NativeEffects {
             if (member instanceof com.watabou.noosa.tweeners.PosTweener) {
                 com.watabou.noosa.tweeners.PosTweener tween = (com.watabou.noosa.tweeners.PosTweener) member;
                 tween.interval *= RoomProjectile.durationScale(event, art, Dungeon.hero) / rate;
+                if (event.kind == Kind.TRAP_SHOT && event.from == event.to) {
+                    tween.interval = Math.max(tween.interval, 0.12f / rate);
+                }
                 flightEnd.deadline = Game.timeTotal + tween.interval + .1f;
             }
         }
@@ -673,14 +682,9 @@ final class NativeEffects {
     }
 
     private void replayTrap(Event event) {
-        Group parent = particleGroup(false);
-        if (parent == null) return;
-        Emitter emitter = new RoomEmitter();
-        parent.add(emitter);
-        PointF tile = DungeonTilemap.tileToWorld(event.from);
-        emitter.pos(tile.x, tile.y, DungeonTilemap.SIZE, DungeonTilemap.SIZE);
-        emitter.burst(Speck.factory(Speck.DISCOVER), 5);
-        active.add(new Active(event, emitter, null, 0.6f));
+        if (event.value == 1) {
+            GameScene.flash(0x80FFFFFF);
+        }
     }
 
     private void replayTrapShot(Event event, IntFunction<Char> actors, Level level, float rate) {
@@ -691,7 +695,10 @@ final class NativeEffects {
         PointF end = sprite == null ? DungeonTilemap.raisedTileCenterToWorld(event.to) : sprite.destinationCenter();
         switch (event.trapShot()) {
             case DART: case POISON_DART:
-                replayProjectile(event, start, end, rate);
+                PointF dartStart = event.from == event.to
+                        ? new PointF(end.x, end.y + DungeonTilemap.SIZE * 0.65f)
+                        : DungeonTilemap.raisedTileCenterToWorld(event.from);
+                replayProjectile(event, dartStart, end, rate);
                 break;
             case GRIM:
                 if (PointF.distance(start, end) == 0) return;

@@ -727,7 +727,7 @@ public final class RoomScene extends PixelScene {
             case "This expedition has already started": return t("already_started");
             case "The room stopped due to a game error": return t("server_error");
             case "Room closed": return t("room_closed");
-            default: return status;
+            default: return RoomMessages.notice(status);
         }
     }
 

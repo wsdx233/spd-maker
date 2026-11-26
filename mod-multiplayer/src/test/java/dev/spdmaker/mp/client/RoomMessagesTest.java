@@ -1,0 +1,44 @@
+package dev.spdmaker.mp.client;
+
+import com.shatteredpixel.shatteredpixeldungeon.messages.Languages;
+import org.junit.After;
+import org.junit.Test;
+
+import java.util.List;
+
+import static org.junit.Assert.*;
+
+public final class RoomMessagesTest {
+    @After public void resetLang() {
+        HudText.testLanguage = null;
+    }
+
+    @Test public void translatesPromptsNoticesAndErrorsInChinese() {
+        HudText.testLanguage = Languages.CHI_SMPL;
+        assertEquals("房间", RoomMessages.sender(0, "Room"));
+        assertEquals("Alice", RoomMessages.sender(1, "Alice"));
+        assertEquals("复活 Bob？", RoomMessages.promptTitle("Revive Bob?"));
+        assertEquals("复活该队友需要 2 回合。", RoomMessages.promptBody("Reviving this teammate takes 2 turns."));
+        assertArrayEquals(new String[]{"复活", "取消"}, RoomMessages.promptOptions(List.of("Revive", "Cancel")));
+        assertEquals("物品赠送", RoomMessages.promptTitle("Item gift"));
+        assertEquals("选择要赠送给 Bob 的物品", RoomMessages.promptTitle("Choose an item to give to Bob"));
+        assertEquals("Alice 想要赠送给你 2 × 治疗药水。", RoomMessages.promptBody("Alice offers 2 × 治疗药水."));
+        assertArrayEquals(new String[]{"接受", "拒绝"}, RoomMessages.promptOptions(List.of("Accept", "Decline")));
+        assertEquals("Bob 被 Alice 复活了。", RoomMessages.notice("Bob was revived by Alice."));
+        assertEquals("Alice 请求队伍稍等一下。", RoomMessages.notice("Alice asked the party to wait."));
+        assertEquals("队伍下到了第 3 层。", RoomMessages.notice("The party descended to floor 3."));
+        assertEquals("队伍下到了第 14 层（支线 1）。", RoomMessages.notice("The party descended to floor 14 (branch 1)."));
+        assertEquals("只有房主可以开始冒险", RoomMessages.notice("Only the room leader can start"));
+        assertEquals("该操作已不可用", RoomMessages.notice("That action is no longer available"));
+        assertEquals("自定义消息", RoomMessages.notice("自定义消息"));
+    }
+
+    @Test public void preservesEnglishMessagesInEnglish() {
+        HudText.testLanguage = Languages.ENGLISH;
+        assertEquals("Room", RoomMessages.sender(0, "Room"));
+        assertEquals("Revive Bob?", RoomMessages.promptTitle("Revive Bob?"));
+        assertEquals("Reviving this teammate takes 2 turns.", RoomMessages.promptBody("Reviving this teammate takes 2 turns."));
+        assertEquals("Bob was revived by Alice.", RoomMessages.notice("Bob was revived by Alice."));
+        assertEquals("Only the room leader can start", RoomMessages.notice("Only the room leader can start"));
+    }
+}

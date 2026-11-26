@@ -15,8 +15,9 @@ import com.shatteredpixel.shatteredpixeldungeon.sprites.TenguSprite;
 /** Native missile presentation profiles. The wire never supplies a Java class name. */
 public final class RoomProjectile {
     private static final int GENERIC = 0, DART = 1, KNIFE = 2, SPIKE = 3, FISHING = 4, SPEAR = 5,
-            KUNAI = 6, JAVELIN = 7, TRIDENT = 8, ARROW = 9, SCORPIO = 10, LANCE = 11,
+            KUNAI = 6, JAVELIN = 7, TRIDENT = 8, ARROW = 9, LANCE = 11,
             BOULDER = 12, BOOMERANG = 13, BOLAS = 14, SHURIKEN = 15, TENGU = 16;
+    static final int SCORPIO = 10;
     private static final int CROSSBOW = 0x20;
 
     private RoomProjectile() { }

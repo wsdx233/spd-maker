@@ -162,8 +162,9 @@ final class NativePromptView {
             case ITEM:
             case ALCHEMY_ITEM:
                 Set<Integer> eligible = new HashSet<>(prompt.itemIds);
+                String itemTitle = RoomMessages.promptTitle(shown.title);
                 itemSelector = new WndBag.ItemSelector() {
-                    @Override public String textPrompt() { return shown.title; }
+                    @Override public String textPrompt() { return itemTitle; }
                     @Override public Class<? extends Bag> preferredBag() { return Belongings.Backpack.class; }
                     @Override public boolean itemSelectable(Item item) { return eligible.contains(mirror.itemId(item)); }
                     @Override public void onSelect(Item item) {
@@ -176,7 +177,8 @@ final class NativePromptView {
                 break;
             case OPTIONS:
             case ALCHEMY_OPTIONS:
-                window = new WndOptions(prompt.title, prompt.body, prompt.options.toArray(new String[0])) {
+                window = new WndOptions(RoomMessages.promptTitle(prompt.title), RoomMessages.promptBody(prompt.body),
+                        RoomMessages.promptOptions(prompt.options)) {
                     @Override protected void onSelect(int index) { respond(shown, index + 1); }
                     @Override public void onBackPressed() {
                         respond(shown, 0);

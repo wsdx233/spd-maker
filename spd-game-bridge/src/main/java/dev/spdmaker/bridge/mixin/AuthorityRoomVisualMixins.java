@@ -7,6 +7,7 @@ import com.shatteredpixel.shatteredpixeldungeon.effects.EmoIcon;
 import com.shatteredpixel.shatteredpixeldungeon.effects.Flare;
 import com.shatteredpixel.shatteredpixeldungeon.effects.Ripple;
 import com.shatteredpixel.shatteredpixeldungeon.effects.SpellSprite;
+import com.shatteredpixel.shatteredpixeldungeon.effects.Splash;
 import com.shatteredpixel.shatteredpixeldungeon.effects.Surprise;
 import com.shatteredpixel.shatteredpixeldungeon.effects.Wound;
 import com.shatteredpixel.shatteredpixeldungeon.scenes.GameScene;
@@ -264,6 +265,48 @@ abstract class AuthorityRoomCameraMixin {
     private void spdBridge$directShake(float magnitude, float duration, CallbackInfo ci) {
         if (!Authority.active()) return;
         if ((Object) this == Camera.main) RoomVisuals.shake(magnitude, duration);
+        ci.cancel();
+    }
+}
+
+@Mixin(value = Splash.class, remap = false)
+abstract class AuthorityRoomSplashMixin {
+    @Inject(method = "at(III)V", at = @At("HEAD"), cancellable = true)
+    private static void spdBridge$splashCell(int cell, int color, int n, CallbackInfo ci) {
+        if (!Authority.active()) return;
+        RoomEffects.splash(cell, color, n);
+        ci.cancel();
+    }
+
+    @Inject(method = "at(Lcom/watabou/utils/PointF;II)V", at = @At("HEAD"), cancellable = true)
+    private static void spdBridge$splashPoint(PointF p, int color, int n, CallbackInfo ci) {
+        if (!Authority.active()) return;
+        RoomEffects.splash(RoomVisuals.worldCell(p), color, n);
+        ci.cancel();
+    }
+
+    @Inject(method = "at(Lcom/watabou/utils/PointF;FFII)V", at = @At("HEAD"), cancellable = true)
+    private static void spdBridge$splashCone(PointF p, float dir, float cone, int color, int n, CallbackInfo ci) {
+        if (!Authority.active()) return;
+        RoomEffects.splash(RoomVisuals.worldCell(p), color, n);
+        ci.cancel();
+    }
+
+    @Inject(method = "at(Lcom/watabou/utils/PointF;FFIIF)V", at = @At("HEAD"), cancellable = true)
+    private static void spdBridge$splashInterval(PointF p, float dir, float cone, int color, int n, float interval, CallbackInfo ci) {
+        if (!Authority.active()) return;
+        RoomEffects.splash(RoomVisuals.worldCell(p), color, n);
+        ci.cancel();
+    }
+
+    @Inject(method = "around(Lcom/watabou/noosa/Visual;II)V", at = @At("HEAD"), cancellable = true)
+    private static void spdBridge$splashAround(Visual v, int color, int n, CallbackInfo ci) {
+        if (!Authority.active()) return;
+        if (v instanceof CharSprite && ((CharSprite) v).ch != null) {
+            RoomEffects.splash(((CharSprite) v).ch, color, n);
+        } else if (v != null) {
+            RoomEffects.splash(RoomVisuals.worldCell(v.center()), color, n);
+        }
         ci.cancel();
     }
 }

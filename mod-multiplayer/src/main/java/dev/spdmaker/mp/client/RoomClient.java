@@ -311,6 +311,7 @@ public final class RoomClient implements AutoCloseable {
             } else if (packet instanceof Wire.Prompt && joined && !inLobby()) {
                 Wire.Prompt next = (Wire.Prompt) packet;
                 prompt = !playing() || next.id == 0 ? null : next;
+                if (prompt == null) answeredPrompt = 0;
             } else if (packet instanceof Wire.Message) {
                 Wire.Message message = (Wire.Message) packet;
                 if (!RoomRules.name(message.name) || !RoomRules.chat(message.text)) throw new IOException("Invalid chat message");

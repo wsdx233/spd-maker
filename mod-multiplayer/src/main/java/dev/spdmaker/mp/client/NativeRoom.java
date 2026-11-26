@@ -402,7 +402,8 @@ final class NativeRoom implements NativePlay.Controller {
             int unread = (int) Math.min(messages.size(), sequence - loggedSequence);
             for (int i = messages.size() - unread; i < messages.size(); i++) {
                 Wire.Message message = messages.get(i);
-                GLog.i("%s: %s", message.name, message.text);
+                GLog.i("%s: %s", RoomMessages.sender(message.playerId, message.name),
+                        RoomMessages.messageText(message.playerId, message.text));
             }
             loggedSequence = sequence;
         }
@@ -708,8 +709,8 @@ final class NativeRoom implements NativePlay.Controller {
         for (int i = Math.max(0, messages.size() - 3); i < messages.size(); i++) {
             Wire.Message message = messages.get(i);
             if (recent.length() > 0) recent.append('\n');
-            recent.append(RoomScene.display(message.name, 18)).append(": ")
-                    .append(RoomScene.display(message.text, 38));
+            recent.append(RoomScene.display(RoomMessages.sender(message.playerId, message.name), 18)).append(": ")
+                    .append(RoomScene.display(RoomMessages.messageText(message.playerId, message.text), 38));
         }
         GameScene.show(new WndTextInput(text("chat"), recent.length() == 0 ? null : recent.toString(),
                 "", 120, false, text("send"), text("cancel")) {

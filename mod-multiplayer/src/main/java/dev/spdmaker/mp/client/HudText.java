@@ -12,12 +12,19 @@ import java.util.ResourceBundle;
 final class HudText {
     private static final ResourceBundle EN = bundle("room_hud.properties");
     private static final ResourceBundle ZH = bundle("room_hud_zh_CN.properties");
+    static Languages testLanguage;
 
     private HudText() { }
 
-    static String text(String key) { return (Messages.lang() == Languages.CHI_SMPL ? ZH : EN).getString(key); }
+    static String text(String key) {
+        Languages lang = testLanguage != null ? testLanguage : Messages.lang();
+        return (lang == Languages.CHI_SMPL ? ZH : EN).getString(key);
+    }
 
-    static String text(String key, Object... args) { return Messages.format(text(key), args); }
+    static String text(String key, Object... args) {
+        String pattern = text(key);
+        return testLanguage != null ? String.format(java.util.Locale.ROOT, pattern, args) : Messages.format(pattern, args);
+    }
 
     private static ResourceBundle bundle(String name) {
         try (InputStream stream = HudText.class.getResourceAsStream(name);

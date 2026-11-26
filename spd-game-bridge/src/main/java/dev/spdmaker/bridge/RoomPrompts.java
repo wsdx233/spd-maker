@@ -26,6 +26,7 @@ import com.shatteredpixel.shatteredpixeldungeon.items.weapon.missiles.MissileWea
 import com.shatteredpixel.shatteredpixeldungeon.items.scrolls.exotic.ScrollOfEnchantment;
 import com.shatteredpixel.shatteredpixeldungeon.items.scrolls.exotic.ScrollOfMetamorphosis;
 import com.shatteredpixel.shatteredpixeldungeon.items.scrolls.exotic.ScrollOfSirensSong;
+import com.shatteredpixel.shatteredpixeldungeon.items.spells.MagicalInfusion;
 import com.shatteredpixel.shatteredpixeldungeon.journal.Catalog;
 import com.shatteredpixel.shatteredpixeldungeon.levels.Level;
 import com.shatteredpixel.shatteredpixeldungeon.messages.Messages;
@@ -288,6 +289,14 @@ public final class RoomPrompts {
         }
 
         public boolean acceptsReward(int target) { return target > 0 && target <= reward.items.size(); }
+
+        /** Cancelling this prompt spends no game time (every normal prompt except cancelling a generated spellbook scroll). */
+        public boolean cancelsWithoutTurn() { return generatedScroll == null; }
+
+        /** Selecting an item here only opens the upgrade confirmation dialog without spending a turn. */
+        public boolean upgradesWithConfirm() {
+            return kind == Kind.ITEM && (source instanceof ScrollOfUpgrade || source instanceof MagicalInfusion);
+        }
 
         /** The caller binds the requesting seat, then resolves exactly once in the actor timeline. */
         public void respond(Integer choice, Item selected) {

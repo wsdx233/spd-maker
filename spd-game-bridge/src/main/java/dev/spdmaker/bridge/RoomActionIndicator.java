@@ -13,6 +13,7 @@ import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.SnipersMark;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Hero;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.HeroAction;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.HeroSubClass;
+import com.shatteredpixel.shatteredpixeldungeon.items.KindOfWeapon;
 import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.HolyTome;
 import com.shatteredpixel.shatteredpixeldungeon.items.weapon.melee.MeleeWeapon;
 import com.shatteredpixel.shatteredpixeldungeon.levels.Level;
@@ -48,6 +49,20 @@ public final class RoomActionIndicator {
             ((ActionIndicator.Action) buff).doAction();
         }
         return true;
+    }
+
+    /** True when activating this offered ActionIndicator buff only opens a menu or targeting selector. */
+    public static boolean isInstantActivation(int expectedBuffId) {
+        Buff buff = activeBuff();
+        if (buff == null || buff.id() != expectedBuffId) return false;
+        if (buff instanceof Combo || buff instanceof MonkEnergy
+                || buff instanceof Preparation || buff instanceof HolyTome.TomeRecharge) return true;
+        if (buff instanceof MeleeWeapon.Charger) {
+            Hero hero = Dungeon.hero;
+            KindOfWeapon primary = hero == null ? null : hero.belongings.weapon();
+            return primary instanceof MeleeWeapon && ((MeleeWeapon) primary).targetingPrompt() != null;
+        }
+        return false;
     }
 
     private static Buff activeBuff() {

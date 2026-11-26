@@ -70,6 +70,31 @@ public final class RoomEffectsCodecTest {
         }
     }
 
+    @Test public void cellSplashAndMobBoltStylesDecodeCleanly() throws IOException {
+        Event cellSplash = decode(section(Kind.SPLASH, 0, 10, 10, 0xFF3399FF, 8, 0, 0, "", null), CELLS).get(0);
+        assertEquals(0, cellSplash.actor);
+        assertEquals(10, cellSplash.from);
+        assertEquals(8, cellSplash.icon);
+        rejects(section(Kind.SPLASH, -1, 10, 10, 0xFF3399FF, 8, 0, 0, "", null));
+        rejects(section(Kind.SPLASH, 0, 10, 11, 0xFF3399FF, 8, 0, 0, "", null));
+        rejects(section(Kind.SPLASH, 0, 10, 10, 0xFF3399FF, 0, 0, 0, "", null));
+
+        for (int style : new int[]{
+                com.shatteredpixel.shatteredpixeldungeon.effects.MagicMissile.FIRE,
+                com.shatteredpixel.shatteredpixeldungeon.effects.MagicMissile.ELMO,
+                com.shatteredpixel.shatteredpixeldungeon.effects.MagicMissile.SHAMAN_RED,
+                com.shatteredpixel.shatteredpixeldungeon.effects.MagicMissile.SHAMAN_BLUE,
+                com.shatteredpixel.shatteredpixeldungeon.effects.MagicMissile.SHAMAN_PURPLE,
+                com.shatteredpixel.shatteredpixeldungeon.effects.MagicMissile.SHAMAN_ELMO
+        }) {
+            Event bolt = decode(section(Kind.WAND_MISSILE, 1, 6, 12, style, 0, 0, 0, "", null), CELLS).get(0);
+            assertEquals(style, bolt.value);
+        }
+        Event scorpio = decode(section(Kind.PROJECTILE, 1, 6, 12, ItemSpriteSheet.FISHING_SPEAR,
+                RoomProjectile.SCORPIO, 0, 0, "", null), CELLS).get(0);
+        assertEquals(RoomProjectile.SCORPIO, scorpio.icon);
+    }
+
     private static void rejects(byte[] section) {
         assertThrows(IOException.class, () -> decode(section, CELLS));
     }

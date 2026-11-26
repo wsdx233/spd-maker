@@ -330,6 +330,22 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
             else worldChanged();
             return;
         }
+        if (world.isInstantAction(player.id, action)) {
+            boolean hadPrompt = world.promptId(player.id) != 0;
+            window.actions.remove(player.id);
+            stopAutomaticAction(player);
+            String error = world.executeInstantAction(player.id, action, now);
+            if (error != null) {
+                send(player.connection, new Wire.Error(error));
+            } else {
+                if (hadPrompt && world.promptId(player.id) == 0 && window.combat
+                        && expired(window, player, now) && window.promptGraceUsed.add(player.id)) {
+                    window.admitted.put(player.id, now);
+                }
+                worldChanged();
+            }
+            return;
+        }
         String error = world.validate(player.id, action);
         if (error != null) {
             send(player.connection, new Wire.Error(error));
@@ -622,6 +638,7 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
                 window.tokens.keySet().removeIf(id -> world.currentFloor(id) != floor);
                 window.admitted.keySet().retainAll(window.tokens.keySet());
                 window.waiting.retainAll(window.tokens.keySet());
+                window.promptGraceUsed.retainAll(window.tokens.keySet());
             }
             if (!world.defeated()) syncWindows(settled);
             for (Player player : players.values()) {
@@ -1067,6 +1084,7 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         final Map<Integer, Integer> tokens = new LinkedHashMap<>();
         final Set<Integer> waiting = new HashSet<>();
         final Set<Integer> autoWaited = new HashSet<>();
+        final Set<Integer> promptGraceUsed = new HashSet<>();
         final int depth, branch;
         long startedAt;
         boolean clockStarted;

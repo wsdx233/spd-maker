@@ -1152,7 +1152,15 @@ final class NativeMirror {
             Notes.restoreFromBundle(MirrorBundles.wrap(journal));
         }
         if (sprite != null) {
-            if (oldPos != hero.pos) {
+            if (!alive && hero.isAlive()) {
+                if (!sprite.alive) sprite.revive();
+                if (sprite.listener == null) sprite.listener = sprite;
+                sprite.visible = true;
+                sprite.resetColor();
+                sprite.place(hero.pos);
+                sprite.idle();
+                GameScene.updateAvatar();
+            } else if (oldPos != hero.pos) {
                 sprite.turnTo(oldPos, hero.pos);
                 sprite.place(hero.pos);
             }
@@ -1162,7 +1170,6 @@ final class NativeMirror {
             } else if (alive && !hero.isAlive()) {
                 sprite.die();
             }
-            if (!alive && hero.isAlive()) sprite.idle();
             if (!simple) updateHeroBuffFx(sprite, oldBuffStates);
         }
         refreshHeroHud();

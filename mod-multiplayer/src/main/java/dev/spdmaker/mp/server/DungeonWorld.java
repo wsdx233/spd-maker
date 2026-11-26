@@ -31,12 +31,24 @@ import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Mob;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.npcs.Blacksmith;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.npcs.Imp;
 import com.shatteredpixel.shatteredpixeldungeon.items.Amulet;
+import com.shatteredpixel.shatteredpixeldungeon.items.ArcaneResin;
+import com.shatteredpixel.shatteredpixeldungeon.items.BrokenSeal;
 import com.shatteredpixel.shatteredpixeldungeon.items.Heap;
 import com.shatteredpixel.shatteredpixeldungeon.items.EquipableItem;
 import com.shatteredpixel.shatteredpixeldungeon.items.Item;
+import com.shatteredpixel.shatteredpixeldungeon.items.KingsCrown;
+import com.shatteredpixel.shatteredpixeldungeon.items.LiquidMetal;
+import com.shatteredpixel.shatteredpixeldungeon.items.Stylus;
+import com.shatteredpixel.shatteredpixeldungeon.items.TengusMask;
 import com.shatteredpixel.shatteredpixeldungeon.items.armor.ClassArmor;
+import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.AlchemistsToolkit;
 import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.Artifact;
+import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.DriedRose;
+import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.EtherealChains;
+import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.HolyTome;
+import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.MasterThievesArmband;
 import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.TalismanOfForesight;
+import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.TimekeepersHourglass;
 import com.shatteredpixel.shatteredpixeldungeon.items.bags.Bag;
 import com.shatteredpixel.shatteredpixeldungeon.items.bags.MagicalHolster;
 import com.shatteredpixel.shatteredpixeldungeon.items.bombs.Bomb;
@@ -45,13 +57,25 @@ import com.shatteredpixel.shatteredpixeldungeon.items.keys.IronKey;
 import com.shatteredpixel.shatteredpixeldungeon.items.keys.WornKey;
 import com.shatteredpixel.shatteredpixeldungeon.items.quest.EscapeCrystal;
 import com.shatteredpixel.shatteredpixeldungeon.items.quest.Pickaxe;
+import com.shatteredpixel.shatteredpixeldungeon.items.scrolls.InventoryScroll;
 import com.shatteredpixel.shatteredpixeldungeon.items.scrolls.Scroll;
+import com.shatteredpixel.shatteredpixeldungeon.items.scrolls.exotic.ScrollOfEnchantment;
 import com.shatteredpixel.shatteredpixeldungeon.items.scrolls.exotic.ScrollOfPassage;
+import com.shatteredpixel.shatteredpixeldungeon.items.scrolls.exotic.ScrollOfSirensSong;
 import com.shatteredpixel.shatteredpixeldungeon.items.spells.BeaconOfReturning;
+import com.shatteredpixel.shatteredpixeldungeon.items.spells.InventorySpell;
+import com.shatteredpixel.shatteredpixeldungeon.items.spells.Spell;
+import com.shatteredpixel.shatteredpixeldungeon.items.spells.TargetedSpell;
+import com.shatteredpixel.shatteredpixeldungeon.items.stones.InventoryStone;
 import com.shatteredpixel.shatteredpixeldungeon.items.trinkets.EyeOfNewt;
 import com.shatteredpixel.shatteredpixeldungeon.items.wands.Wand;
 import com.shatteredpixel.shatteredpixeldungeon.items.wands.WandOfRegrowth;
 import com.shatteredpixel.shatteredpixeldungeon.items.wands.WandOfWarding;
+import com.shatteredpixel.shatteredpixeldungeon.items.weapon.SpiritBow;
+import com.shatteredpixel.shatteredpixeldungeon.items.weapon.melee.MagesStaff;
+import com.shatteredpixel.shatteredpixeldungeon.items.weapon.melee.MeleeWeapon;
+import com.shatteredpixel.shatteredpixeldungeon.items.weapon.missiles.darts.Dart;
+import com.shatteredpixel.shatteredpixeldungeon.items.weapon.missiles.darts.TippedDart;
 import com.shatteredpixel.shatteredpixeldungeon.journal.Notes;
 import com.shatteredpixel.shatteredpixeldungeon.levels.CityLevel;
 import com.shatteredpixel.shatteredpixeldungeon.levels.CavesLevel;
@@ -447,6 +471,90 @@ public final class DungeonWorld implements AutoCloseable {
              Authority.Scope member = authority.route(player)) {
             return validate(player, action);
         }
+    }
+
+    /** True for UI-only selector/prompt open or cancel actions that never consume a game turn. */
+    boolean isInstantAction(int seat, Wire.Action action) {
+        if (action == null || action.command == null || finished() || !alive(seat)) return false;
+        Player player = players.get(seat);
+        if (player == null || player.floor == null || player.queuedStep == action) return false;
+        try (Authority.Scope world = authority.enter(); Authority.Scope mounted = mount(player.floor);
+             Authority.Scope member = authority.route(player)) {
+            if (action.depth != Dungeon.depth || action.branch != Dungeon.branch) return false;
+            switch (action.command) {
+                case PROMPT_RESPONSE:
+                    if (!matchesPrompt(player, action)) return false;
+                    RoomPrompts.Request request = player.prompt.action;
+                    if (action.target == 0) return request.cancelsWithoutTurn();
+                    if (request.kind == RoomPrompts.Kind.UPGRADE && action.target == 2) return true;
+                    return request.kind == RoomPrompts.Kind.ITEM && request.upgradesWithConfirm();
+                case OFFER_GIFT:
+                    return promptId(seat) == 0 && player.hero.paralysed <= 0;
+                case REVIVE:
+                    return promptId(seat) == 0 && player.hero.paralysed <= 0 && !player.hero.rooted;
+                case NATIVE_CELL:
+                    if (promptId(seat) != 0 || player.hero.paralysed > 0 || player.hero.rooted) return false;
+                    Grave grave = graveAt(player, action.target);
+                    return grave != null && atGrave(player, grave);
+                case ITEM_ACTION:
+                    if (promptId(seat) != 0 || player.hero.paralysed > 0) return false;
+                    Item owned = item(player, action.target);
+                    return owned != null && isInstantItemAction(player.hero, owned, offeredAction(player, action, owned));
+                case ACTIVATE_SKILL:
+                    if (promptId(seat) != 0 || player.hero.paralysed > 0) return false;
+                    return action.target > 0 && RoomActionIndicator.isInstantActivation(action.target);
+                default:
+                    return false;
+            }
+        }
+    }
+
+    String executeInstantAction(int seat, Wire.Action action, long now) {
+        Player player = players.get(seat);
+        if (finished() || !alive(seat)) return "You cannot act";
+        try (Authority.Scope world = authority.enter(); Authority.Scope mounted = mount(player.floor);
+             Authority.Scope travel = authority.travelWith(this::requestTravel);
+             Authority.Scope transit = authority.transitWith(this::requestTransit);
+             Authority.Scope escape = RoomVault.captureEscape(this::requestVaultEscape)) {
+            stopAutomaticAction(player);
+            semanticTurn(player, action, null, now);
+            refreshVisionIfNeeded(player.floor, true);
+            updateNotices();
+            return rejectedActions.remove(seat);
+        }
+    }
+
+    private static boolean isInstantItemAction(Hero hero, Item item, String token) {
+        if (token == null) return false;
+        if (Item.AC_THROW.equals(token)) return true;
+        if (Wand.AC_ZAP.equals(token) && (item instanceof Wand || item instanceof MagesStaff)) return true;
+        if (SpiritBow.AC_SHOOT.equals(token) && item instanceof SpiritBow) return true;
+        if (Scroll.AC_READ.equals(token)
+                && (item instanceof InventoryScroll || item instanceof ScrollOfEnchantment || item instanceof ScrollOfSirensSong)
+                && ((Scroll) item).isKnown()) return true;
+        if (Spell.AC_CAST.equals(token) && (item instanceof TargetedSpell || item instanceof InventorySpell)) return true;
+        if (InventoryStone.AC_USE.equals(token) && item instanceof InventoryStone) return true;
+        if ("INSCRIBE".equals(token) && item instanceof Stylus) return true;
+        if ("APPLY".equals(token) && (item instanceof LiquidMetal || item instanceof ArcaneResin)) return true;
+        if (BrokenSeal.AC_AFFIX.equals(token) && item instanceof BrokenSeal) return true;
+        if ("TIP".equals(token) && item instanceof Dart) return true;
+        if ("CLEAN".equals(token) && item instanceof TippedDart) return true;
+        if ("WEAR".equals(token) && (item instanceof TengusMask || item instanceof KingsCrown)) return true;
+        if (DriedRose.AC_OUTFIT.equals(token) && item instanceof DriedRose) return true;
+        if (HolyTome.AC_CAST.equals(token) && item instanceof HolyTome) return true;
+        if (EtherealChains.AC_CAST.equals(token) && item instanceof EtherealChains) return true;
+        if (TalismanOfForesight.AC_SCRY.equals(token) && item instanceof TalismanOfForesight) return true;
+        if (MasterThievesArmband.AC_STEAL.equals(token) && item instanceof MasterThievesArmband) return true;
+        if (TimekeepersHourglass.AC_ACTIVATE.equals(token) && item instanceof TimekeepersHourglass) return true;
+        if (AlchemistsToolkit.AC_BREW.equals(token) && item instanceof AlchemistsToolkit) return true;
+        if (item instanceof ClassArmor) {
+            if ("TRANSFER".equals(token)) return true;
+            if ("ABILITY".equals(token) && hero.armorAbility != null && hero.armorAbility.targetingPrompt() != null) {
+                return true;
+            }
+        }
+        return item instanceof MeleeWeapon && "ABILITY".equals(token)
+                && ((MeleeWeapon) item).targetingPrompt() != null;
     }
 
     String bindQuickslot(int seat, Wire.BindQuickslot binding) {
