@@ -39,6 +39,7 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
     private final String version;
     private final Long fixedSeed;
     private final Wire.Mode mode;
+    private final DungeonWorld.CombatMode combatMode;
     private final LuaMods.RoomShare share;
     private final Map<String, String> requiredMods;
     private final List<Pack> packs = new ArrayList<>();
@@ -69,10 +70,12 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
     private volatile boolean closed;
     private String failure;
 
-    private RoomServer(String version, Long fixedSeed, Wire.Mode mode, LuaMods.RoomShare share) throws IOException {
+    private RoomServer(String version, Long fixedSeed, Wire.Mode mode, DungeonWorld.CombatMode combatMode,
+                       LuaMods.RoomShare share) throws IOException {
         this.version = version;
         this.fixedSeed = fixedSeed;
         this.mode = java.util.Objects.requireNonNull(mode);
+        this.combatMode = java.util.Objects.requireNonNull(combatMode);
         this.share = share;
         requiredMods = share.requiredMods();
         Wire.validateRequiredMods(requiredMods);
@@ -81,22 +84,32 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
 
     public static RoomServer listen(InetSocketAddress bind, boolean webSocket, String gameVersion,
                                     Wire.Mode mode) throws IOException {
-        return listenConfigured(bind, webSocket, gameVersion, null, mode);
+        return listenConfigured(bind, webSocket, gameVersion, null, mode, DungeonWorld.CombatMode.SYNC);
+    }
+
+    public static RoomServer listen(InetSocketAddress bind, boolean webSocket, String gameVersion,
+                                    Wire.Mode mode, DungeonWorld.CombatMode combatMode) throws IOException {
+        return listenConfigured(bind, webSocket, gameVersion, null, mode, combatMode);
     }
 
     /** Explicitly keep a seed across expeditions for a pinned server or reproducible test. */
     public static RoomServer listen(InetSocketAddress bind, boolean webSocket, String gameVersion, long seed,
                                     Wire.Mode mode) throws IOException {
-        return listenConfigured(bind, webSocket, gameVersion, seed, mode);
+        return listenConfigured(bind, webSocket, gameVersion, seed, mode, DungeonWorld.CombatMode.SYNC);
+    }
+
+    public static RoomServer listen(InetSocketAddress bind, boolean webSocket, String gameVersion, long seed,
+                                    Wire.Mode mode, DungeonWorld.CombatMode combatMode) throws IOException {
+        return listenConfigured(bind, webSocket, gameVersion, seed, mode, combatMode);
     }
 
     private static RoomServer listenConfigured(InetSocketAddress bind, boolean webSocket, String gameVersion,
-                                               Long fixedSeed, Wire.Mode mode) throws IOException {
+                                               Long fixedSeed, Wire.Mode mode, DungeonWorld.CombatMode combatMode) throws IOException {
         String version = RoomRules.gameVersion(gameVersion);
         if (version.isEmpty()) throw new IOException("A game version is required");
         LuaMods.RoomShare share = LuaMods.shareForRoom();
         try {
-            RoomServer room = new RoomServer(version, fixedSeed, mode, share);
+            RoomServer room = new RoomServer(version, fixedSeed, mode, combatMode, share);
             room.endpoint = NettyTransport.listen(bind, webSocket, Wire.MAX_FRAME, room);
             return room;
         } catch (IOException | RuntimeException e) {
@@ -250,6 +263,11 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
 
     private void accept(Connection connection, Wire.Packet incoming, long now) throws IOException {
         if (connection.player == null) {
+            if (connection.awaitingSeat) {
+                if (!(incoming instanceof Wire.ClaimSeat)) throw new IOException("Expected seat selection");
+                claimSeat(connection, ((Wire.ClaimSeat) incoming).seatId, now);
+                return;
+            }
             if (!(incoming instanceof Wire.Hello)) throw new IOException("Expected hello");
             hello(connection, (Wire.Hello) incoming, now);
             return;
@@ -434,13 +452,28 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
             if (RoomRules.token(hello.resumeToken)) for (Player member : players.values()) {
                 if (member.token.equals(hello.resumeToken)) { player = member; break; }
             }
-            if (player == null || (player.connection == null && now >= player.expires)) {
+            if (player == null || (player.connection == null && world == null && now >= player.expires)) {
                 reject(connection, "The reconnect window has expired", now);
                 return;
             }
+        } else if (world != null) {
+            List<Wire.VacantSeat> vacant = vacantSeats();
+            if (vacant.isEmpty()) {
+                reject(connection, "This expedition has already started", now);
+                return;
+            }
+            if (vacant.size() == 1) {
+                takeOverSeat(connection, players.get(vacant.get(0).id), name, now);
+                return;
+            }
+            connection.awaitingSeat = true;
+            connection.pendingName = name;
+            connection.deadline = now + RoomRules.PACK_DEADLINE_NANOS;
+            send(connection, new Wire.SeatOffer(vacant));
+            return;
         } else {
-            if (world != null || players.size() >= Wire.MAX_PLAYERS || nextId == Integer.MAX_VALUE) {
-                reject(connection, world != null ? "This expedition has already started" : "The room is full", now);
+            if (players.size() >= Wire.MAX_PLAYERS || nextId == Integer.MAX_VALUE) {
+                reject(connection, "The room is full", now);
                 return;
             }
             int colors = 0;
@@ -448,6 +481,59 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
             player = new Player(nextId++, name, hello.heroClass, Integer.numberOfTrailingZeros(~colors));
             players.put(player.id, player);
         }
+        attachConnection(connection, player, now);
+    }
+
+    private List<Wire.VacantSeat> vacantSeats() {
+        if (world == null) return Collections.emptyList();
+        List<Wire.VacantSeat> vacant = new ArrayList<>(Wire.MAX_PLAYERS);
+        for (Player member : players.values()) {
+            if (member.connection != null) continue;
+            Wire.VacantSeat seat = world.vacantSeat(member.id);
+            if (seat != null) vacant.add(seat);
+        }
+        return vacant;
+    }
+
+    private void claimSeat(Connection connection, int seatId, long now) {
+        if (world == null) {
+            reject(connection, "The expedition has ended; join the lobby again", now);
+            return;
+        }
+        Player chosen = players.get(seatId);
+        if (chosen != null && chosen.connection == null) {
+            takeOverSeat(connection, chosen, connection.pendingName, now);
+            return;
+        }
+        List<Wire.VacantSeat> remaining = vacantSeats();
+        if (remaining.isEmpty()) {
+            reject(connection, "That hero is no longer available", now);
+            return;
+        }
+        connection.deadline = now + RoomRules.PACK_DEADLINE_NANOS;
+        send(connection, new Wire.SeatOffer(remaining));
+    }
+
+    private void takeOverSeat(Connection connection, Player player, String joinName, long now) {
+        String oldName = player.name;
+        boolean renamed = joinName != null && !joinName.isEmpty() && !oldName.equals(joinName);
+        if (renamed) {
+            player.name = joinName;
+            if (world != null) world.renameSeat(player.id, joinName);
+        }
+        // Rotate the resume token so the previous player's stale link cannot displace the replacement.
+        player.token = UUID.randomUUID().toString();
+        player.expires = Long.MAX_VALUE;
+        player.joined = true;
+        connection.awaitingSeat = false;
+        connection.pendingName = null;
+        attachConnection(connection, player, now);
+        broadcast(new Wire.Message(0, "Room", renamed
+                ? player.name + " took over " + oldName + "'s hero."
+                : player.name + " rejoined the expedition."));
+    }
+
+    private void attachConnection(Connection connection, Player player, long now) {
         Connection previous = player.connection;
         player.connection = connection;
         forgetAction(player);
@@ -515,6 +601,8 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         world.close();
         world = null;
         defeated = false;
+        // Free seats that were left vacant during the ended expedition.
+        players.values().removeIf(member -> member.connection == null);
         // Keep the lobby roster, resume tokens, transports, and shared packs. Mirrors and prompts
         // belong to one dungeon, even when the replacement starts on an identical floor.
         // Leave already admitted publications in order, then send the new room state and a full mirror.
@@ -559,7 +647,7 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
                 seed = ThreadLocalRandom.current().nextLong();
             } while (run != 0 && seed == lastRunSeed);
         }
-        world = new DungeonWorld(seats, seed, mode, id -> {
+        world = new DungeonWorld(seats, seed, mode, combatMode, id -> {
             Player member = players.get(id);
             return member != null && online(member);
         });
@@ -581,11 +669,12 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
             LevelWorldContext floor = world.currentFloor(player.id);
             Window window = windows.get(floor);
             if (window == null) {
-                window = new Window(world.depth(floor), world.branch(floor), now, world.combat(floor));
+                boolean floorCombat = combatMode == DungeonWorld.CombatMode.SYNC && world.combat(floor);
+                window = new Window(world.depth(floor), world.branch(floor), now, floorCombat);
                 windows.put(floor, window);
                 dirty = true;
             } else if (floor != null && floor.rosterChanged) {
-                window.combat = world.combat(floor);
+                window.combat = combatMode == DungeonWorld.CombatMode.SYNC && world.combat(floor);
                 if (window.combat) window.startClock(now);
                 worldChanged();
             }
@@ -695,7 +784,8 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         pass.window = window;
         pass.forced = forced;
         pass.reset = forced || shared || !window.waiting.isEmpty();
-        pass.turn = new DungeonWorld.Resolution(floor, window.actions, window.combat, !pass.reset, now);
+        boolean checkCombat = combatMode == DungeonWorld.CombatMode.SYNC && !pass.reset;
+        pass.turn = new DungeonWorld.Resolution(floor, window.actions, window.combat, checkCombat, now);
         return true;
     }
 
@@ -810,12 +900,9 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         }
         for (Iterator<Player> it = players.values().iterator(); it.hasNext();) {
             Player player = it.next();
-            if (player.connection == null && now >= player.expires) {
+            if (world == null && player.connection == null && now >= player.expires) {
                 it.remove();
-                if (world != null) {
-                    world.remove(player.id);
-                    worldChanged();
-                } else dirty = true;
+                dirty = true;
             }
         }
     }
@@ -825,7 +912,13 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         Player player = connection.player;
         if (player != null && player.connection == connection) {
             player.connection = null;
-            player.expires = now + (world != null || player.joined ? RoomRules.RECONNECT_NANOS : 0L);
+            if (world != null) {
+                // Keep the hero in the dungeon as a vacant seat for mid-game takeover or reconnect.
+                player.expires = Long.MAX_VALUE;
+                if (player.joined) broadcast(new Wire.Message(0, "Room", player.name + " left the hero vacant."));
+            } else {
+                player.expires = now + (player.joined ? RoomRules.RECONNECT_NANOS : 0L);
+            }
             forgetAction(player);
             dirty = true;
         }
@@ -1151,6 +1244,8 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         boolean ready;
         boolean packsDone;
         boolean rejected;
+        boolean awaitingSeat;
+        String pendingName;
         Connection(NettyTransport.Peer peer, LocalConnection local, long now) {
             this.peer = peer;
             this.local = local;
@@ -1164,9 +1259,9 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
 
     private static final class Player {
         final int id;
-        final String name;
+        String name;
         final int heroClass, color;
-        final String token = UUID.randomUUID().toString();
+        String token = UUID.randomUUID().toString();
         Connection connection;
         boolean joined;
         long expires;

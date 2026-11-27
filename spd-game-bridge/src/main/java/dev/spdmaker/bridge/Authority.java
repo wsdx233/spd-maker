@@ -32,6 +32,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.function.Predicate;
 
 /** Scoped adapter for vanilla's singleton fields on the render or headless simulation owner. */
 public final class Authority {
@@ -72,6 +73,8 @@ public final class Authority {
     public interface ActorAccess {
         int authorityPriority();
         float authorityTime();
+        void authorityShiftTime(float delta);
+        void authoritySetNow(float value);
         void authorityBegin();
         void authorityEnd();
         boolean authorityAct();
@@ -79,6 +82,8 @@ public final class Authority {
         void authoritySwapActors(ActorState state);
         void authorityUnregister();
         Actor authorityNextNonHero(float horizon);
+        Actor authorityNextMatching(float horizon, Predicate<Actor> filter);
+        void authorityShiftMatching(float delta, Predicate<Actor> filter);
     }
 
     public interface ItemAccess {

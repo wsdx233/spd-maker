@@ -73,6 +73,7 @@ public final class RoomClient implements AutoCloseable {
     private int answeredPrompt;
     private int quickslotInFlight;
     private Wire.ModMismatch modMismatch;
+    private List<Wire.VacantSeat> seatOffer;
     private boolean welcomed;
     private boolean ready;
     private boolean joined;
@@ -256,7 +257,15 @@ public final class RoomClient implements AutoCloseable {
                 addMessage(new Wire.Message(0, "Room", text));
             } else fail(text);
         } else if (!welcomed) {
+            if (packet instanceof Wire.SeatOffer) {
+                if (!token.isEmpty()) throw new IOException("Unexpected seat offer during resume");
+                seatOffer = ((Wire.SeatOffer) packet).seats;
+                deadline = now + RoomRules.PACK_DEADLINE_NANOS;
+                status = "Choose a vacant hero";
+                return;
+            }
             if (!(packet instanceof Wire.Welcome)) throw new IOException("Expected welcome");
+            seatOffer = null;
             Wire.Welcome hello = (Wire.Welcome) packet;
             if (!RoomRules.token(hello.resumeToken) || (!token.isEmpty() && (!token.equals(hello.resumeToken)
                     || playerId != hello.playerId))) throw new IOException("Unexpected room identity");
@@ -511,6 +520,17 @@ public final class RoomClient implements AutoCloseable {
 
     Wire.ModMismatch modMismatch() { return modMismatch; }
 
+    List<Wire.VacantSeat> seatOffer() { return seatOffer; }
+
+    void claimSeat(int seatId) {
+        if (!welcomed && seatOffer != null && peer != null && seatId > 0) {
+            seatOffer = null;
+            status = "Taking over hero";
+            deadline = System.nanoTime() + RoomRules.PACK_DEADLINE_NANOS;
+            submit(new Wire.ClaimSeat(seatId));
+        }
+    }
+
     private void rejectMods(Wire.ModMismatch mismatch) {
         modMismatch = mismatch;
         fail("Required Lua mods do not match");
@@ -526,6 +546,7 @@ public final class RoomClient implements AutoCloseable {
         attempt = null;
         peer = null;
         joined = ready = welcomed = false;
+        seatOffer = null;
         luaRoom.clearMatch();
         pingMillis = -1;
         nextPing = 0;
@@ -620,6 +641,9 @@ public final class RoomClient implements AutoCloseable {
                         if (!matched) {
                             if (packet instanceof Wire.Welcome) {
                                 matched = requiredMods.equals(((Wire.Welcome) packet).requiredMods);
+                            } else if (packet instanceof Wire.SeatOffer) {
+                                events.put(new Event(Event.PACKET, event.peer, packet));
+                                continue;
                             } else if (!(packet instanceof Wire.Error) && !(packet instanceof Wire.ModMismatch)) {
                                 throw new IOException("Expected required Lua manifest");
                             }

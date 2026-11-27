@@ -69,6 +69,7 @@ final class RoomMessages {
         EXACT.put("This item could not be transferred", "err_gift_transfer_failed");
         EXACT.put("There is no path to the tombstone", "err_tomb_no_path");
         EXACT.put("There is no free tile near that tombstone", "err_tomb_no_space");
+        EXACT.put("There is no path to that teammate", "err_follow_no_path");
         EXACT.put("This prompt has too many options", "err_prompt_too_many");
         EXACT.put("You can only swap with an available teammate on an adjacent walkable tile", "err_swap_unavailable");
         EXACT.put("The party must agree and gather at these stairs", "err_party_gather_stairs");
@@ -136,6 +137,8 @@ final class RoomMessages {
         EXACT.put("The spellbook can no longer be read", "err_spellbook_unavailable");
         EXACT.put("The empowered scroll is no longer available", "err_empowered_scroll_unavailable");
         EXACT.put("That jump is no longer available", "err_jump_unavailable");
+        EXACT.put("That hero is no longer available", "err_seat_unavailable");
+        EXACT.put("The expedition has ended; join the lobby again", "err_expedition_ended");
     }
 
     private RoomMessages() { }
@@ -153,11 +156,27 @@ final class RoomMessages {
         String key = EXACT.get(text);
         if (key != null) return HudText.text(key);
 
+        if (text.startsWith("Following ") && text.endsWith(".")) {
+            String target = text.substring("Following ".length(), text.length() - 1);
+            return HudText.text("notice_following", target);
+        }
         if (text.endsWith(" locked Wait Me for five decisions.")) {
             return HudText.text("notice_wait_lock", text.substring(0, text.length() - " locked Wait Me for five decisions.".length()));
         }
         if (text.endsWith(" asked the party to wait.")) {
             return HudText.text("notice_wait_ask", text.substring(0, text.length() - " asked the party to wait.".length()));
+        }
+        if (text.endsWith(" left the hero vacant.")) {
+            return HudText.text("notice_seat_vacant", text.substring(0, text.length() - " left the hero vacant.".length()));
+        }
+        if (text.endsWith(" rejoined the expedition.")) {
+            return HudText.text("notice_seat_rejoined", text.substring(0, text.length() - " rejoined the expedition.".length()));
+        }
+        int tookOverIdx = text.indexOf(" took over ");
+        if (tookOverIdx > 0 && text.endsWith("'s hero.")) {
+            String replacement = text.substring(0, tookOverIdx);
+            String previous = text.substring(tookOverIdx + " took over ".length(), text.length() - "'s hero.".length());
+            return HudText.text("notice_seat_takeover", replacement, previous);
         }
         int revivedIdx = text.indexOf(" was revived by ");
         if (revivedIdx > 0 && text.endsWith(".")) {

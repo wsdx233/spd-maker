@@ -382,6 +382,36 @@ final class NativeMirror {
         boolean[] nextFov() { return geometryApplied ? null : map.fov; }
 
         boolean retainsMotion(RoomEffects.Event cue, CharSprite sprite) {
+            if (cue.actor == heroId) {
+                Hero hero = Dungeon.hero;
+                if (hero == null || hero.sprite != sprite || hero.pos != cue.to || !hero.isAlive()
+                        || lastHero == null || lastInventory == null) return false;
+                HeroData nextHero = snapshot.hero.data;
+                JSONObject record = nextHero.record;
+                if (record.optInt("pos", -1) != cue.to || record.optInt("HP") <= 0) return false;
+                // Keep only when sprite disguise/class/armor tier will not be replaced on commit.
+                if (!Objects.equals(lastHero.sheet, nextHero.sheet)
+                        || !Objects.equals(lastHero.portrait, nextHero.portrait)
+                        || !Objects.equals(lastHero.record.opt("class"), record.opt("class"))) return false;
+                InventoryData nextBag = snapshot.inventory.data;
+                if (nextBag != lastInventory && (lastInventory.equipped[1] != nextBag.equipped[1]
+                        || !jsonEquals(lastInventory.raw.opt("armor"), nextBag.raw.opt("armor")))) return false;
+                return true;
+            }
+            Ally ally = allies.get(cue.actor);
+            if (ally != null) {
+                if (ally.hero.sprite != sprite || ally.hero.pos != cue.to || ally.hero.HP <= 0 || !map.fov[cue.to]) return false;
+                List<AllyData> nextAllies = entities != null ? entities.allies : allyData;
+                for (int i = 0; i < nextAllies.size(); i++) {
+                    AllyData data = nextAllies.get(i);
+                    if (data.id != cue.actor) continue;
+                    // Keep only an intact ally at the motion's final cell with the same sprite identity.
+                    return data.seat == ally.seat && data.pos == cue.to && data.hp > 0
+                            && data.heroClass == ally.hero.heroClass && data.tier == ally.tier
+                            && Objects.equals(data.sheet, ally.sheet);
+                }
+                return false;
+            }
             Saved<Mob> saved = mobs.get(cue.actor);
             if (saved == null || saved.object.sprite != sprite || saved.object.pos != cue.to
                     || saved.object.HP <= 0 || !map.fov[cue.to]) return false;

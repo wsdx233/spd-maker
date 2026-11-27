@@ -13,11 +13,14 @@ import com.shatteredpixel.shatteredpixeldungeon.actors.blobs.SmokeScreen;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Awareness;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Blindness;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Buff;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Frost;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Light;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.MagicalSight;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.MindVision;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Paralysis;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.RevealedArea;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Shadows;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.TimeStasis;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Hero;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.HeroAction;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.HeroClass;
@@ -113,6 +116,7 @@ import dev.spdmaker.bridge.RegisteredLevel;
 import dev.spdmaker.bridge.RoomActionIndicator;
 import dev.spdmaker.bridge.RoomAscension;
 import dev.spdmaker.bridge.RoomAlchemy;
+import dev.spdmaker.bridge.RoomEffects;
 import dev.spdmaker.bridge.RoomPrompts;
 import dev.spdmaker.bridge.RoomVault;
 import dev.spdmaker.bridge.RoomVisuals;
@@ -121,19 +125,28 @@ import dev.spdmaker.mp.protocol.Wire;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntPredicate;
 
 /** In-memory co-op dungeon. All methods belong to the dedicated world thread. */
 public final class DungeonWorld implements AutoCloseable {
+    public enum CombatMode { FLOW, SYNC }
+
     private static final int MAX_ACTS_PER_RESOLUTION = 8192;
     private static final long AUTO_STEP_INTERVAL = TimeUnit.MILLISECONDS.toNanos(100);
+    private static final long COMBAT_IDLE_NANOS = TimeUnit.SECONDS.toNanos(8);
+    private static final int COMBAT_BUBBLE_RANGE = 8;
+    private static final int ALLY_BUBBLE_RANGE = 6;
+    private static final float MAX_COMBO_CREDIT = 2.0f;
     private static final int REVIVAL_TURNS = 10;
     private static final Comparator<Actor> TURN_ORDER = Comparator
             .comparingDouble((Actor actor) -> access(actor).authorityTime())
@@ -142,7 +155,7 @@ public final class DungeonWorld implements AutoCloseable {
 
     public static final class Seat {
         public final int id;
-        public final String name;
+        public String name;
         public final int heroClass, color;
 
         public Seat(int id, String name, int heroClass) {
@@ -196,6 +209,9 @@ public final class DungeonWorld implements AutoCloseable {
         AutoAction automatic;
         Wire.Action queuedStep;
         Grave grave;
+        long lastActionAt;
+        long combatEnteredAt;
+        float comboCredit = MAX_COMBO_CREDIT;
 
         Player(Seat seat, boolean split) {
             this.seat = seat;
@@ -234,6 +250,7 @@ public final class DungeonWorld implements AutoCloseable {
         final Item heapItem;
         final int terrain;
         final Grave grave;
+        final Player follow;
         int turnsLeft;
         long nextStepAt;
         int interrupts, pos, hp;
@@ -246,6 +263,7 @@ public final class DungeonWorld implements AutoCloseable {
             this.heapItem = heap == null || cellAction instanceof HeroAction.OpenChest ? null : heap.peek();
             this.terrain = terrain;
             this.grave = null;
+            this.follow = null;
         }
 
         AutoAction(Grave grave, boolean approach) {
@@ -256,11 +274,24 @@ public final class DungeonWorld implements AutoCloseable {
             this.heapItem = null;
             this.terrain = 0;
             this.grave = grave;
+            this.follow = null;
             this.turnsLeft = approach ? -1 : REVIVAL_TURNS;
         }
 
+        AutoAction(Player follow) {
+            this.cellAction = null;
+            this.target = follow.hero.pos;
+            this.heap = null;
+            this.heapType = null;
+            this.heapItem = null;
+            this.terrain = 0;
+            this.grave = null;
+            this.follow = follow;
+        }
+
         boolean approachingGrave() { return grave != null && turnsLeft < 0; }
-        boolean walking() { return cellAction != null || approachingGrave(); }
+        boolean following() { return follow != null; }
+        boolean walking() { return cellAction != null || approachingGrave() || following(); }
     }
 
     private static final class PendingPrompt {
@@ -338,6 +369,7 @@ public final class DungeonWorld implements AutoCloseable {
     private final LinkedHashMap<Integer, Player> players = new LinkedHashMap<>();
     private final Authority authority;
     private final Wire.Mode mode;
+    private final CombatMode combatMode;
     private final IntPredicate online;
     private final Map<Long, LevelWorldContext> floors = new LinkedHashMap<>();
     private final Map<Player, LevelTransition> transitions = new LinkedHashMap<>();
@@ -357,12 +389,21 @@ public final class DungeonWorld implements AutoCloseable {
     private Player finishRequested;
 
     public DungeonWorld(List<Seat> seats, long seed, Wire.Mode mode) {
-        this(seats, seed, mode, ignored -> true);
+        this(seats, seed, mode, CombatMode.SYNC, ignored -> true);
+    }
+
+    public DungeonWorld(List<Seat> seats, long seed, Wire.Mode mode, CombatMode combatMode) {
+        this(seats, seed, mode, combatMode, ignored -> true);
     }
 
     DungeonWorld(List<Seat> seats, long seed, Wire.Mode mode, IntPredicate online) {
+        this(seats, seed, mode, CombatMode.SYNC, online);
+    }
+
+    DungeonWorld(List<Seat> seats, long seed, Wire.Mode mode, CombatMode combatMode, IntPredicate online) {
         this.online = online;
         this.mode = java.util.Objects.requireNonNull(mode);
+        this.combatMode = java.util.Objects.requireNonNull(combatMode);
         if (seats == null || seats.isEmpty() || seats.size() > Wire.MAX_PLAYERS) {
             throw new IllegalArgumentException("Expected one to four seats");
         }
@@ -415,6 +456,23 @@ public final class DungeonWorld implements AutoCloseable {
     public boolean alive(int seat) {
         Player player = players.get(seat);
         return !closed && player != null && player.alive();
+    }
+
+    Wire.VacantSeat vacantSeat(int seat) {
+        Player player = players.get(seat);
+        if (closed || player == null || player.hero == null) return null;
+        Hero hero = player.hero;
+        int hp = Math.max(0, hero.HP);
+        int depth = player.floor == null ? 1 : Math.max(1, player.floor.depth);
+        int branch = player.floor == null ? 0 : Math.max(0, player.floor.branch);
+        return new Wire.VacantSeat(player.seat.id, wireName(player.seat.name), player.seat.heroClass,
+                Math.max(0, Math.min(6, hero.tier())), Math.max(0, Math.min(30, hero.lvl)),
+                hp, Math.max(hp, hero.HT), depth, branch, player.seat.color, player.alive());
+    }
+
+    void renameSeat(int seat, String name) {
+        Player player = players.get(seat);
+        if (!closed && player != null && name != null && !name.isEmpty()) player.seat.name = name;
     }
 
     boolean incapacitated(int seat) {
@@ -651,17 +709,25 @@ public final class DungeonWorld implements AutoCloseable {
     }
 
     private static void stopAutomaticAction(Player player) {
-        if (player.automatic != null && player.automatic.cellAction == null) player.hero.resting = false;
+        if (player.automatic != null && player.automatic.cellAction == null
+                && player.automatic.grave == null && player.automatic.follow == null) {
+            player.hero.resting = false;
+        }
         player.automatic = null;
     }
 
     private boolean canContinue(Player player, AutoAction automatic) {
         Hero hero = player.hero;
-        return player.alive() && interrupts(hero) == automatic.interrupts && hero.pos == automatic.pos
-                && !hero.rooted && !incapacitated(player) && player.prompt == null
-                && (automatic.grave != null ? hero.HP >= automatic.hp && visibleGrave(player, automatic.grave)
-                        && (automatic.approachingGrave() || atGrave(player, automatic.grave))
-                        : automatic.cellAction != null || hero.resting);
+        if (!player.alive() || interrupts(hero) != automatic.interrupts || hero.pos != automatic.pos
+                || hero.rooted || incapacitated(player) || player.prompt != null) return false;
+        if (automatic.follow != null) {
+            return hero.HP >= automatic.hp && canFollow(player, automatic.follow) && !engagedWithAnyEnemy(player);
+        }
+        if (automatic.grave != null) {
+            return hero.HP >= automatic.hp && visibleGrave(player, automatic.grave)
+                    && (automatic.approachingGrave() || atGrave(player, automatic.grave));
+        }
+        return automatic.cellAction != null || hero.resting;
     }
 
     private static int interrupts(Hero hero) {
@@ -675,6 +741,12 @@ public final class DungeonWorld implements AutoCloseable {
         if (!canContinue(player, automatic)) {
             stopAutomaticAction(player);
             return null;
+        }
+        if (automatic.following()) {
+            if (player.floor.level.adjacent(player.hero.pos, automatic.follow.hero.pos)) return null;
+            if (pace == WalkPace.REPLAYING) return null;
+            if (pace != WalkPace.LANDED && now - automatic.nextStepAt < 0) return null;
+            return player.queuedStep = new Wire.Action(round, depth, branch, Wire.Command.NATIVE_CELL, automatic.follow.hero.pos);
         }
         if (automatic.walking() && pace == WalkPace.REPLAYING) return null;
         if ((!automatic.walking() || pace != WalkPace.LANDED) && now - automatic.nextStepAt < 0) return null;
@@ -1120,7 +1192,7 @@ public final class DungeonWorld implements AutoCloseable {
         boolean onStairs = false;
         int width = Dungeon.level.width();
         for (Player player : floorMembers()) {
-            if (!player.alive()) continue;
+            if (!player.alive() || !online.test(player.seat.id)) continue;
             int x = player.hero.pos % width, y = player.hero.pos / width;
             if (x < transition.left - 1 || x > transition.right + 1 || y < transition.top - 1 || y > transition.bottom + 1) {
                 return false;
@@ -1340,71 +1412,75 @@ public final class DungeonWorld implements AutoCloseable {
                     if (access(player.hero).authorityTime() < Actor.now()) player.hero.timeToNow();
                 }
             }
-            for (;;) {
-                pending.removeIf(player -> !player.alive());
-                forced.removeIf(player -> !player.alive() || !incapacitated(player));
-                if (firstLiving() == null) break;
-                Player nextPlayer = null;
-                Actor next = null;
-                for (Player player : pending) {
-                    if (next == null || TURN_ORDER.compare(player.hero, next) < 0) {
-                        nextPlayer = player;
-                        next = player.hero;
-                    }
-                }
-                float horizon = Float.POSITIVE_INFINITY;
-                if (next == null) {
-                    for (Player player : advanced) {
-                        if (player.alive()) horizon = Math.min(horizon, access(player.hero).authorityTime());
-                    }
-                    if (!Float.isFinite(horizon) && !(turn.advancingForced && advanced.isEmpty() && !forced.isEmpty())) break;
-                }
-                if (turn.advancingForced) {
-                    for (Player player : forced) {
-                        if (access(player.hero).authorityTime() < Actor.now()) player.hero.timeToNow();
-                        if (access(player.hero).authorityTime() < horizon
-                                && (next == null || TURN_ORDER.compare(player.hero, next) < 0)) {
+            if (combatMode == CombatMode.FLOW && !pending.isEmpty()) {
+                if (!resolveFlowLoop(turn, deadline)) return false;
+            } else {
+                for (;;) {
+                    pending.removeIf(player -> !player.alive());
+                    forced.removeIf(player -> !player.alive() || !incapacitated(player));
+                    if (firstLiving() == null) break;
+                    Player nextPlayer = null;
+                    Actor next = null;
+                    for (Player player : pending) {
+                        if (next == null || TURN_ORDER.compare(player.hero, next) < 0) {
                             nextPlayer = player;
                             next = player.hero;
                         }
                     }
-                }
-                Actor automatic = access(firstLivingOrSeat().hero).authorityNextNonHero(horizon);
-                if (automatic != null && (next == null || TURN_ORDER.compare(automatic, next) < 0)) {
-                    next = automatic;
-                    nextPlayer = null;
-                }
-                if (next == null) break;
-                if (++turn.iterations == MAX_ACTS_PER_RESOLUTION) {
-                    throw new IllegalStateException("Actor timeline did not settle on " + floor.depth + ":" + floor.branch
-                            + ": " + next.getClass().getName() + " #" + next.id()
-                            + " at " + access(next).authorityTime() + " (now " + Actor.now() + ", horizon " + horizon + ")");
-                }
-                if (nextPlayer != null) {
-                    pending.remove(nextPlayer);
-                    forced.remove(nextPlayer);
-                    // A preceding mob/buff can change control even after a packet was accepted.
-                    if (incapacitated(nextPlayer) ? forcedTurn(nextPlayer)
-                            : submittedTurn(nextPlayer, actions.get(nextPlayer.seat.id), turn.now)) {
-                        FrameTrace.add(FrameTrace.Value.TURNS, 1);
-                        advanced.add(nextPlayer);
-                        // Opening a selector or declining a prompt does not advance sleeping allies.
-                        turn.advancingForced = true;
+                    float horizon = Float.POSITIVE_INFINITY;
+                    if (next == null) {
+                        for (Player player : advanced) {
+                            if (player.alive()) horizon = Math.min(horizon, access(player.hero).authorityTime());
+                        }
+                        if (!Float.isFinite(horizon) && !(turn.advancingForced && advanced.isEmpty() && !forced.isEmpty())) break;
                     }
-                } else {
-                    long start = FrameTrace.begin();
-                    try {
-                        simulate(next);
-                    } finally {
-                        FrameTrace.end(FrameTrace.Phase.HOST_ACTOR_SIM, start);
+                    if (turn.advancingForced) {
+                        for (Player player : forced) {
+                            if (access(player.hero).authorityTime() < Actor.now()) player.hero.timeToNow();
+                            if (access(player.hero).authorityTime() < horizon
+                                    && (next == null || TURN_ORDER.compare(player.hero, next) < 0)) {
+                                nextPlayer = player;
+                                next = player.hero;
+                            }
+                        }
                     }
+                    Actor automatic = access(firstLivingOrSeat().hero).authorityNextNonHero(horizon);
+                    if (automatic != null && (next == null || TURN_ORDER.compare(automatic, next) < 0)) {
+                        next = automatic;
+                        nextPlayer = null;
+                    }
+                    if (next == null) break;
+                    if (++turn.iterations == MAX_ACTS_PER_RESOLUTION) {
+                        throw new IllegalStateException("Actor timeline did not settle on " + floor.depth + ":" + floor.branch
+                                + ": " + next.getClass().getName() + " #" + next.id()
+                                + " at " + access(next).authorityTime() + " (now " + Actor.now() + ", horizon " + horizon + ")");
+                    }
+                    if (nextPlayer != null) {
+                        pending.remove(nextPlayer);
+                        forced.remove(nextPlayer);
+                        // A preceding mob/buff can change control even after a packet was accepted.
+                        if (incapacitated(nextPlayer) ? forcedTurn(nextPlayer)
+                                : submittedTurn(nextPlayer, actions.get(nextPlayer.seat.id), turn.now)) {
+                            FrameTrace.add(FrameTrace.Value.TURNS, 1);
+                            advanced.add(nextPlayer);
+                            // Opening a selector or declining a prompt does not advance sleeping allies.
+                            turn.advancingForced = true;
+                        }
+                    } else {
+                        long start = FrameTrace.begin();
+                        try {
+                            simulate(next);
+                        } finally {
+                            FrameTrace.end(FrameTrace.Phase.HOST_ACTOR_SIM, start);
+                        }
+                    }
+                    // The next actor, its effects, and movement reveal records all consume this
+                    // boundary. Do not defer a real sight change until publication.
+                    refreshVisionIfNeeded(floor, nextPlayer != null);
+                    updateNotices();
+                    if (partyTravel.containsKey(floor) || vaultEscapes.containsKey(floor)) break;
+                    if (deadline != 0 && System.nanoTime() - deadline >= 0) return false;
                 }
-                // The next actor, its effects, and movement reveal records all consume this
-                // boundary. Do not defer a real sight change until publication.
-                refreshVisionIfNeeded(floor, nextPlayer != null);
-                updateNotices();
-                if (partyTravel.containsKey(floor) || vaultEscapes.containsKey(floor)) break;
-                if (deadline != 0 && System.nanoTime() - deadline >= 0) return false;
             }
             // Update native sight before publishing the next decision, so a discovery returns
             // control instead of submitting a step that would only be interrupted on execution.
@@ -1429,6 +1505,297 @@ public final class DungeonWorld implements AutoCloseable {
             updateNotices();
             return true;
         }
+    }
+
+    private static final class CombatBubble {
+        final Set<Player> activePlayers;
+        final Set<Mob> mobs;
+        final boolean engaged;
+
+        CombatBubble(Set<Player> activePlayers, Set<Mob> mobs, boolean engaged) {
+            this.activePlayers = activePlayers;
+            this.mobs = mobs;
+            this.engaged = engaged;
+        }
+    }
+
+    /** Flow-combo resolution: each player acts immediately, personal buffs tick 1x, bubble enemies advance 1/n. */
+    private boolean resolveFlowLoop(Resolution turn, long deadline) {
+        LevelWorldContext floor = turn.floor;
+        List<Player> pending = turn.pending;
+        while (!pending.isEmpty()) {
+            pending.removeIf(player -> !player.alive());
+            if (pending.isEmpty() || firstLiving() == null) break;
+            Player selected = null;
+            for (Player candidate : pending) {
+                if (selected == null || TURN_ORDER.compare(candidate.hero, selected.hero) < 0) selected = candidate;
+            }
+            final Player actor = selected;
+            pending.remove(actor);
+            if (!actor.alive() || incapacitated(actor)) continue;
+            if (access(actor.hero).authorityTime() < Actor.now()) actor.hero.timeToNow();
+            float heroBefore = access(actor.hero).authorityTime();
+            CombatBubble preBubble = combatBubbleFor(actor, turn.now);
+            if (!submittedTurn(actor, turn.actions.get(actor.seat.id), turn.now)) {
+                refreshVisionIfNeeded(floor, true);
+                updateNotices();
+                continue;
+            }
+            actor.lastActionAt = turn.now;
+            FrameTrace.add(FrameTrace.Value.TURNS, 1);
+            refreshVisionIfNeeded(floor, true);
+            updateNotices();
+            if (partyTravel.containsKey(floor) || vaultEscapes.containsKey(floor) || firstLiving() == null) break;
+
+            float heroAfter = access(actor.hero).authorityTime();
+            float spent = Math.max(0f, heroAfter - heroBefore);
+            if (spent <= 1e-6f) continue;
+
+            // 1. Advance the acting hero's personal buffs by the full action cost.
+            if (actor.alive()) {
+                for (;;) {
+                    Actor personal = scheduler.authorityNextMatching(heroAfter, a -> isPersonalHeroBuff(a, actor.hero));
+                    if (personal == null) break;
+                    if (++turn.iterations == MAX_ACTS_PER_RESOLUTION) {
+                        throw new IllegalStateException("Personal buff timeline did not settle: " + personal.getClass().getName());
+                    }
+                    simulate(personal);
+                    refreshVisionIfNeeded(floor, false);
+                    updateNotices();
+                    if (!actor.alive() || partyTravel.containsKey(floor) || vaultEscapes.containsKey(floor)) break;
+                }
+            }
+            if (partyTravel.containsKey(floor) || vaultEscapes.containsKey(floor) || firstLiving() == null) break;
+
+            // 2. Merge pre- and post-action combat bubbles (handles both waking a mob and killing the last mob).
+            CombatBubble postBubble = combatBubbleFor(actor, turn.now);
+            boolean engaged = preBubble.engaged || postBubble.engaged;
+            Set<Player> activePlayers = new HashSet<>(preBubble.activePlayers);
+            activePlayers.addAll(postBubble.activePlayers);
+            activePlayers.add(actor);
+            Set<Mob> bubbleMobs = new HashSet<>(preBubble.mobs);
+            bubbleMobs.addAll(postBubble.mobs);
+            int n = engaged ? Math.max(1, activePlayers.size()) : 1;
+
+            // 3. Compute fractional world advance with soft combo credit (prevents infinite solo 3x kiting without blocking).
+            float worldDelta;
+            if (n <= 1) {
+                actor.comboCredit = MAX_COMBO_CREDIT;
+                worldDelta = spent;
+            } else if (actor.comboCredit > 1e-3f) {
+                float creditCost = spent * (1f - 1f / n);
+                actor.comboCredit = Math.max(0f, actor.comboCredit - creditCost);
+                worldDelta = spent / n;
+                for (Player other : activePlayers) {
+                    if (other != actor) other.comboCredit = Math.min(MAX_COMBO_CREDIT, other.comboCredit + worldDelta);
+                }
+            } else {
+                worldDelta = spent;
+                for (Player other : activePlayers) {
+                    if (other != actor) other.comboCredit = Math.min(MAX_COMBO_CREDIT, other.comboCredit + spent);
+                }
+            }
+            float worldTarget = snapTime(heroBefore + worldDelta);
+
+            // 4. Align acting hero back to worldTarget; freeze non-acting teammates, out-of-bubble mobs, and distant blobs.
+            float pullBack = worldTarget - heroAfter;
+            if (actor.alive() && Math.abs(pullBack) > 1e-6f) {
+                access(actor.hero).authorityShiftTime(pullBack);
+                scheduler.authorityShiftMatching(pullBack, a -> isPersonalHeroBuff(a, actor.hero));
+            }
+            Set<Hero> frozenHeroes = new HashSet<>();
+            int otherLivingOnFloor = 0;
+            for (Player other : floorMembers()) {
+                if (other == actor || !other.alive()) continue;
+                otherLivingOnFloor++;
+                if (!incapacitated(other)) frozenHeroes.add(other.hero);
+            }
+            Set<Mob> frozenMobs = new HashSet<>();
+            if (engaged) {
+                for (Mob mob : Dungeon.level.mobs) {
+                    if (!bubbleMobs.contains(mob)) frozenMobs.add(mob);
+                }
+            } else if (otherLivingOnFloor > 0) {
+                for (Mob mob : Dungeon.level.mobs) {
+                    for (Player other : floorMembers()) {
+                        if (other != actor && other.alive() && engagedWith(other, mob)) {
+                            frozenMobs.add(mob);
+                            break;
+                        }
+                    }
+                }
+            }
+            Set<Blob> frozenBlobs = new HashSet<>();
+            if (otherLivingOnFloor > 0 && actor.alive()) {
+                for (Blob blob : Dungeon.level.blobs.values()) {
+                    if (blob.volume > 0 && !blobNear(blob, actor.hero.pos, Dungeon.level)) frozenBlobs.add(blob);
+                }
+            }
+            scheduler.authorityShiftMatching(worldDelta, candidate -> {
+                if (candidate instanceof Hero) return frozenHeroes.contains(candidate);
+                if (candidate instanceof Mob) return frozenMobs.contains(candidate);
+                if (candidate instanceof Blob) return frozenBlobs.contains(candidate);
+                if (candidate instanceof Buff) {
+                    Char target = ((Buff) candidate).target;
+                    if (target instanceof Hero) return frozenHeroes.contains(target) && isPersonalHeroBuff(candidate, (Hero) target);
+                    if (target instanceof Mob) return frozenMobs.contains(target);
+                }
+                return false;
+            });
+
+            // 5. Advance bubble mobs, local blobs, VFX/traps, and incapacitated heroes' paralysis up to worldTarget.
+            for (;;) {
+                Actor next = scheduler.authorityNextMatching(worldTarget, candidate -> {
+                    if (candidate instanceof Hero) {
+                        Player p = player((Hero) candidate);
+                        return p != null && p.alive() && incapacitated(p) && online.test(p.seat.id);
+                    }
+                    if (candidate instanceof Mob) return !frozenMobs.contains(candidate);
+                    if (candidate instanceof Blob) return !frozenBlobs.contains(candidate);
+                    if (candidate instanceof Buff) {
+                        Char target = ((Buff) candidate).target;
+                        if (target instanceof Hero) return !isPersonalHeroBuff(candidate, (Hero) target);
+                        if (target instanceof Mob) return !frozenMobs.contains(target);
+                    }
+                    return true;
+                });
+                if (next == null) break;
+                if (++turn.iterations == MAX_ACTS_PER_RESOLUTION) {
+                    throw new IllegalStateException("Flow actor timeline did not settle on " + floor.depth + ":" + floor.branch
+                            + ": " + next.getClass().getName() + " #" + next.id());
+                }
+                if (next instanceof Hero) {
+                    Player stunned = player((Hero) next);
+                    if (stunned != null) forcedTurn(stunned);
+                } else {
+                    long start = FrameTrace.begin();
+                    try {
+                        simulate(next);
+                    } finally {
+                        FrameTrace.end(FrameTrace.Phase.HOST_ACTOR_SIM, start);
+                    }
+                }
+                refreshVisionIfNeeded(floor, false);
+                updateNotices();
+                if (partyTravel.containsKey(floor) || vaultEscapes.containsKey(floor) || firstLiving() == null) break;
+                if (deadline != 0 && System.nanoTime() - deadline >= 0) return false;
+            }
+            scheduler.authoritySetNow(worldTarget);
+            for (Player member : floorMembers()) {
+                if (member.alive() && !incapacitated(member) && access(member.hero).authorityTime() < worldTarget) {
+                    member.hero.timeToNow();
+                }
+            }
+            if (partyTravel.containsKey(floor) || vaultEscapes.containsKey(floor)) break;
+            if (!pending.isEmpty() && deadline != 0 && System.nanoTime() - deadline >= 0) return false;
+        }
+        return true;
+    }
+
+    private static float snapTime(float value) {
+        float nearest = Math.round(value);
+        return Math.abs(value - nearest) < 1e-4f ? nearest : value;
+    }
+
+    private static boolean isPersonalHeroBuff(Actor actor, Hero hero) {
+        return actor instanceof Buff && ((Buff) actor).target == hero
+                && !(actor instanceof Paralysis || actor instanceof Frost
+                || actor instanceof TimeStasis || actor instanceof TimekeepersHourglass.timeStasis);
+    }
+
+    private static boolean blobNear(Blob blob, int cell, Level level) {
+        if (blob.volume <= 0 || blob.cur == null) return false;
+        int w = level.width(), h = level.height();
+        int cx = cell % w, cy = cell / w;
+        int x0 = Math.max(0, cx - COMBAT_BUBBLE_RANGE), x1 = Math.min(w - 1, cx + COMBAT_BUBBLE_RANGE);
+        int y0 = Math.max(0, cy - COMBAT_BUBBLE_RANGE), y1 = Math.min(h - 1, cy + COMBAT_BUBBLE_RANGE);
+        for (int y = y0; y <= y1; y++) {
+            int row = y * w;
+            for (int x = x0; x <= x1; x++) {
+                if (blob.cur[row + x] > 0) return true;
+            }
+        }
+        return false;
+    }
+
+    /** True when mob is actively engaged in combat with player (sleeping/passive mobs never lock combat). */
+    private static boolean engagedWith(Player player, Mob mob) {
+        if (!player.alive() || !mob.isAlive() || mob.alignment != Char.Alignment.ENEMY || mob.state == mob.PASSIVE) {
+            return false;
+        }
+        boolean[] fov = player.fov();
+        boolean playerSees = fov != null && mob.pos >= 0 && mob.pos < fov.length && fov[mob.pos] && mob.invisible <= 0;
+        if (mob.state == mob.HUNTING) {
+            Authority.MobAccess access = (Authority.MobAccess) mob;
+            if (access.authorityEnemy() == player.hero) return true;
+            if (playerSees) return true;
+            return access.authorityEnemySeen() && mob.fieldOfView != null
+                    && player.hero.pos >= 0 && player.hero.pos < mob.fieldOfView.length
+                    && mob.fieldOfView[player.hero.pos] && player.hero.invisible <= 0;
+        }
+        return mob.state != mob.SLEEPING && playerSees
+                && Dungeon.level.distance(player.hero.pos, mob.pos) <= COMBAT_BUBBLE_RANGE;
+    }
+
+    private boolean engagedWithAnyEnemy(Player player) {
+        if (!player.alive() || Dungeon.level == null) return false;
+        for (Mob mob : Dungeon.level.mobs) {
+            if (engagedWith(player, mob)) return true;
+        }
+        return false;
+    }
+
+    /** Connected component of actively engaged players and mobs around the acting player. */
+    private CombatBubble combatBubbleFor(Player focus, long now) {
+        Iterable<Player> members = floorMembers();
+        Set<Player> anyEngaged = new HashSet<>();
+        for (Player member : members) {
+            if (!member.alive() || !online.test(member.seat.id) || incapacitated(member)) continue;
+            if (engagedWithAnyEnemy(member)) {
+                anyEngaged.add(member);
+                if (member.combatEnteredAt == 0) member.combatEnteredAt = now;
+            } else {
+                member.combatEnteredAt = 0;
+                member.comboCredit = MAX_COMBO_CREDIT;
+            }
+        }
+        if (!anyEngaged.contains(focus)) {
+            return new CombatBubble(Collections.singleton(focus), Collections.emptySet(), false);
+        }
+        Set<Player> bubblePlayers = new HashSet<>();
+        Set<Mob> bubbleMobs = new HashSet<>();
+        ArrayDeque<Player> queue = new ArrayDeque<>();
+        bubblePlayers.add(focus);
+        queue.add(focus);
+        while (!queue.isEmpty()) {
+            Player current = queue.removeFirst();
+            for (Mob mob : Dungeon.level.mobs) {
+                if (!bubbleMobs.contains(mob) && engagedWith(current, mob)) {
+                    bubbleMobs.add(mob);
+                    for (Player other : anyEngaged) {
+                        if (!bubblePlayers.contains(other) && engagedWith(other, mob)) {
+                            bubblePlayers.add(other);
+                            queue.add(other);
+                        }
+                    }
+                }
+            }
+            for (Player other : anyEngaged) {
+                if (!bubblePlayers.contains(other)
+                        && Dungeon.level.distance(current.hero.pos, other.hero.pos) <= ALLY_BUBBLE_RANGE) {
+                    bubblePlayers.add(other);
+                    queue.add(other);
+                }
+            }
+        }
+        Set<Player> activePlayers = new HashSet<>();
+        for (Player candidate : bubblePlayers) {
+            long lastSeen = Math.max(candidate.lastActionAt, candidate.combatEnteredAt);
+            if (candidate == focus || lastSeen == 0 || now - lastSeen < COMBAT_IDLE_NANOS) {
+                activePlayers.add(candidate);
+            }
+        }
+        return new CombatBubble(activePlayers, bubbleMobs, true);
     }
 
     private boolean queueGroupTravel(List<Player> pending, Map<Integer, Wire.Action> actions, boolean combatRound,
@@ -1556,13 +1923,18 @@ public final class DungeonWorld implements AutoCloseable {
                 if (finishRequested == null) finishRequested = player;
             }); Authority.Scope capture = RoomPrompts.capture(request -> openPrompt(player, request, travelPrompt, action.openerId))) {
                 hero.curAction = null;
-                hero.resting = continuation != null && continuation.grave == null && continuation.cellAction == null;
+                hero.resting = continuation != null && continuation.grave == null && continuation.follow == null
+                        && continuation.cellAction == null;
                 switch (action.command) {
                     case NATIVE_CELL:
-                        Grave grave = continuation == null ? graveAt(player, action.target) : continuation.grave;
-                        if (grave == null) nativeCell(player, action.target, continuation, now);
-                        else if (atGrave(player, grave)) confirmRevival(player, grave);
-                        else approachGrave(player, continuation == null ? new AutoAction(grave, true) : continuation, now);
+                        if (continuation != null && continuation.follow != null) {
+                            followTeammate(player, continuation, now);
+                        } else {
+                            Grave grave = continuation == null ? graveAt(player, action.target) : continuation.grave;
+                            if (grave == null) nativeCell(player, action.target, continuation, now);
+                            else if (atGrave(player, grave)) confirmRevival(player, grave);
+                            else approachGrave(player, continuation == null ? new AutoAction(grave, true) : continuation, now);
+                        }
                         break;
                     case ITEM_ACTION:
                         String token = offeredAction(player, action, owned);
@@ -1606,7 +1978,7 @@ public final class DungeonWorld implements AutoCloseable {
             } finally {
                 if (owned != null && !owned.usesTargeting && player.prompt != null) player.prompt.openerId = 0;
                 hero.curAction = hero.lastAction = null;
-                if (player.automatic == null || player.automatic.cellAction != null) hero.resting = false;
+                if (player.automatic == null || player.automatic.cellAction != null || player.automatic.follow != null) hero.resting = false;
                 access.authorityEnd();
             }
             boolean advanced = access.authorityTime() > time || hero.pos != pos;
@@ -1742,9 +2114,15 @@ public final class DungeonWorld implements AutoCloseable {
         Player teammate = occupant instanceof Hero ? player((Hero) occupant) : null;
         if (continuation != null && !validNativeTarget(player, continuation)) return;
         if (continuation == null && teammate != null && teammate != player) {
-            if (!teammate.alive() || !online.test(teammate.seat.id) || teammate.prompt != null
-                    || !level.adjacent(hero.pos, teammate.hero.pos)
-                    || level.pit[hero.pos] || level.pit[cell]
+            if (!teammate.alive() || !online.test(teammate.seat.id)) {
+                rejectedActions.put(player.seat.id, "You can only swap with an available teammate on an adjacent walkable tile");
+                return;
+            }
+            if (!level.adjacent(hero.pos, teammate.hero.pos)) {
+                startFollowing(player, teammate, now);
+                return;
+            }
+            if (teammate.prompt != null || level.pit[hero.pos] || level.pit[cell]
                     || !level.passable[hero.pos] || !level.passable[cell]) {
                 rejectedActions.put(player.seat.id, "You can only swap with an available teammate on an adjacent walkable tile");
                 return;
@@ -1792,6 +2170,66 @@ public final class DungeonWorld implements AutoCloseable {
             else if (heap == null || heap.type == heapType && heap.peek() == heapItem) {
                 continueAfterStride(player, new AutoAction(selected, cell, heap, terrain), beforeInterrupts, now, before);
             }
+        }
+    }
+
+    private boolean canFollow(Player player, Player leader) {
+        return leader != null && leader != player && player.alive() && leader.alive()
+                && online.test(leader.seat.id) && leader.floor == player.floor && leader.hero.invisible <= 0;
+    }
+
+    private PathFinder.Path followPath(Player player, Player leader) {
+        Level level = Dungeon.level;
+        boolean[] passable = routeTerrain(player, false);
+        int leaderPos = leader.hero.pos;
+        passable[leaderPos] = false;
+        PathFinder.buildDistanceMap(player.hero.pos, passable);
+        int best = -1, distance = Integer.MAX_VALUE;
+        for (int offset : PathFinder.NEIGHBOURS8) {
+            int cell = leaderPos + offset;
+            if (level.insideMap(cell) && level.adjacent(leaderPos, cell) && passable[cell]
+                    && PathFinder.distance[cell] < distance) {
+                best = cell;
+                distance = PathFinder.distance[cell];
+            }
+        }
+        return best < 0 ? null : PathFinder.find(player.hero.pos, best, passable);
+    }
+
+    private void startFollowing(Player player, Player leader, long now) {
+        if (player.hero.rooted) {
+            rejectedActions.put(player.seat.id, "You are rooted");
+            return;
+        }
+        if (!canFollow(player, leader)) {
+            rejectedActions.put(player.seat.id, "You can only swap with an available teammate on an adjacent walkable tile");
+            return;
+        }
+        PathFinder.Path path = followPath(player, leader);
+        if (path == null) {
+            rejectedActions.put(player.seat.id, "There is no path to that teammate");
+            return;
+        }
+        RoomEffects.log("Following %s.", leader.seat.name);
+        followTeammate(player, new AutoAction(leader), now);
+    }
+
+    private void followTeammate(Player player, AutoAction follow, long now) {
+        if (!canFollow(player, follow.follow)) return;
+        Hero hero = player.hero;
+        if (Dungeon.level.adjacent(hero.pos, follow.follow.hero.pos)) {
+            continueAfterStep(player, follow, interrupts(hero), now, 1f);
+            return;
+        }
+        PathFinder.Path path = followPath(player, follow.follow);
+        if (path == null) return;
+        if (follow.nextStepAt == 0) hero.checkVisibleMobs();
+        int from = hero.pos, interruptsBefore = interrupts(hero), hpBefore = hero.HP;
+        int step = path.getFirst();
+        hero.curAction = new HeroAction.Move(step);
+        ((Authority.HeroAccess) hero).authorityContinueAction();
+        if (hero.pos != from && hero.pos == step && hero.HP >= hpBefore) {
+            continueAfterStride(player, follow, interruptsBefore, now, from);
         }
     }
 
@@ -2009,7 +2447,7 @@ public final class DungeonWorld implements AutoCloseable {
         travelers.add(lead);
         for (Player teammate : source.members) {
             if (teammate == lead || !teammate.alive()) continue;
-            if (kind != Authority.Travel.FALL && level.distance(hero.pos, teammate.hero.pos) > 1) {
+            if (kind != Authority.Travel.FALL && online.test(teammate.seat.id) && level.distance(hero.pos, teammate.hero.pos) > 1) {
                 return passage ? "Gather your teammates before reading Passage" : "Gather your teammates before jumping";
             }
             if (passage && (hasAmulet(teammate.hero) || teammate.hero.buff(AscensionChallenge.class) != null)) {
@@ -2036,7 +2474,7 @@ public final class DungeonWorld implements AutoCloseable {
         if (mode == Wire.Mode.GROUP) {
             for (Player teammate : source.members) {
                 if (teammate == lead || !teammate.alive()) continue;
-                if (source.level.distance(hero.pos, teammate.hero.pos) > 1) return "Gather your teammates before traveling";
+                if (online.test(teammate.seat.id) && source.level.distance(hero.pos, teammate.hero.pos) > 1) return "Gather your teammates before traveling";
                 if (hasAmulet(teammate.hero) || teammate.hero.buff(AscensionChallenge.class) != null) {
                     return "Transit cannot carry an ascending hero or Amulet bearer";
                 }

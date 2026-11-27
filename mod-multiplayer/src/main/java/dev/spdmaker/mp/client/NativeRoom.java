@@ -274,10 +274,12 @@ final class NativeRoom implements NativePlay.Controller {
     }
 
     private boolean waitingForGuestStride() {
-        if (bufferedInput != null || presenting == null || presenting.state != client.mirror()
-                || client.prompt() != null || !effects.loneWalk()) return false;
+        if (bufferedInput != null || client.prompt() != null || !effects.heroWalking()) return false;
+        MirrorState current = presenting != null ? presenting.state : applied;
+        if (current == null || current != client.mirror()) return false;
+        if (presenting != null && !effects.loneWalk()) return false;
         Wire.Snapshot view = client.snapshot();
-        if (view == null || view.combat || view.depth != presenting.state.depth || view.branch != presenting.state.branch) return false;
+        if (view == null || view.combat || view.depth != current.depth || view.branch != current.branch) return false;
         Wire.Member self = client.member();
         return self != null && self.cell == Dungeon.hero.pos && self.intent != null
                 && self.intent.kind == Wire.IntentKind.MOVE && !self.intent.route.isEmpty();
@@ -300,7 +302,7 @@ final class NativeRoom implements NativePlay.Controller {
     private int hostPresentedRevision() {
         // A buffered click gets first refusal when the previous stride lands.
         return bufferedInput == null && presenting == null && applied != null && applied == client.mirror()
-                && !Game.switchingScene() ? applied.revision : 0;
+                && !effects.heroMoving() && !Game.switchingScene() ? applied.revision : 0;
     }
 
     /** Drain already-ready visuals until a scene switch or the next native animation barrier. */
@@ -381,7 +383,8 @@ final class NativeRoom implements NativePlay.Controller {
     }
 
     private void syncHudContents() {
-        boolean mirrorCurrent = applied == client.mirror() && presenting == null && !client.presentationPending();
+        boolean mirrorCurrent = applied == client.mirror() && presenting == null && !effects.heroMoving()
+                && !client.presentationPending();
         syncInputReady();
         if (appliedDefeat) {
             syncDefeatWindow();
@@ -589,7 +592,7 @@ final class NativeRoom implements NativePlay.Controller {
         Wire.Snapshot view = client.snapshot();
         return !leaving && !Game.switchingScene() && view != null && applied != null && applied == client.mirror()
                 && appliedRun == client.run() && view.depth == applied.depth && view.branch == applied.branch
-                && presenting == null && !client.presentationPending() && client.deciding() && client.prompt() == null
+                && presenting == null && !effects.heroMoving() && !client.presentationPending() && client.deciding() && client.prompt() == null
                 && (submittedRevision != view.revision || System.nanoTime() - submittedAt >= 200_000_000L);
     }
 

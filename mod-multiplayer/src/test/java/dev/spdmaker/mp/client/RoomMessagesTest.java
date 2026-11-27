@@ -30,6 +30,12 @@ public final class RoomMessagesTest {
         assertEquals("队伍下到了第 14 层（支线 1）。", RoomMessages.notice("The party descended to floor 14 (branch 1)."));
         assertEquals("只有房主可以开始冒险", RoomMessages.notice("Only the room leader can start"));
         assertEquals("该操作已不可用", RoomMessages.notice("That action is no longer available"));
+        assertEquals("正在跟随 Alice。", RoomMessages.notice("Following Alice."));
+        assertEquals("无法找到通往该队友的路径", RoomMessages.notice("There is no path to that teammate"));
+        assertEquals("Alice 离开了，其角色已空出等待接替。", RoomMessages.notice("Alice left the hero vacant."));
+        assertEquals("Alice 重新加入了冒险。", RoomMessages.notice("Alice rejoined the expedition."));
+        assertEquals("Bob 接替了 Alice 的角色。", RoomMessages.notice("Bob took over Alice's hero."));
+        assertEquals("该角色已不可用", RoomMessages.notice("That hero is no longer available"));
         assertEquals("自定义消息", RoomMessages.notice("自定义消息"));
     }
 

@@ -154,9 +154,18 @@ final class NativeEffects {
         return true;
     }
 
+    boolean heroMoving() {
+        return Dungeon.hero != null && Dungeon.hero.sprite != null && motion(Dungeon.hero.sprite) != null;
+    }
+
+    boolean heroWalking() {
+        if (Dungeon.hero == null || Dungeon.hero.sprite == null) return false;
+        Event cue = motion(Dungeon.hero.sprite);
+        return cue != null && cue.kind == Kind.MOVE;
+    }
+
     boolean loneWalk() {
-        return events.isEmpty() && barrier == null && motions.size() == 1 && Dungeon.hero != null
-                && motions.get(0).sprite == Dungeon.hero.sprite && motions.get(0).cue.kind == Kind.MOVE;
+        return events.isEmpty() && barrier == null && heroWalking();
     }
 
     private boolean barrierFinished() {
@@ -164,7 +173,7 @@ final class NativeEffects {
     }
 
     boolean readyToReplay() {
-        return motions.isEmpty() && barrierFinished();
+        return !heroMoving() && barrierFinished();
     }
 
     Event motion(CharSprite sprite) {
@@ -179,6 +188,27 @@ final class NativeEffects {
         for (int i = 0; i < motions.size(); i++) {
             Motion step = motions.get(i);
             if (step.cue.actor == actor || step.sprite == sprite) return true;
+        }
+        return false;
+    }
+
+    private boolean movingTo(int cell) {
+        for (int i = 0; i < motions.size(); i++) {
+            if (motions.get(i).cue.to == cell) return true;
+        }
+        return false;
+    }
+
+    private boolean blockedByMotion(Event event, Char actor) {
+        CharSprite sprite = actor == null ? null : actor.sprite;
+        for (int i = 0; i < motions.size(); i++) {
+            Motion step = motions.get(i);
+            if (step.cue.actor == event.actor || (sprite != null && step.sprite == sprite)) return true;
+            if (event.from == step.cue.from || event.from == step.cue.to
+                    || event.to == step.cue.from || event.to == step.cue.to) return true;
+            if (event.kind == Kind.TRAP_SHOT && event.value == step.cue.actor) return true;
+            if (event.kind == Kind.LIGHTNING && event.lightningStyle() == RoomEffects.LightningStyle.STRIKE
+                    && event.value == step.cue.actor) return true;
         }
         return false;
     }
@@ -225,18 +255,30 @@ final class NativeEffects {
             boolean motion = RoomEffects.motion(event.kind);
             Char actor = event.actor == 0 ? null : actors.apply(event.actor);
             if (!motions.isEmpty()) {
-                if (motion || event.kind == Kind.EMO_ICON) {
+                boolean blocked;
+                if (motion) {
+                    blocked = moving(event.actor, actor == null ? null : actor.sprite) || movingTo(event.to);
+                } else if (event.kind == Kind.EMO_ICON) {
                     // Mob.act updates its own notice icon before stepping. An idle mob's
                     // icon is independent of other actors' strides, not of its own stride.
-                    if (moving(event.actor, actor == null ? null : actor.sprite)) return;
-                } else if (event.kind != Kind.LOG && event.kind != Kind.LINE && event.kind != Kind.SOUND
-                        && !independentGroundCue(event)) {
-                    return; // Impacts, flights, gestures, deaths, etc. see every prior arrival.
+                    blocked = moving(event.actor, actor == null ? null : actor.sprite);
+                } else if (event.kind == Kind.LOG || event.kind == Kind.LINE || event.kind == Kind.SOUND
+                        || event.kind == Kind.CHECK || independentGroundCue(event)
+                        || (event.kind == Kind.HEALTH && actor != null && event.value >= actor.HP)) {
+                    blocked = false;
+                } else {
+                    // Ordered combat/world cues wait for any actor or tile currently in motion,
+                    // while remaining free to run alongside unrelated actors' strides.
+                    blocked = blockedByMotion(event, actor);
+                }
+                if (blocked) {
+                    launchParallelMotions(frame, scene, actors, level, rate);
+                    return;
                 }
             }
             events.removeFirst();
             if (event.kind == Kind.LOG) {
-                GLog.i(event.text);
+                GLog.i(RoomMessages.notice(event.text));
                 continue;
             }
             if (event.kind == Kind.LINE) {
@@ -248,23 +290,11 @@ final class NativeEffects {
                 else if (sounds.size() < MAX_ACTIVE) sounds.add(new DelayedSound(event, Game.timeTotal + event.delay));
                 continue;
             }
-            if (!(motion && actor == Dungeon.hero && actor != null) && !areaVisible(event, level)) continue;
             if (motion) {
-                if (actor != null && concealed(actor)) continue;
-                actor = frame.beginMotion(event, scene);
-                if (!linkedSprite(actor) || !actor.sprite.alive || concealed(actor)) continue;
-                CharSprite sprite = actor.sprite;
-                int oldPos = actor.pos;
-                actor.pos = event.to;
-                NativePlay.updateProjectedCell(actor, oldPos);
-                sprite.visible = true;
-                idleAfter.remove(sprite);
-                Motion step = new Motion(event, sprite);
-                motions.add(step); // install first: teleporting sprites can finish inline
-                ((SpritePresentation) sprite).spdBridge$roomMotion(event, rate, step);
-                if (actor == Dungeon.hero) FrameTrace.add(FrameTrace.Value.LOCAL_MOTIONS, 1);
+                startMotion(event, actor, frame, scene, level, rate);
                 continue;
             }
+            if (!areaVisible(event, level)) continue;
             if (actor != null && hidden(actor, level)) continue;
             CharSprite sprite = spriteAt(actor, event.from, level);
             if (RoomEffects.terminal(event.kind)) {
@@ -344,6 +374,65 @@ final class NativeEffects {
                     break;
             }
         }
+    }
+
+    private void startMotion(Event event, Char actor, NativeMirror.Frame frame, NativePlay.SceneAccess scene,
+                             Level level, float rate) throws IOException {
+        if (!(actor == Dungeon.hero && actor != null) && !areaVisible(event, level)) return;
+        if (actor != null && concealed(actor)) return;
+        actor = frame.beginMotion(event, scene);
+        if (!linkedSprite(actor) || !actor.sprite.alive || concealed(actor)) return;
+        CharSprite sprite = actor.sprite;
+        int oldPos = actor.pos;
+        actor.pos = event.to;
+        NativePlay.updateProjectedCell(actor, oldPos);
+        sprite.visible = true;
+        idleAfter.remove(sprite);
+        Motion step = new Motion(event, sprite);
+        motions.add(step); // install first: teleporting sprites can finish inline
+        ((SpritePresentation) sprite).spdBridge$roomMotion(event, rate, step);
+        if (actor == Dungeon.hero) FrameTrace.add(FrameTrace.Value.LOCAL_MOTIONS, 1);
+    }
+
+    private void launchParallelMotions(NativeMirror.Frame frame, NativePlay.SceneAccess scene,
+                                       IntFunction<Char> actors, Level level, float rate) throws IOException {
+        List<Event> skipped = new ArrayList<>();
+        for (Iterator<Event> it = events.iterator(); it.hasNext();) {
+            Event candidate = it.next();
+            if (orderedBoundary(candidate)) break;
+            if (!RoomEffects.motion(candidate.kind)) {
+                skipped.add(candidate);
+                continue;
+            }
+            Char actor = candidate.actor == 0 ? null : actors.apply(candidate.actor);
+            if (moving(candidate.actor, actor == null ? null : actor.sprite)
+                    || movingTo(candidate.to)
+                    || conflictsWithSkipped(candidate, skipped)) {
+                skipped.add(candidate);
+                continue;
+            }
+            it.remove();
+            startMotion(candidate, actor, frame, scene, level, rate);
+        }
+    }
+
+    static boolean orderedBoundary(Event event) {
+        return !(RoomEffects.motion(event.kind) || event.kind == Kind.LOG || event.kind == Kind.LINE
+                || event.kind == Kind.SOUND || event.kind == Kind.CHECK || event.kind == Kind.EMO_ICON
+                || event.kind == Kind.HEALTH || event.kind == Kind.STATUS || event.kind == Kind.SPELL_ICON
+                || independentGroundCue(event));
+    }
+
+    static boolean conflictsWithSkipped(Event motion, List<Event> skipped) {
+        for (int i = 0; i < skipped.size(); i++) {
+            Event prior = skipped.get(i);
+            if (prior.kind == Kind.LOG || prior.kind == Kind.LINE || prior.kind == Kind.SOUND
+                    || prior.kind == Kind.CHECK) continue;
+            if (prior.actor != 0 && prior.actor == motion.actor) return true;
+            if (prior.from == motion.from || prior.from == motion.to
+                    || prior.to == motion.from || prior.to == motion.to) return true;
+        }
+        return false;
     }
 
     private static boolean independentGroundCue(Event event) {

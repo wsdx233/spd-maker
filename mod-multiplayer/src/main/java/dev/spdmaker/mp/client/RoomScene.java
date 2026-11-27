@@ -15,6 +15,7 @@ import com.shatteredpixel.shatteredpixeldungeon.ui.ExitButton;
 import com.shatteredpixel.shatteredpixeldungeon.ui.Icons;
 import com.shatteredpixel.shatteredpixeldungeon.ui.RenderedTextBlock;
 import com.shatteredpixel.shatteredpixeldungeon.ui.ScrollPane;
+import com.shatteredpixel.shatteredpixeldungeon.ui.StyledButton;
 import com.shatteredpixel.shatteredpixeldungeon.ui.Window;
 import com.watabou.input.KeyEvent;
 import com.watabou.noosa.Camera;
@@ -38,6 +39,7 @@ import dev.spdmaker.bridge.ui.PlatformHostBridge;
 import dev.spdmaker.mp.RoomRules;
 import dev.spdmaker.mp.protocol.RoomAddress;
 import dev.spdmaker.mp.protocol.Wire;
+import dev.spdmaker.mp.server.DungeonWorld;
 import dev.spdmaker.mp.server.RoomServer;
 
 import java.io.IOException;
@@ -68,7 +70,7 @@ public final class RoomScene extends PixelScene {
     private Session state;
     private Group view;
     private boolean showingLobby, showingCreateTab, sideBySide;
-    private Action name, endpoint, paste, hero, scope, transport, mode, host, join, joinTab, createTab;
+    private Action name, endpoint, paste, hero, scope, transport, mode, combatMode, host, join, joinTab, createTab;
     private Action start, invite, chat;
     private Slot[] slots;
     private RenderedTextBlock setupStatus, status, stats, modeLabel, latest, previous;
@@ -78,6 +80,8 @@ public final class RoomScene extends PixelScene {
     private long shownPing = Long.MIN_VALUE;
     private String lastStatus;
     private Wire.ModMismatch shownMismatch;
+    private List<Wire.VacantSeat> shownSeatOffer;
+    private Window seatOfferWindow;
     private Object[] shownFeedback;
     private boolean setupRefreshed;
     private int shownHero, shownHostOptions;
@@ -170,6 +174,9 @@ public final class RoomScene extends PixelScene {
         shown = null;
         shownPacks = -1;
         lastStatus = null;
+        shownSeatOffer = null;
+        if (seatOfferWindow != null && seatOfferWindow.parent != null) seatOfferWindow.hide();
+        seatOfferWindow = null;
         setupRefreshed = false;
         shownPing = Long.MIN_VALUE;
         lastMessage = secondMessage = null;
@@ -215,7 +222,7 @@ public final class RoomScene extends PixelScene {
                 x + 32 + half + GAP, y + 15, w - half - 40, BUTTON);
         y += 36 + GAP;
         joinTab = createTab = null;
-        endpoint = paste = join = scope = transport = mode = host = null;
+        endpoint = paste = join = scope = transport = mode = combatMode = host = null;
         if (sideBySide) {
             int panel = (w - GAP) / 2;
             createJoinCard(group, x, y, panel, true);
@@ -260,7 +267,9 @@ public final class RoomScene extends PixelScene {
         transport = button(group, "", null, t("transport_tip"), () -> state.websocket = !state.websocket,
                 x + 7 + half, y + 26, w - half - 11, 14);
         mode = button(group, "", Icons.STAIRS, t("floor_rules"), this::selectMode,
-                x + 4, y + 41, w - 8, 14);
+                x + 4, y + 41, half, 14);
+        combatMode = button(group, "", Icons.TARGET, t("combat_rules"), this::selectCombatMode,
+                x + 7 + half, y + 41, w - half - 11, 14);
         host = button(group, t("host_room"), Icons.PLUS, t("host_tip"), this::host,
                 x + 4, y + 56, w - 8, 15);
         host.accent(true);
@@ -431,6 +440,12 @@ public final class RoomScene extends PixelScene {
                 t("group_floors"), t("split_floors")));
     }
 
+    private void selectCombatMode() {
+        show(new Options(t("combat_rules"), t("combat_hint"),
+                index -> state.combatMode = index == 1 ? DungeonWorld.CombatMode.SYNC : DungeonWorld.CombatMode.FLOW,
+                t("combat_flow"), t("combat_sync")));
+    }
+
     private void selectScope() {
         show(new Options(t("visibility"), t("visibility_hint"), index -> state.lan = index == 1,
                 t("local_only"), t("allow_lan")));
@@ -580,16 +595,19 @@ public final class RoomScene extends PixelScene {
             join.enabled(enabled);
         }
         if (host != null) {
-            int options = (state.lan ? 1 : 0) | (state.websocket ? 2 : 0) | (state.mode == Wire.Mode.SPLIT ? 4 : 0);
+            int options = (state.lan ? 1 : 0) | (state.websocket ? 2 : 0) | (state.mode == Wire.Mode.SPLIT ? 4 : 0)
+                    | (state.combatMode == DungeonWorld.CombatMode.SYNC ? 8 : 0);
             if (!setupRefreshed || options != shownHostOptions) {
                 scope.text(t(state.lan ? "lan" : "local_only"));
                 transport.text(state.websocket ? "WebSocket" : "TCP");
-                mode.text(t(state.mode == Wire.Mode.SPLIT ? "split_floors" : "group_floors"));
+                mode.text(t(state.mode == Wire.Mode.SPLIT ? "split" : "group"));
+                combatMode.text(t(state.combatMode == DungeonWorld.CombatMode.SYNC ? "combat_sync" : "combat_flow"));
                 shownHostOptions = options;
             }
             scope.enabled(enabled);
             transport.enabled(enabled);
             mode.enabled(enabled);
+            combatMode.enabled(enabled);
             host.enabled(enabled);
         }
         if (!setupRefreshed || shownFeedback != state.infoArgs) {
@@ -630,6 +648,13 @@ public final class RoomScene extends PixelScene {
         Wire.ModMismatch mismatch = client.modMismatch();
         if (mismatch != null && mismatch != shownMismatch) showMismatch(mismatch);
         shownMismatch = mismatch;
+        List<Wire.VacantSeat> offer = client.seatOffer();
+        if (offer != shownSeatOffer) {
+            if (seatOfferWindow != null && seatOfferWindow.parent != null) seatOfferWindow.hide();
+            seatOfferWindow = null;
+            shownSeatOffer = offer;
+            if (offer != null && !offer.isEmpty()) show(seatOfferWindow = new SeatPicker(client, offer));
+        }
         int packs = client.sharedLuaCount();
         long ms = client.pingMillis();
         if (rosterChanged || ms != shownPing || packs != shownPacks) {
@@ -654,6 +679,76 @@ public final class RoomScene extends PixelScene {
         if (previous != null && second != secondMessage) {
             secondMessage = second;
             fit(previous, second == null ? "" : RoomLobbyChat.messageLine(second), width - 13);
+        }
+    }
+
+    private final class SeatPicker extends Modal {
+        private final RoomClient target;
+        private boolean picked;
+
+        SeatPicker(RoomClient client, List<Wire.VacantSeat> seats) {
+            target = client;
+            int w = Math.min(200, Math.max(modalWidth(), 156));
+            RenderedTextBlock heading = line(this, t("choose_vacant_title"), 9, GOLD, 0, 1, w);
+            float y = heading.bottom() + 3;
+            RenderedTextBlock hint = label(this, 6, MUTED, 0, y);
+            hint.text(t("choose_vacant_hint"), w);
+            y = hint.bottom() + 4;
+
+            Component list = new Component();
+            int rowH = 26;
+            float ry = 0;
+            for (Wire.VacantSeat seat : seats) {
+                String floor = seat.branch == 0
+                        ? HudText.text("location", seat.depth)
+                        : HudText.text("branch_location", seat.depth, seat.branch);
+                String statusText = seat.alive
+                        ? HudText.text("hp", seat.hp, seat.maxHp) + " · " + floor
+                        : HudText.text("down") + " · " + floor;
+                String titleLine = display(seat.name, 16) + " — " + classTitle(seat.heroClass) + " Lv." + seat.level;
+                StyledButton option = new StyledButton(Chrome.Type.GREY_BUTTON_TR, titleLine + "\n" + statusText, 6) {
+                    @Override protected void onClick() {
+                        picked = true;
+                        hide();
+                        if (!state.closed && state.client == target) target.claimSeat(seat.id);
+                    }
+                };
+                option.multiline = true;
+                option.icon(avatar(seat.heroClass, seat.armorTier));
+                option.textColor(NativePartyOverlay.color(seat.color));
+                option.setRect(0, ry, w, rowH);
+                list.add(option);
+                ry += rowH + 2;
+            }
+            int listH = (int) Math.ceil(ry - 2);
+            int maxListH = Math.max(rowH, modalHeight() - (int) y - BUTTON - 6);
+            if (listH > maxListH) {
+                list.setSize(w, listH);
+                ScrollPane scroll = new ScrollPane(list);
+                add(scroll);
+                scroll.setRect(0, y, w, maxListH);
+                y += maxListH + 3;
+            } else {
+                list.setPos(0, y);
+                add(list);
+                y += listH + 3;
+            }
+            button(this, t("cancel"), null, null, this::cancelPick, 0, y, w, BUTTON);
+            resize(w, (int) Math.ceil(y + BUTTON));
+        }
+
+        private void cancelPick() {
+            picked = true;
+            hide();
+            if (!state.closed && state.client == target) {
+                if (state.server == null) state.disconnectClient();
+                else leaveRoom();
+            }
+        }
+
+        @Override public void onBackPressed() {
+            if (!picked) cancelPick();
+            else super.onBackPressed();
         }
     }
 
@@ -725,6 +820,10 @@ public final class RoomScene extends PixelScene {
                 return t("incompatible_hero");
             case "The room is full": return t("room_full");
             case "This expedition has already started": return t("already_started");
+            case "Choose a vacant hero": return t("choose_vacant_title");
+            case "Taking over hero": return t("taking_over_hero");
+            case "That hero is no longer available": return t("seat_unavailable");
+            case "The expedition has ended; join the lobby again": return t("expedition_ended");
             case "The room stopped due to a game error": return t("server_error");
             case "Room closed": return t("room_closed");
             default: return RoomMessages.notice(status);
@@ -777,6 +876,7 @@ public final class RoomScene extends PixelScene {
         private String inviteCode = "";
         private boolean lan, websocket, createTab;
         private Wire.Mode mode = Wire.Mode.GROUP;
+        private DungeonWorld.CombatMode combatMode = DungeonWorld.CombatMode.FLOW;
         private int hero;
 
         Session(Application app) {
@@ -844,12 +944,13 @@ public final class RoomScene extends PixelScene {
             feedback("opening_port", PORT);
             final boolean useWs = websocket, useLan = lan;
             final Wire.Mode floorMode = mode;
+            final DungeonWorld.CombatMode rhythm = combatMode;
             final String version = Game.version;
             Thread worker = new Thread(() -> {
                 String lanAddress = useLan ? firstLanAddress() : null;
                 try {
                     RoomServer bound = RoomServer.listen(new InetSocketAddress(useLan ? "0.0.0.0" : "127.0.0.1", PORT),
-                            useWs, version, floorMode);
+                            useWs, version, floorMode, rhythm);
                     app.postRunnable(() -> finishHost(bound, useWs, useLan, lanAddress));
                 } catch (IOException | RuntimeException e) {
                     app.postRunnable(() -> {
@@ -893,6 +994,12 @@ public final class RoomScene extends PixelScene {
                 // The wildcard bind still works when the platform cannot enumerate interfaces.
             }
             return null;
+        }
+
+        void disconnectClient() {
+            if (server != null || client == null) return;
+            client.close();
+            client = null;
         }
 
         private void close() {

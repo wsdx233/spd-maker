@@ -53,11 +53,12 @@ def roomLuaTest = tasks.register('roomLuaTest', Test) {
     dependsOn tasks.named('testClasses'), roomGame
     testClassesDirs = sourceSets.test.output.classesDirs
     classpath = files(roomGame) + sourceSets.test.runtimeClasspath - files(spdGameJar)
-    include '**/ShadowKnifeRoomTest.class'
+    include '**/ShadowKnifeRoomTest.class', '**/VacantSeatRoomTest.class'
+    forkEvery = 1
     def example = rootProject.file('example-mods/shadow-knife')
     inputs.dir(example)
     systemProperty 'spd.testShadowKnife', example.absolutePath
 }
 dependencies { testRuntimeOnly spongeMixin }
-tasks.named('test', Test) { exclude '**/ShadowKnifeRoomTest.class' }
+tasks.named('test', Test) { exclude '**/ShadowKnifeRoomTest.class', '**/VacantSeatRoomTest.class' }
 tasks.named('check') { dependsOn roomLuaTest }

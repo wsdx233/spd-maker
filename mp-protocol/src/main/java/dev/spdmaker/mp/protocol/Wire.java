@@ -38,7 +38,7 @@ import java.util.zip.Inflater;
  * DTO lists are immutable and detached from caller-owned list storage.</p>
  */
 public final class Wire {
-    public static final int VERSION = 32; // Required Lua manifests precede room admission.
+    public static final int VERSION = 33; // Mid-game vacant seat takeover and selection.
     public static final int MAX_REQUIRED_MODS = 64;
     private static final int MAX_LUA_ID = 64;
     private static final Pattern LUA_ID = Pattern.compile("[a-z][a-z0-9_-]*");
@@ -112,6 +112,9 @@ public final class Wire {
     private static final int DEFEAT_CHOICE = 23;
 
     private static final int MOD_MISMATCH = 24;
+    private static final int SEAT_OFFER = 25;
+    private static final int CLAIM_SEAT = 26;
+    private static final int MIN_VACANT_SEAT_BYTES = 11;
     // Type, version, identity strings, class, archetype, manifest count and entries.
     private static final int MAX_HELLO_FRAME = 1 + 5 + (2 + MAX_ID) + (1 + MAX_NAME)
             + (2 + MAX_RESUME) + 1 + (2 + MAX_ID) + 1 + MAX_REQUIRED_MODS * (2 + MAX_LUA_ID + 64);
@@ -231,6 +234,54 @@ public final class Wire {
             this.missing = Collections.unmodifiableList(new ArrayList<>(missing));
             this.extra = Collections.unmodifiableList(new ArrayList<>(extra));
             this.changed = Collections.unmodifiableList(new ArrayList<>(changed));
+        }
+    }
+
+    /** Summary of one unoccupied hero seat offered for mid-game takeover. */
+    public static final class VacantSeat {
+        public final int id;
+        public final String name;
+        public final int heroClass;
+        public final int armorTier;
+        public final int level;
+        public final int hp;
+        public final int maxHp;
+        public final int depth;
+        public final int branch;
+        public final int color;
+        public final boolean alive;
+
+        public VacantSeat(int id, String name, int heroClass, int armorTier, int level, int hp, int maxHp,
+                          int depth, int branch, int color, boolean alive) {
+            this.id = id;
+            this.name = name;
+            this.heroClass = heroClass;
+            this.armorTier = armorTier;
+            this.level = level;
+            this.hp = hp;
+            this.maxHp = maxHp;
+            this.depth = depth;
+            this.branch = branch;
+            this.color = color;
+            this.alive = alive;
+        }
+    }
+
+    /** Server offer of vacant hero seats when a player joins an in-progress expedition. */
+    public static final class SeatOffer implements Packet {
+        public final List<VacantSeat> seats;
+
+        public SeatOffer(List<VacantSeat> seats) {
+            this.seats = Collections.unmodifiableList(new ArrayList<>(seats));
+        }
+    }
+
+    /** Client selection of one vacant hero seat offered by {@link SeatOffer}. */
+    public static final class ClaimSeat implements Packet {
+        public final int seatId;
+
+        public ClaimSeat(int seatId) {
+            this.seatId = seatId;
         }
     }
 
@@ -906,7 +957,7 @@ public final class Wire {
             w.string(p.resumeToken, MAX_RESUME, "resume token");
             w.uint(p.heroClass, 0, MODDED_HERO, "hero class");
             if (p.heroClass == MODDED_HERO) w.string(p.archetypeId, MAX_ID, "archetype ID");
-            if (p.version == VERSION) writeMods(w, p.requiredMods);
+            if (p.version >= 32) writeMods(w, p.requiredMods);
         } else if (packet instanceof Welcome) {
             Welcome p = (Welcome) packet;
             w.octet(WELCOME);
@@ -1014,6 +1065,19 @@ public final class Wire {
             writeModIds(w, p.missing);
             writeModIds(w, p.extra);
             writeModIds(w, p.changed);
+        } else if (packet instanceof SeatOffer) {
+            SeatOffer p = (SeatOffer) packet;
+            require(p.seats != null, "Missing vacant seats");
+            w.octet(SEAT_OFFER);
+            w.uint(p.seats.size(), 1, MAX_PLAYERS, "vacant seat count");
+            Set<Integer> seen = new HashSet<>();
+            for (VacantSeat seat : p.seats) {
+                require(seat != null && seen.add(seat.id), "Invalid or duplicate vacant seat");
+                writeVacantSeat(w, seat);
+            }
+        } else if (packet instanceof ClaimSeat) {
+            w.octet(CLAIM_SEAT);
+            w.uint(((ClaimSeat) packet).seatId, 1, Integer.MAX_VALUE, "claimed seat ID");
         } else if (packet instanceof Error) {
             w.octet(ERROR);
             w.string(((Error) packet).reason, MAX_REASON, "error reason");
@@ -1062,7 +1126,7 @@ public final class Wire {
                 String resume = r.string(MAX_RESUME, "resume token");
                 int heroClass = r.uint(0, MODDED_HERO, "hero class");
                 String archetype = heroClass == MODDED_HERO ? r.string(MAX_ID, "archetype ID") : "";
-                Map<String, String> mods = version == VERSION ? readMods(r) : Collections.emptyMap();
+                Map<String, String> mods = version >= 32 ? readMods(r) : Collections.emptyMap();
                 packet = new Hello(version, gameVersion, name, resume, heroClass, archetype, mods);
                 break;
             }
@@ -1077,6 +1141,22 @@ public final class Wire {
                 packet = mismatch;
                 break;
             }
+            case SEAT_OFFER: {
+                int count = r.count(MAX_PLAYERS, MIN_VACANT_SEAT_BYTES, "vacant seat count");
+                require(count >= 1, "Empty vacant seat offer");
+                List<VacantSeat> seats = new ArrayList<>(count);
+                Set<Integer> seen = new HashSet<>();
+                for (int i = 0; i < count; i++) {
+                    VacantSeat seat = readVacantSeat(r);
+                    require(seen.add(seat.id), "Duplicate vacant seat ID");
+                    seats.add(seat);
+                }
+                packet = new SeatOffer(seats);
+                break;
+            }
+            case CLAIM_SEAT:
+                packet = new ClaimSeat(r.uint(1, Integer.MAX_VALUE, "claimed seat ID"));
+                break;
             case PACK_START:
                 packet = new PackStart(r.string(MAX_ID, "pack ID"), r.uint(1, MAX_PACK, "pack length"),
                         r.bytes(HASH_BYTES));
@@ -1238,6 +1318,35 @@ public final class Wire {
             validateModId(id);
             require(seen.add(id), "Duplicate Lua mismatch ID");
         }
+    }
+
+    private static void writeVacantSeat(Writer w, VacantSeat s) throws IOException {
+        w.uint(s.id, 1, Integer.MAX_VALUE, "vacant seat ID");
+        w.string(s.name, MAX_NAME, "vacant seat name");
+        w.uint(s.heroClass, 0, MODDED_HERO, "vacant seat class");
+        w.uint(s.armorTier, 0, 6, "vacant seat armor tier");
+        w.uint(s.level, 0, 30, "vacant seat level");
+        w.uint(s.hp, "vacant seat HP");
+        w.uint(s.maxHp, s.hp, Integer.MAX_VALUE, "vacant seat max HP");
+        w.uint(s.depth, 1, Integer.MAX_VALUE, "vacant seat depth");
+        w.uint(s.branch, "vacant seat branch");
+        w.uint(s.color, 0, MAX_PLAYERS - 1, "vacant seat color");
+        w.octet(s.alive ? 1 : 0);
+    }
+
+    private static VacantSeat readVacantSeat(Reader r) throws IOException {
+        int id = r.uint(1, Integer.MAX_VALUE, "vacant seat ID");
+        String name = r.string(MAX_NAME, "vacant seat name");
+        int heroClass = r.uint(0, MODDED_HERO, "vacant seat class");
+        int armorTier = r.uint(0, 6, "vacant seat armor tier");
+        int level = r.uint(0, 30, "vacant seat level");
+        int hp = r.uint("vacant seat HP");
+        int maxHp = r.uint(hp, Integer.MAX_VALUE, "vacant seat max HP");
+        int depth = r.uint(1, Integer.MAX_VALUE, "vacant seat depth");
+        int branch = r.uint("vacant seat branch");
+        int color = r.uint(0, MAX_PLAYERS - 1, "vacant seat color");
+        boolean alive = r.bool();
+        return new VacantSeat(id, name, heroClass, armorTier, level, hp, maxHp, depth, branch, color, alive);
     }
 
     private static void writeMark(Writer w, MarkCell target) throws IOException {

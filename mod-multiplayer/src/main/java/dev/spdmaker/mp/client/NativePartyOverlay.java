@@ -45,7 +45,9 @@ final class NativePartyOverlay {
 
     private NativePartyOverlay() { }
 
-    static int color(Wire.Member member) { return COLORS[member.color]; }
+    static int color(Wire.Member member) { return color(member.color); }
+
+    static int color(int index) { return COLORS[Math.floorMod(index, COLORS.length)]; }
 
     static String decision(Wire.Member member) {
         switch (member.decision) {

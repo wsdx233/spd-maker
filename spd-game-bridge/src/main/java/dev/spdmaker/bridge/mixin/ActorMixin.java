@@ -5,6 +5,7 @@ import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Hero;
 import com.shatteredpixel.shatteredpixeldungeon.actors.Char;
 import com.watabou.utils.SparseArray;
 import java.util.HashSet;
+import java.util.function.Predicate;
 import dev.spdmaker.bridge.Authority;
 import dev.spdmaker.bridge.GameEvents;
 import dev.spdmaker.bridge.NativePlay;
@@ -30,13 +31,23 @@ abstract class ActorMixin implements Authority.ActorAccess, NativePlay.MotionTim
     @Override public void roomTime(float value) { time = value; }
     @Override public int authorityPriority() { return actPriority; }
     @Override public float authorityTime() { return time; }
+    @Override public void authorityShiftTime(float delta) {
+        if (time == Float.MAX_VALUE || !Float.isFinite(time)) return;
+        time += delta;
+        float nearest = Math.round(time);
+        if (Math.abs(time - nearest) < 1e-4f) time = nearest;
+    }
+    @Override public void authoritySetNow(float value) { now = value; }
     @Override public int authorityNextId() { return nextID; }
     @Override public Actor authorityNextNonHero(float horizon) {
+        return authorityNextMatching(horizon, candidate -> !(candidate instanceof Hero));
+    }
+    @Override public Actor authorityNextMatching(float horizon, Predicate<Actor> filter) {
         Actor selected = null;
         float earliest = horizon;
         int priority = Integer.MIN_VALUE;
         for (Actor candidate : all) {
-            if (candidate instanceof Hero) continue;
+            if (!filter.test(candidate)) continue;
             Authority.ActorAccess entry = (Authority.ActorAccess) candidate;
             float time = entry.authorityTime();
             if (time == Float.MAX_VALUE || !(time < horizon)) continue;
@@ -49,6 +60,12 @@ abstract class ActorMixin implements Authority.ActorAccess, NativePlay.MotionTim
             }
         }
         return selected;
+    }
+    @Override public void authorityShiftMatching(float delta, Predicate<Actor> filter) {
+        if (delta == 0f) return;
+        for (Actor candidate : all) {
+            if (filter.test(candidate)) ((Authority.ActorAccess) candidate).authorityShiftTime(delta);
+        }
     }
     @Override public void authoritySwapActors(Authority.ActorState state) {
         if (current != null) throw new IllegalStateException("Cannot switch floors during an actor turn");
