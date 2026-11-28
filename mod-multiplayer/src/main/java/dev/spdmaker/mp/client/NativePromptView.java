@@ -1,5 +1,6 @@
 package dev.spdmaker.mp.client;
 
+import com.shatteredpixel.shatteredpixeldungeon.Chrome;
 import com.shatteredpixel.shatteredpixeldungeon.Dungeon;
 import com.shatteredpixel.shatteredpixeldungeon.actors.Actor;
 import com.shatteredpixel.shatteredpixeldungeon.actors.Char;
@@ -29,6 +30,7 @@ import com.shatteredpixel.shatteredpixeldungeon.ui.ItemButton;
 import com.shatteredpixel.shatteredpixeldungeon.ui.QuickSlotButton;
 import com.shatteredpixel.shatteredpixeldungeon.ui.RedButton;
 import com.shatteredpixel.shatteredpixeldungeon.ui.RenderedTextBlock;
+import com.shatteredpixel.shatteredpixeldungeon.ui.StyledButton;
 import com.shatteredpixel.shatteredpixeldungeon.ui.Window;
 import com.shatteredpixel.shatteredpixeldungeon.windows.IconTitle;
 import com.shatteredpixel.shatteredpixeldungeon.windows.WndBag;
@@ -224,6 +226,9 @@ final class NativePromptView {
                 }
                 window = NativeDivination.open(prompt.divination.scrollImage, discoveries, () -> respond(shown, 0));
                 GameScene.show(window);
+                break;
+            case GIFT_QUANTITY:
+                if (!showGiftQuantity(prompt)) displayed = null;
                 break;
             case ALCHEMY: break;
             default: throw new IllegalArgumentException("Missing remote prompt kind");
@@ -560,6 +565,163 @@ final class NativePromptView {
         });
         GameScene.show(chooser);
         return true;
+    }
+
+    private boolean showGiftQuantity(Wire.Prompt prompt) {
+        Item item = mirroredSource(prompt);
+        if (item == null || item.quantity() <= 1) return false;
+        window = new GiftQuantityWindow(prompt, item);
+        GameScene.show(window);
+        return true;
+    }
+
+    private final class GiftQuantityWindow extends Window {
+        private final Wire.Prompt prompt;
+        private final int max;
+        private int amount = 1;
+        private final RenderedTextBlock countLabel;
+        private final StyledButton minusBtn, plusBtn, minus5Btn, plus5Btn;
+
+        GiftQuantityWindow(Wire.Prompt prompt, Item item) {
+            this.prompt = prompt;
+            this.max = item.quantity();
+            final int w = 128;
+
+            IconTitle title = new IconTitle(new ItemSprite(item), HudText.text("gift_qty_title"));
+            title.setRect(0, 0, w, 0);
+            add(title);
+
+            RenderedTextBlock subtitle = PixelScene.renderTextBlock(
+                    HudText.text("gift_qty_body", Messages.titleCase(item.name()), max), 6);
+            subtitle.maxWidth(w);
+            subtitle.setPos(0, title.bottom() + 2);
+            add(subtitle);
+
+            float y = subtitle.bottom() + 6;
+            boolean step5 = max >= 10;
+            int stepW = step5 ? 20 : 24;
+            int btnH = 18;
+            int gap = 2;
+
+            if (step5) {
+                minus5Btn = new StyledButton(Chrome.Type.GREY_BUTTON_TR, "-5", 7) {
+                    @Override protected void onClick() { setAmount(amount - 5); }
+                };
+                minus5Btn.setRect(0, y, stepW, btnH);
+                add(minus5Btn);
+            } else {
+                minus5Btn = null;
+            }
+
+            float minusX = step5 ? stepW + gap : 0;
+            minusBtn = new StyledButton(Chrome.Type.GREY_BUTTON_TR, "-", 8) {
+                @Override protected void onClick() { setAmount(amount - 1); }
+            };
+            minusBtn.setRect(minusX, y, stepW, btnH);
+            add(minusBtn);
+
+            if (step5) {
+                plus5Btn = new StyledButton(Chrome.Type.GREY_BUTTON_TR, "+5", 7) {
+                    @Override protected void onClick() { setAmount(amount + 5); }
+                };
+                plus5Btn.setRect(w - stepW, y, stepW, btnH);
+                add(plus5Btn);
+            } else {
+                plus5Btn = null;
+            }
+
+            float plusX = step5 ? w - 2 * stepW - gap : w - stepW;
+            plusBtn = new StyledButton(Chrome.Type.GREY_BUTTON_TR, "+", 8) {
+                @Override protected void onClick() { setAmount(amount + 1); }
+            };
+            plusBtn.setRect(plusX, y, stepW, btnH);
+            add(plusBtn);
+
+            countLabel = PixelScene.renderTextBlock(9);
+            countLabel.hardlight(TITLE_COLOR);
+            add(countLabel);
+
+            y += btnH + 4;
+
+            // Quick presets: 1 / Half (if max >= 3) / All
+            if (max >= 3) {
+                int pW = (w - 2 * gap) / 3;
+                int half = Math.max(1, max / 2);
+                StyledButton oneBtn = new StyledButton(Chrome.Type.GREY_BUTTON_TR, "1", 6) {
+                    @Override protected void onClick() { setAmount(1); }
+                };
+                oneBtn.setRect(0, y, pW, 15);
+                add(oneBtn);
+
+                StyledButton halfBtn = new StyledButton(Chrome.Type.GREY_BUTTON_TR, HudText.text("gift_qty_half", half), 6) {
+                    @Override protected void onClick() { setAmount(half); }
+                };
+                halfBtn.setRect(pW + gap, y, pW, 15);
+                add(halfBtn);
+
+                StyledButton allBtn = new StyledButton(Chrome.Type.GREY_BUTTON_TR, HudText.text("gift_qty_all", max), 6) {
+                    @Override protected void onClick() { setAmount(max); }
+                };
+                allBtn.setRect(2 * (pW + gap), y, w - 2 * (pW + gap), 15);
+                add(allBtn);
+                y += 15 + 5;
+            } else {
+                int pW = (w - gap) / 2;
+                StyledButton oneBtn = new StyledButton(Chrome.Type.GREY_BUTTON_TR, "1", 6) {
+                    @Override protected void onClick() { setAmount(1); }
+                };
+                oneBtn.setRect(0, y, pW, 15);
+                add(oneBtn);
+
+                StyledButton allBtn = new StyledButton(Chrome.Type.GREY_BUTTON_TR, HudText.text("gift_qty_all", max), 6) {
+                    @Override protected void onClick() { setAmount(max); }
+                };
+                allBtn.setRect(pW + gap, y, w - pW - gap, 15);
+                add(allBtn);
+                y += 15 + 5;
+            }
+
+            int actionW = (w - gap) / 2;
+            RedButton confirm = new RedButton(HudText.text("gift_qty_confirm")) {
+                @Override protected void onClick() {
+                    if (respond(prompt, amount)) hide();
+                }
+            };
+            confirm.setRect(0, y, actionW, 18);
+            add(confirm);
+
+            RedButton cancel = new RedButton(HudText.text("cancel")) {
+                @Override protected void onClick() {
+                    if (respond(prompt, 0)) hide();
+                }
+            };
+            cancel.setRect(actionW + gap, y, w - actionW - gap, 18);
+            add(cancel);
+
+            resize(w, (int) cancel.bottom());
+            refreshAmount(w, minusBtn.top(), btnH);
+        }
+
+        private void setAmount(int next) {
+            int clamped = Math.max(1, Math.min(max, next));
+            if (clamped == amount) return;
+            amount = clamped;
+            refreshAmount(width, minusBtn.top(), (int) minusBtn.height());
+        }
+
+        private void refreshAmount(int w, float rowTop, int rowH) {
+            countLabel.text(amount + " / " + max);
+            countLabel.setPos((w - countLabel.width()) / 2f, rowTop + (rowH - countLabel.height()) / 2f);
+            PixelScene.align(countLabel);
+            minusBtn.enable(amount > 1);
+            plusBtn.enable(amount < max);
+            if (minus5Btn != null) minus5Btn.enable(amount > 1);
+            if (plus5Btn != null) plus5Btn.enable(amount < max);
+        }
+
+        @Override public void onBackPressed() {
+            if (window == this && respond(prompt, 0)) hide();
+        }
     }
 
     private Item mirroredSource(Wire.Prompt prompt) {

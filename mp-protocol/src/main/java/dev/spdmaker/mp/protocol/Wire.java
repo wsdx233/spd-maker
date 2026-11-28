@@ -38,7 +38,7 @@ import java.util.zip.Inflater;
  * DTO lists are immutable and detached from caller-owned list storage.</p>
  */
 public final class Wire {
-    public static final int VERSION = 34; // Party display, activity sync, teammate inspection, cancel/follow/goto/swap.
+    public static final int VERSION = 35; // Per-enemy contact bubbles, full-item gift splitting, downed teammate arrows.
     public static final int MAX_REQUIRED_MODS = 64;
     private static final int MAX_LUA_ID = 64;
     private static final Pattern LUA_ID = Pattern.compile("[a-z][a-z0-9_-]*");
@@ -418,10 +418,11 @@ public final class Wire {
 
     public enum PromptKind {
         NONE, CELL, ITEM, OPTIONS, SUBCLASS, ABILITY, BUY, SELL, ALCHEMY, ALCHEMY_ITEM, ALCHEMY_OPTIONS, UPGRADE, REWARD,
-        ENCHANTMENT, AUGMENT, GHOST_OUTFIT, DIVINATION;
+        ENCHANTMENT, AUGMENT, GHOST_OUTFIT, DIVINATION, GIFT_QUANTITY;
 
         private boolean hasSource() {
-            return this == SUBCLASS || this == ABILITY || this == BUY || this == SELL || this == AUGMENT || this == GHOST_OUTFIT;
+            return this == SUBCLASS || this == ABILITY || this == BUY || this == SELL || this == AUGMENT
+                    || this == GHOST_OUTFIT || this == GIFT_QUANTITY;
         }
         public boolean alchemy() { return this == ALCHEMY || this == ALCHEMY_ITEM || this == ALCHEMY_OPTIONS; }
         private boolean hasOptions() { return this == OPTIONS || this == ALCHEMY_OPTIONS; }

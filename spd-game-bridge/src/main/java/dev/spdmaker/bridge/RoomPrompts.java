@@ -47,7 +47,7 @@ import java.util.function.Consumer;
 
 /** An authority-only continuation. No client-provided class or callback is ever instantiated. */
 public final class RoomPrompts {
-    public enum Kind { CELL, ITEM, OPTIONS, SUBCLASS, ABILITY, BUY, SELL, ALCHEMY, UPGRADE, REWARD, ENCHANTMENT, AUGMENT, GHOST_OUTFIT, DIVINATION }
+    public enum Kind { CELL, ITEM, OPTIONS, SUBCLASS, ABILITY, BUY, SELL, ALCHEMY, UPGRADE, REWARD, ENCHANTMENT, AUGMENT, GHOST_OUTFIT, DIVINATION, GIFT_QUANTITY }
 
     /** Lets the client identify its selector after vanilla replaces the bag on a tab change. */
     public interface BagAccess {
@@ -262,6 +262,8 @@ public final class RoomPrompts {
 
         public boolean acceptsProgression(int target) { return target > 0 && target <= progressionChoices; }
 
+        public int quantityMax() { return source == null ? 0 : source.quantity(); }
+
         public int stockCell() { return stockCell; }
 
         public Item saleItem() { return source; }
@@ -340,6 +342,9 @@ public final class RoomPrompts {
                     case ABILITY:
                         if (choice != null && choice >= 0 && choice < progressionChoices && validFor(owner)) option.accept(choice);
                         break;
+                    case GIFT_QUANTITY:
+                        if (choice != null && choice >= 0 && choice < quantityMax() && validFor(owner)) option.accept(choice + 1);
+                        break;
                 }
             } finally {
                 spellbookScroll = previousScroll;
@@ -385,6 +390,13 @@ public final class RoomPrompts {
     public static boolean ghostOutfit(Hero owner, DriedRose rose, BooleanSupplier valid, Consumer<Integer> selected) {
         if (!capturing()) return false;
         Request request = new Request(Kind.GHOST_OUTFIT, "", "", null, null, null, selected, owner, rose, false, 2, valid);
+        if (request.validFor(owner)) sink.accept(request);
+        return true;
+    }
+
+    public static boolean giftQuantity(Hero owner, Item source, BooleanSupplier valid, Consumer<Integer> selected) {
+        if (!capturing()) return false;
+        Request request = new Request(Kind.GIFT_QUANTITY, "", "", null, null, null, selected, owner, source, false, 0, valid);
         if (request.validFor(owner)) sink.accept(request);
         return true;
     }

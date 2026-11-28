@@ -19,9 +19,11 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 abstract class AuthorityMobMixin implements Authority.MobAccess {
     @Shadow protected boolean enemySeen;
     @Shadow protected Char enemy;
+    @Shadow protected abstract boolean canAttack(Char enemy);
 
     @Override public boolean authorityEnemySeen() { return enemySeen; }
     @Override public Char authorityEnemy() { return enemy; }
+    @Override public boolean authorityCanAttack(Char enemy) { return canAttack(enemy); }
     @Override public void authorityForgetEnemy(Char character) {
         if (enemy == character) {
             enemy = null;

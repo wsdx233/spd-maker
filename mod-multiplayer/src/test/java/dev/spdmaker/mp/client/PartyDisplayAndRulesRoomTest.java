@@ -13,6 +13,10 @@ import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Cripple;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Paralysis;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Hero;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Rat;
+import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.HornOfPlenty;
+import com.shatteredpixel.shatteredpixeldungeon.items.bombs.Bomb;
+import com.shatteredpixel.shatteredpixeldungeon.items.potions.PotionOfStrength;
+import com.shatteredpixel.shatteredpixeldungeon.items.weapon.melee.Shortsword;
 import com.shatteredpixel.shatteredpixeldungeon.levels.Level;
 import com.shatteredpixel.shatteredpixeldungeon.sprites.CharSprite;
 import com.watabou.noosa.Game;
@@ -83,6 +87,8 @@ public final class PartyDisplayAndRulesRoomTest {
             verifyActivityProfileAndCancel();
             verifySameCellCollisionCancelsSecondPlayer();
             verifyLivingOnlyFlowTurnDivision();
+            verifyPerEnemyContactBubbleIsolation();
+            verifyFullItemGiftAndSplitQuantity();
             verifyArrowGeometryAndRevivalRules();
         } finally {
             Game.instance = null;
@@ -272,12 +278,29 @@ public final class PartyDisplayAndRulesRoomTest {
                 int mobCell = -1;
                 for (int off : PathFinder.NEIGHBOURS8) {
                     int c = h1.pos + off;
-                    if (level.passable[c] && Actor.findChar(c) == null) {
+                    if (level.passable[c] && Actor.findChar(c) == null && level.adjacent(c, h2.pos)) {
                         mobCell = c;
                         break;
                     }
                 }
-                assertTrue(mobCell >= 0);
+                if (mobCell < 0) {
+                    for (int off : PathFinder.NEIGHBOURS8) {
+                        int c = h1.pos + off;
+                        if (level.passable[c] && Actor.findChar(c) == null) {
+                            mobCell = c;
+                            break;
+                        }
+                    }
+                    // Ensure h2 is also adjacent to mobCell so both living heroes contact mob.
+                    for (int off : PathFinder.NEIGHBOURS8) {
+                        int c = mobCell + off;
+                        if (c != h1.pos && level.passable[c] && Actor.findChar(c) == null) {
+                            h2.pos = c;
+                            break;
+                        }
+                    }
+                }
+                assertTrue(mobCell >= 0 && level.adjacent(h1.pos, mobCell) && level.adjacent(h2.pos, mobCell));
                 mob.pos = mobCell;
                 mob.state = mob.HUNTING;
                 level.mobs.add(mob);
@@ -292,8 +315,8 @@ public final class PartyDisplayAndRulesRoomTest {
                 timeBefore = Actor.now();
             }
 
-            // Player 1 acts alone once while Player 2 is alive & engaged and Player 3 is dead.
-            // With 2 living engaged players, worldDelta should be 1/2 = 0.5f (NOT 1/3 = 0.333f!).
+            // Player 1 acts alone once while Player 2 is alive & contacting mob and Player 3 is dead.
+            // With 2 living contacting players, worldDelta should be 1/2 = 0.5f (NOT 1/3 = 0.333f!).
             resolveM.invoke(world, floor, Map.of(
                     1, new Wire.Action(1, depth, branch, Wire.Command.WAIT, 0)), false);
 
@@ -305,6 +328,261 @@ public final class PartyDisplayAndRulesRoomTest {
         }
     }
 
+    private void verifyPerEnemyContactBubbleIsolation() throws Exception {
+        try (DungeonWorld world = new DungeonWorld(
+                List.of(new DungeonWorld.Seat(1, "Fighter", 0), new DungeonWorld.Seat(2, "Stroller", 1)),
+                0x6789L, Wire.Mode.GROUP, DungeonWorld.CombatMode.FLOW)) {
+            Field playersF = DungeonWorld.class.getDeclaredField("players");
+            playersF.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            Map<Integer, ?> pMap = (Map<Integer, ?>) playersF.get(world);
+            Object p1 = pMap.get(1), p2 = pMap.get(2);
+            Field heroF = p1.getClass().getDeclaredField("hero");
+            heroF.setAccessible(true);
+            Hero h1 = (Hero) heroF.get(p1), h2 = (Hero) heroF.get(p2);
+            Field floorF = p1.getClass().getDeclaredField("floor");
+            floorF.setAccessible(true);
+            Object floor = floorF.get(p1);
+            Field levelF = floor.getClass().getDeclaredField("level");
+            levelF.setAccessible(true);
+            Level level = (Level) levelF.get(floor);
+            Field depthF = floor.getClass().getDeclaredField("depth");
+            depthF.setAccessible(true);
+            Field branchF = floor.getClass().getDeclaredField("branch");
+            branchF.setAccessible(true);
+            int depth = depthF.getInt(floor), branch = branchF.getInt(floor);
+            Field authF = DungeonWorld.class.getDeclaredField("authority");
+            authF.setAccessible(true);
+            Authority auth = (Authority) authF.get(world);
+            Method mountM = DungeonWorld.class.getDeclaredMethod("mount", floor.getClass());
+            mountM.setAccessible(true);
+            Method refreshM = DungeonWorld.class.getDeclaredMethod("refreshVision", floor.getClass());
+            refreshM.setAccessible(true);
+            Method resolveM = DungeonWorld.class.getDeclaredMethod("resolve", floor.getClass(), Map.class, boolean.class);
+            resolveM.setAccessible(true);
+
+            // Find an open horizontal line of 5 passable cells: [m1, h1, gap, h2, m2]
+            int m1Cell = -1, h1Cell = -1, h2Cell = -1, m2Cell = -1;
+            int w = level.width();
+            try (Authority.Scope s1 = auth.enter();
+                 Authority.Scope s2 = (Authority.Scope) mountM.invoke(world, floor)) {
+                for (int c = w + 2; c < level.length() - w - 5; c++) {
+                    int row = c / w;
+                    if ((c + 4) / w != row) continue;
+                    boolean ok = true;
+                    for (int k = 0; k < 5; k++) {
+                        if (!level.passable[c + k] || level.pit[c + k] || level.solid[c + k]
+                                || Actor.findChar(c + k) != null) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok) {
+                        m1Cell = c;
+                        h1Cell = c + 1;
+                        h2Cell = c + 3;
+                        m2Cell = c + 4;
+                        break;
+                    }
+                }
+                assertTrue("Expected 5-cell open corridor", m1Cell >= 0);
+                h1.HT = h1.HP = 200;
+                h2.HT = h2.HP = 200;
+                h1.pos = h1Cell;
+                h2.pos = h2Cell;
+
+                Rat m1 = new Rat();
+                m1.HT = m1.HP = 500;
+                m1.pos = m1Cell;
+                m1.state = m1.HUNTING;
+                level.mobs.add(m1);
+                Authority.bind(m1);
+                Actor.add(m1);
+                refreshM.invoke(world, floor);
+
+                // 1) Stroller (h2, dist 3 from m1, sees m1, NOT contacting m1) takes 5 actions.
+                //    Fighter (h1, adjacent/contacting m1) must NOT be attacked by m1 while h2 strolls!
+                float m1TimeBefore = ((Authority.ActorAccess) m1).authorityTime();
+                float nowBefore = Actor.now();
+                float m1RemBefore = m1TimeBefore - nowBefore;
+                assertEquals(200, h1.HP);
+
+                for (int step = 1; step <= 5; step++) {
+                    resolveM.invoke(world, floor, Map.of(
+                            2, new Wire.Action(step, depth, branch, Wire.Command.WAIT, 0)), false);
+                }
+                float m1RemAfter = ((Authority.ActorAccess) m1).authorityTime() - Actor.now();
+                assertEquals("m1 must stay frozen while non-contacting teammate strolls", m1RemBefore, m1RemAfter, 0.01f);
+                assertEquals("Fighter must take 0 damage from strolling teammate's actions", 200, h1.HP);
+
+                // 2) Fighter (h1, the ONLY player contacting m1) acts once -> m1 advances 1.0 turn (not 1/2)!
+                float tBefore = Actor.now();
+                resolveM.invoke(world, floor, Map.of(
+                        1, new Wire.Action(6, depth, branch, Wire.Command.WAIT, 0)), false);
+                assertEquals("Solo contacting player must advance enemy by 1.0 turn", 1.0f, Actor.now() - tBefore, 0.01f);
+
+                // 3) Add a second rat m2 adjacent to h2 (within 4 tiles of h1).
+                //    When h2 acts against m2, m1 (contacting h1) stays frozen and m2 advances 1.0 turn!
+                Rat m2 = new Rat();
+                m2.HT = m2.HP = 500;
+                m2.pos = m2Cell;
+                m2.state = m2.HUNTING;
+                level.mobs.add(m2);
+                Authority.bind(m2);
+                Actor.add(m2);
+                refreshM.invoke(world, floor);
+
+                float m1Rem2Before = ((Authority.ActorAccess) m1).authorityTime() - Actor.now();
+                float tBefore2 = Actor.now();
+                resolveM.invoke(world, floor, Map.of(
+                        2, new Wire.Action(7, depth, branch, Wire.Command.WAIT, 0)), false);
+                assertEquals("h2 fighting m2 must advance world by 1.0 for m2", 1.0f, Actor.now() - tBefore2, 0.01f);
+                float m1Rem2After = ((Authority.ActorAccess) m1).authorityTime() - Actor.now();
+                assertEquals("m1 contacting h1 must stay frozen while h2 fights m2 nearby", m1Rem2Before, m1Rem2After, 0.01f);
+
+                // 4) Move both heroes away from m1 (remove m2) so NOBODY contacts m1, but both see m1 -> 1/2 approach!
+                Actor.remove(m2);
+                level.mobs.remove(m2);
+                h1.pos = h1Cell + 1; // dist 2 from m1
+                h2.pos = h2Cell;     // dist 3 from m1
+                refreshM.invoke(world, floor);
+
+                float tApproachBefore = Actor.now();
+                resolveM.invoke(world, floor, Map.of(
+                        1, new Wire.Action(8, depth, branch, Wire.Command.WAIT, 0)), false);
+                assertEquals("When nobody contacts m1, approaching m1 must use 1/2 turn division",
+                        0.5f, Actor.now() - tApproachBefore, 0.01f);
+            }
+        }
+    }
+
+    private void verifyFullItemGiftAndSplitQuantity() throws Exception {
+        try (DungeonWorld world = new DungeonWorld(
+                List.of(new DungeonWorld.Seat(1, "Giver", 0), new DungeonWorld.Seat(2, "Receiver", 1)),
+                0x8888L, Wire.Mode.GROUP, DungeonWorld.CombatMode.FLOW)) {
+            Field playersF = DungeonWorld.class.getDeclaredField("players");
+            playersF.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            Map<Integer, ?> pMap = (Map<Integer, ?>) playersF.get(world);
+            Object p1 = pMap.get(1), p2 = pMap.get(2);
+            Field heroF = p1.getClass().getDeclaredField("hero");
+            heroF.setAccessible(true);
+            Hero h1 = (Hero) heroF.get(p1), h2 = (Hero) heroF.get(p2);
+            Field floorF = p1.getClass().getDeclaredField("floor");
+            floorF.setAccessible(true);
+            Object floor = floorF.get(p1);
+            Field levelF = floor.getClass().getDeclaredField("level");
+            levelF.setAccessible(true);
+            Level level = (Level) levelF.get(floor);
+            Field depthF = floor.getClass().getDeclaredField("depth");
+            depthF.setAccessible(true);
+            Field branchF = floor.getClass().getDeclaredField("branch");
+            branchF.setAccessible(true);
+            int depth = depthF.getInt(floor), branch = branchF.getInt(floor);
+            Field authF = DungeonWorld.class.getDeclaredField("authority");
+            authF.setAccessible(true);
+            Authority auth = (Authority) authF.get(world);
+            Method mountM = DungeonWorld.class.getDeclaredMethod("mount", floor.getClass());
+            mountM.setAccessible(true);
+            Method refreshM = DungeonWorld.class.getDeclaredMethod("refreshVision", floor.getClass());
+            refreshM.setAccessible(true);
+            Method promptM = DungeonWorld.class.getDeclaredMethod("prompt", int.class);
+            promptM.setAccessible(true);
+            Method execInstantM = DungeonWorld.class.getDeclaredMethod("executeInstantAction", int.class, Wire.Action.class, long.class);
+            execInstantM.setAccessible(true);
+            Method isInstantM = DungeonWorld.class.getDeclaredMethod("isInstantAction", int.class, Wire.Action.class);
+            isInstantM.setAccessible(true);
+
+            PotionOfStrength pots = new PotionOfStrength();
+            pots.quantity(3);
+            HornOfPlenty horn = new HornOfPlenty();
+            Bomb bomb = new Bomb();
+            Shortsword equippedSword = new Shortsword();
+
+            try (Authority.Scope s1 = auth.enter();
+                 Authority.Scope s2 = (Authority.Scope) mountM.invoke(world, floor)) {
+                // Ensure heroes are adjacent.
+                if (!level.adjacent(h1.pos, h2.pos)) {
+                    for (int off : PathFinder.NEIGHBOURS8) {
+                        int c = h1.pos + off;
+                        if (level.passable[c] && Actor.findChar(c) == null) {
+                            h2.pos = c;
+                            break;
+                        }
+                    }
+                }
+                assertTrue(level.adjacent(h1.pos, h2.pos));
+                try (Authority.Scope r1 = auth.route((Authority.Member) p1)) {
+                    assertTrue(pots.collect());
+                    assertTrue(horn.collect());
+                    assertTrue(bomb.collect());
+                    h1.belongings.weapon = equippedSword;
+                    equippedSword.cursed = false;
+                }
+                refreshM.invoke(world, floor);
+            }
+
+            // 1) Offer gift -> pick 3x PotionOfStrength (unique!) -> GIFT_QUANTITY prompt -> split 1 -> receiver accepts.
+            Wire.Action offer = new Wire.Action(1, depth, branch, Wire.Command.OFFER_GIFT, 2);
+            assertTrue((boolean) isInstantM.invoke(world, 1, offer));
+            assertNull(execInstantM.invoke(world, 1, offer, System.nanoTime()));
+            Wire.Prompt itemPrompt = (Wire.Prompt) promptM.invoke(world, 1);
+            assertEquals(Wire.PromptKind.ITEM, itemPrompt.kind);
+
+            Field idsF = p1.getClass().getDeclaredField("ids");
+            idsF.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            Map<Object, Integer> p1Ids = (Map<Object, Integer>) idsF.get(p1);
+            int potsId = p1Ids.get(pots);
+            int hornId = p1Ids.get(horn);
+            int bombId = p1Ids.get(bomb);
+            int swordId = p1Ids.get(equippedSword);
+            assertTrue("Unique PotionOfStrength must be giftable", itemPrompt.itemIds.contains(potsId));
+            assertTrue("Artifact must be giftable", itemPrompt.itemIds.contains(hornId));
+            assertTrue("Bomb must be giftable", itemPrompt.itemIds.contains(bombId));
+            assertTrue("Equipped uncursed weapon must be giftable", itemPrompt.itemIds.contains(swordId));
+
+            // Select the 3x PotionOfStrength -> must open GIFT_QUANTITY prompt
+            Wire.Action pickPots = new Wire.Action(1, depth, branch, Wire.Command.PROMPT_RESPONSE, potsId, Integer.toString(itemPrompt.id));
+            assertTrue((boolean) isInstantM.invoke(world, 1, pickPots));
+            assertNull(execInstantM.invoke(world, 1, pickPots, System.nanoTime()));
+            Wire.Prompt qtyPrompt = (Wire.Prompt) promptM.invoke(world, 1);
+            assertEquals("Stack > 1 must open GIFT_QUANTITY prompt", Wire.PromptKind.GIFT_QUANTITY, qtyPrompt.kind);
+            assertEquals(potsId, qtyPrompt.sourceId);
+
+            // Choose quantity 1 out of 3 -> receiver immediately gets Accept/Decline prompt for 1 × Potion of Strength
+            Wire.Action pickOne = new Wire.Action(1, depth, branch, Wire.Command.PROMPT_RESPONSE, 1, Integer.toString(qtyPrompt.id));
+            assertTrue((boolean) isInstantM.invoke(world, 1, pickOne));
+            assertNull(execInstantM.invoke(world, 1, pickOne, System.nanoTime()));
+            Wire.Prompt recvPrompt = (Wire.Prompt) promptM.invoke(world, 2);
+            assertEquals(Wire.PromptKind.OPTIONS, recvPrompt.kind);
+            assertTrue("Recipient prompt must show offered quantity 1", recvPrompt.body.contains(" 1 × "));
+
+            // Receiver accepts (option 1 = Accept)
+            Wire.Action accept = new Wire.Action(1, depth, branch, Wire.Command.PROMPT_RESPONSE, 1, Integer.toString(recvPrompt.id));
+            assertTrue((boolean) isInstantM.invoke(world, 2, accept));
+            assertNull(execInstantM.invoke(world, 2, accept, System.nanoTime()));
+
+            assertEquals("Giver must keep 2 PotionOfStrength", 2, pots.quantity());
+            PotionOfStrength receivedPots = h2.belongings.getItem(PotionOfStrength.class);
+            assertNotNull("Receiver must receive PotionOfStrength", receivedPots);
+            assertEquals("Receiver must have exactly 1 PotionOfStrength", 1, receivedPots.quantity());
+
+            // 2) Gift equipped uncursed weapon directly (quantity == 1, skips GIFT_QUANTITY)
+            assertNull(execInstantM.invoke(world, 1, offer, System.nanoTime()));
+            itemPrompt = (Wire.Prompt) promptM.invoke(world, 1);
+            swordId = p1Ids.get(equippedSword);
+            Wire.Action pickSword = new Wire.Action(1, depth, branch, Wire.Command.PROMPT_RESPONSE, swordId, Integer.toString(itemPrompt.id));
+            assertNull(execInstantM.invoke(world, 1, pickSword, System.nanoTime()));
+            recvPrompt = (Wire.Prompt) promptM.invoke(world, 2);
+            assertEquals("Single item skips quantity prompt and sends gift directly", Wire.PromptKind.OPTIONS, recvPrompt.kind);
+            assertNull(execInstantM.invoke(world, 2,
+                    new Wire.Action(1, depth, branch, Wire.Command.PROMPT_RESPONSE, 1, Integer.toString(recvPrompt.id)), System.nanoTime()));
+            assertNull("Giver weapon slot must be cleared", h1.belongings.weapon);
+            assertTrue("Receiver backpack must contain transferred sword", h2.belongings.contains(equippedSword));
+        }
+    }
+
     private void verifyArrowGeometryAndRevivalRules() throws Exception {
         // 1) Arrow geometry: solid triangle head + equal-length rectangle shaft, seamless join, crisp external outline
         assertTrue("Shaft center must be solid fill", NativePartyMarkers.arrowSdf(-2.3f, 0f) <= -1.5f);
@@ -313,6 +591,18 @@ public final class PartyDisplayAndRulesRoomTest {
         assertTrue("Shaft tail edge at -4.6 must lie on boundary", Math.abs(NativePartyMarkers.arrowSdf(-4.6f, 0f)) < 0.01f);
         assertTrue("Head tip at +4.6 must lie on boundary", Math.abs(NativePartyMarkers.arrowSdf(4.6f, 0f)) < 0.01f);
         assertTrue("Outside canvas corner must be clear", NativePartyMarkers.arrowSdf(5.8f, 5.8f) > 1.0f);
+
+        // 1b) Dead teammate indicator arrow persists on same floor so allies can locate their tomb
+        Wire.Member deadSameFloor = new Wire.Member(2, "Fallen", 1, 0, 25, 0, 40, 0, 3, 0, 20, 10, 1, 0, 1,
+                List.of(), Wire.Decision.DOWN, 0, 0, 1, null, Wire.Activity.NONE, false);
+        Wire.Member deadOtherFloor = new Wire.Member(2, "Fallen", 2, 0, -1, 0, 40, 0, 3, 0, 20, 10, 1, 0, 1,
+                List.of(), Wire.Decision.DOWN, 0, 0, 1, null, Wire.Activity.NONE, false);
+        assertTrue("Downed teammate on same floor must remain tracked by indicator arrow",
+                NativePartyMarkers.shouldTrackMember(deadSameFloor, 1, 1, 0, 100));
+        assertFalse("Downed teammate on different floor must not be tracked",
+                NativePartyMarkers.shouldTrackMember(deadOtherFloor, 1, 1, 0, 100));
+        assertTrue("Downed teammate arrow label must show downed state",
+                NativePartyMarkers.markerLabel(deadSameFloor).contains(HudText.text("down")));
 
         // 2) Revival gives critical HP + 10t Cripple + 5t Paralysis, and reviveSprite clears stuck die animation
         try (DungeonWorld world = new DungeonWorld(

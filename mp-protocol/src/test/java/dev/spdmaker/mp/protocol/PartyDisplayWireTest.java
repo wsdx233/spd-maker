@@ -70,5 +70,12 @@ public final class PartyDisplayWireTest {
         assertEquals(4200, dm.remainingMillis);
         assertEquals(Wire.Activity.HERO, dm.activity);
         assertTrue(dm.autoActing);
+
+        // Gift quantity prompt round-trip
+        Wire.Prompt qtyPrompt = new Wire.Prompt(7, Wire.PromptKind.GIFT_QUANTITY, 42);
+        Wire.Prompt decodedQty = (Wire.Prompt) Wire.decode(Wire.encode(qtyPrompt));
+        assertEquals(7, decodedQty.id);
+        assertEquals(Wire.PromptKind.GIFT_QUANTITY, decodedQty.kind);
+        assertEquals(42, decodedQty.sourceId);
     }
 }

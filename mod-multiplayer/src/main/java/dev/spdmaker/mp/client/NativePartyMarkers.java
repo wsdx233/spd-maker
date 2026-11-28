@@ -63,13 +63,29 @@ final class NativePartyMarkers extends Group {
         int used = 0;
         for (int i = 0; i < view.members.size(); i++) {
             Wire.Member member = view.members.get(i);
-            if (member.id == client.playerId() || member.hp <= 0 || member.cell < 0 || member.cell >= level.length()) continue;
+            if (!shouldTrackMember(member, client.playerId(), view.depth, view.branch, level.length())) continue;
             if (used == markers.length) break;
             if (markers[used] == null) add(markers[used] = new Marker());
-            markers[used++].place(member, mirror.partySprite(member.id));
+            markers[used++].place(view, level, member, member.hp > 0 ? mirror.partySprite(member.id) : null);
         }
         while (used < markers.length && markers[used] != null) markers[used++].visible = false;
         super.draw();
+    }
+
+    /** Living and downed teammates on the same floor stay tracked so allies can locate tombs to revive. */
+    static boolean shouldTrackMember(Wire.Member member, int selfId, int depth, int branch, int levelLength) {
+        return member != null && member.id != selfId
+                && member.depth == depth && member.branch == branch
+                && member.cell >= 0 && member.cell < levelLength;
+    }
+
+    static boolean isDowned(Wire.Member member) {
+        return member != null && (member.hp <= 0 || member.decision == Wire.Decision.DOWN);
+    }
+
+    static String markerLabel(Wire.Member member) {
+        String displayName = RoomScene.display(member.name, 10);
+        return isDowned(member) ? displayName + " (" + text("down") + ")" : displayName + " Lv" + member.level;
     }
 
     private void bindTombs(Wire.Snapshot view) {
@@ -171,9 +187,11 @@ final class NativePartyMarkers extends Group {
         private Object arrowKey;
         private int arrowColor = -1;
         private Wire.Member last;
+        private boolean lastDead;
         private float ratio;
         private int lastEdgeTiles = -2;
         private com.shatteredpixel.shatteredpixeldungeon.messages.Languages lastLang;
+        private com.shatteredpixel.shatteredpixeldungeon.messages.Languages lastNameLang;
 
         Marker() {
             visible = false;
@@ -205,12 +223,16 @@ final class NativePartyMarkers extends Group {
             arrow.scale.set(ARROW_LOGICAL / arrow.width, ARROW_LOGICAL / arrow.height);
         }
 
-        void place(Wire.Member member, HeroSprite sprite) {
-            visible = true;
+        void place(Wire.Snapshot view, Level level, Wire.Member member, HeroSprite sprite) {
+            boolean dead = isDowned(member);
             int color = NativePartyOverlay.color(member);
-            if (last != member) {
-                if (last == null || last.level != member.level || !last.name.equals(member.name)) {
-                    name.text(RoomScene.display(member.name, 10) + " Lv" + member.level);
+            var lang = com.shatteredpixel.shatteredpixeldungeon.messages.Messages.lang();
+            if (last != member || lastDead != dead || lastNameLang != lang) {
+                if (last == null || lastDead != dead || lastNameLang != lang
+                        || last.level != member.level || !last.name.equals(member.name)) {
+                    name.text(markerLabel(member));
+                    lastDead = dead;
+                    lastNameLang = lang;
                 }
                 if (last == null || last.color != member.color) {
                     name.hardlight(color);
@@ -227,14 +249,25 @@ final class NativePartyMarkers extends Group {
                 last = member;
             }
             Camera world = Camera.main, ui = PixelScene.uiCamera;
-            int width = Dungeon.level.width();
-            float worldX = sprite != null ? sprite.x + sprite.width() / 2 : (member.cell % width + .5f) * DungeonTilemap.SIZE;
-            float worldY = sprite != null ? sprite.y : (member.cell / width + .5f) * DungeonTilemap.SIZE;
+            int width = level.width();
+            float worldX = !dead && sprite != null ? sprite.x + sprite.width() / 2 : (member.cell % width + .5f) * DungeonTilemap.SIZE;
+            float worldY = !dead && sprite != null ? sprite.y : (member.cell / width + .5f) * DungeonTilemap.SIZE;
             float x = ((worldX - world.scroll.x) * world.zoom + world.x - ui.x) / ui.zoom + ui.scroll.x;
             float y = ((worldY - world.scroll.y) * world.zoom + world.y - ui.y) / ui.zoom + ui.scroll.y;
             float left = insets.left + 14, right = ui.width - insets.right - 14;
             float top = insets.top + 26, bottom = ui.height - insets.bottom - 26;
-            boolean overhead = sprite != null && sprite.isVisible() && x >= left && x <= right && y >= top && y <= bottom;
+            boolean inBounds = x >= left && x <= right && y >= top && y <= bottom;
+            if (dead) {
+                boolean tombVisible = member.cell < view.visible.length && view.visible[member.cell] != 0
+                        && level.heroFOV != null && level.heroFOV[member.cell];
+                if (tombVisible && inBounds) {
+                    // TombMarker already displays the tombstone, avatar, and name right on screen.
+                    visible = false;
+                    return;
+                }
+            }
+            visible = true;
+            boolean overhead = !dead && sprite != null && sprite.isVisible() && inBounds;
             arrow.visible = !overhead;
             health.visible = overhead;
             if (overhead) {
@@ -266,7 +299,6 @@ final class NativePartyMarkers extends Group {
                 float outDist = (float) Math.hypot(outX, outY);
                 int edgeTiles = outDist <= 0.5f ? 0 : Math.max(1, (int) Math.ceil(outDist / DungeonTilemap.SIZE));
 
-                var lang = com.shatteredpixel.shatteredpixeldungeon.messages.Messages.lang();
                 if (edgeTiles != lastEdgeTiles || lang != lastLang) {
                     lastEdgeTiles = edgeTiles;
                     lastLang = lang;

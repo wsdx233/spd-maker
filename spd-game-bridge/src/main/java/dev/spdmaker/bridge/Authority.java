@@ -132,6 +132,7 @@ public final class Authority {
         boolean authorityEnemySeen();
         void authorityForgetEnemy(Char character);
         Char authorityEnemy();
+        boolean authorityCanAttack(Char enemy);
     }
 
     public interface Member {

@@ -68,6 +68,7 @@ final class RoomMessages {
         EXACT.put("That teammate is no longer available to receive the gift", "err_gift_teammate_unavailable");
         EXACT.put("Your backpack has no room for this gift", "err_gift_no_room");
         EXACT.put("This item could not be transferred", "err_gift_transfer_failed");
+        EXACT.put("Invalid gift quantity", "err_gift_invalid_qty");
         EXACT.put("There is no path to the tombstone", "err_tomb_no_path");
         EXACT.put("There is no free tile near that tombstone", "err_tomb_no_space");
         EXACT.put("There is no path to that teammate", "err_follow_no_path");
