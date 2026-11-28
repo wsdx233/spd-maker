@@ -38,7 +38,7 @@ import java.util.zip.Inflater;
  * DTO lists are immutable and detached from caller-owned list storage.</p>
  */
 public final class Wire {
-    public static final int VERSION = 33; // Mid-game vacant seat takeover and selection.
+    public static final int VERSION = 34; // Party display, activity sync, teammate inspection, cancel/follow/goto/swap.
     public static final int MAX_REQUIRED_MODS = 64;
     private static final int MAX_LUA_ID = 64;
     private static final Pattern LUA_ID = Pattern.compile("[a-z][a-z0-9_-]*");
@@ -84,8 +84,11 @@ public final class Wire {
     private static final int MAX_ITEM_IMAGE = 511;
     private static final int MIN_ENTITY_BYTES = 8;
     private static final int MIN_STACK_BYTES = 6;
-    private static final int MIN_MEMBER_BYTES = 15;
+    private static final int MIN_MEMBER_BYTES = 23;
     private static final int MIN_EFFECT_BYTES = 2;
+    public static final int MAX_PROFILE_EQUIPMENT = 8;
+    public static final int MAX_PROFILE_INFO = 1024;
+    public static final int MAX_EFFECT_DESC = 512;
 
     private static final int HELLO = 1;
     private static final int WELCOME = 2;
@@ -114,6 +117,9 @@ public final class Wire {
     private static final int MOD_MISMATCH = 24;
     private static final int SEAT_OFFER = 25;
     private static final int CLAIM_SEAT = 26;
+    private static final int SET_ACTIVITY = 27;
+    private static final int INSPECT_MEMBER = 28;
+    private static final int MEMBER_PROFILE = 29;
     private static final int MIN_VACANT_SEAT_BYTES = 11;
     // Type, version, identity strings, class, archetype, manifest count and entries.
     private static final int MAX_HELLO_FRAME = 1 + 5 + (2 + MAX_ID) + (1 + MAX_NAME)
@@ -158,7 +164,7 @@ public final class Wire {
         // Codes 3, 4, 5 and 9 were legacy commands; use NATIVE_CELL or ITEM_ACTION instead.
         MOVE(0), ATTACK(1), WAIT(2), DESCEND(6), SEARCH(7), ASCEND(8),
         NATIVE_CELL(10), ITEM_ACTION(11), REST(12), TALENT(13), PROMPT_RESPONSE(14), ACTIVATE_SKILL(15),
-        OFFER_GIFT(16), REVIVE(17);
+        OFFER_GIFT(16), REVIVE(17), CANCEL(18), FOLLOW(19), GOTO_CELL(20), SWAP(21);
 
         private static final Command[] CODES = values();
         private final int code;
@@ -611,6 +617,13 @@ public final class Wire {
         private static final Decision[] CODES = values();
     }
 
+    /** Visible UI or ongoing activity shown on party cards and map overlays. */
+    public enum Activity {
+        NONE, BAG, HERO, JOURNAL, INSPECT, ALCHEMY, SHOP, PROMPT, FOLLOWING, REVIVING, RESTING, PAUSED;
+
+        private static final Activity[] CODES = values();
+    }
+
     public enum IntentKind { MOVE, ATTACK, ITEM, INTERACT, SEARCH, WAIT, REST, STAIRS, SKILL }
 
     /** Per-viewer presentation only. Cell -1 omits the map marker; route cells start after the hero. */
@@ -840,18 +853,34 @@ public final class Wire {
         public final int cell;
         public final int hp;
         public final int maxHp;
+        public final int shield;
         public final int level;
+        public final int exp;
+        public final int maxExp;
+        public final int str;
         public final int heroClass;
+        public final int subClass;
         public final int armorTier;
         public final List<Effect> effects;
         public final Decision decision;
         public final int waitRounds;
+        public final int remainingMillis;
         public final int color;
         public final Intent intent;
+        public final Activity activity;
+        public final boolean autoActing;
 
         public Member(int id, String name, int depth, int branch, int cell, int hp, int maxHp,
                       int level, int heroClass, int armorTier, List<Effect> effects, Decision decision, int waitRounds,
                       int color, Intent intent) {
+            this(id, name, depth, branch, cell, hp, maxHp, 0, level, 0, Math.max(1, 5 + level * 5), 10,
+                    heroClass, 0, armorTier, effects, decision, waitRounds, 0, color, intent, Activity.NONE, false);
+        }
+
+        public Member(int id, String name, int depth, int branch, int cell, int hp, int maxHp, int shield,
+                      int level, int exp, int maxExp, int str, int heroClass, int subClass, int armorTier,
+                      List<Effect> effects, Decision decision, int waitRounds, int remainingMillis,
+                      int color, Intent intent, Activity activity, boolean autoActing) {
             this.id = id;
             this.name = name;
             this.depth = depth;
@@ -859,14 +888,137 @@ public final class Wire {
             this.cell = cell;
             this.hp = hp;
             this.maxHp = maxHp;
+            this.shield = shield;
             this.level = level;
+            this.exp = exp;
+            this.maxExp = Math.max(1, maxExp);
+            this.str = str;
             this.heroClass = heroClass;
+            this.subClass = subClass;
             this.armorTier = armorTier;
             this.effects = Snapshot.freeze(effects, false);
             this.decision = decision;
             this.waitRounds = waitRounds;
+            this.remainingMillis = remainingMillis;
             this.color = color;
             this.intent = intent;
+            this.activity = activity == null ? Activity.NONE : activity;
+            this.autoActing = autoActing;
+        }
+    }
+
+    /** Client UI activity indicator (bag, hero stats, journal, etc.) for teammate map & HUD display. */
+    public static final class SetActivity implements Packet {
+        public final Activity activity;
+
+        public SetActivity(Activity activity) {
+            this.activity = activity == null ? Activity.NONE : activity;
+        }
+    }
+
+    /** Client request to inspect a teammate's detailed stats, equipment, and backpack. */
+    public static final class InspectMember implements Packet {
+        public final int seatId;
+
+        public InspectMember(int seatId) {
+            this.seatId = seatId;
+        }
+    }
+
+    /** Read-only item preview inside {@link MemberProfile}. */
+    public static final class ProfileItem {
+        /** 0=weapon, 1=armor, 2=artifact, 3=misc, 4=ring, 5=secondWep, 6=backpack. */
+        public final int slot;
+        public final String name;
+        public final int quantity;
+        public final int image;
+        public final String contentId;
+        public final int glowColor;
+        public final float glowPeriod;
+        public final int level;
+        public final boolean levelKnown;
+        public final boolean cursed;
+        public final boolean cursedKnown;
+        public final String info;
+
+        public ProfileItem(int slot, String name, int quantity, int image, String contentId,
+                           int glowColor, float glowPeriod, int level, boolean levelKnown,
+                           boolean cursed, boolean cursedKnown, String info) {
+            this.slot = slot;
+            this.name = name;
+            this.quantity = quantity;
+            this.image = image;
+            this.contentId = contentId == null ? "" : contentId;
+            this.glowColor = glowColor & 0xFFFFFF;
+            this.glowPeriod = glowPeriod;
+            this.level = level;
+            this.levelKnown = levelKnown;
+            this.cursed = cursed;
+            this.cursedKnown = cursedKnown;
+            this.info = info == null ? "" : info;
+        }
+    }
+
+    /** Read-only buff preview with description inside {@link MemberProfile}. */
+    public static final class ProfileEffect {
+        public final int icon;
+        public final String name;
+        public final String desc;
+
+        public ProfileEffect(int icon, String name, String desc) {
+            this.icon = icon;
+            this.name = name;
+            this.desc = desc == null ? "" : desc;
+        }
+    }
+
+    /** Server response to {@link InspectMember}: read-only teammate hero attributes and backpack. */
+    public static final class MemberProfile implements Packet {
+        public final int seatId;
+        public final String name;
+        public final int heroClass;
+        public final int subClass;
+        public final int armorTier;
+        public final int level;
+        public final int exp;
+        public final int maxExp;
+        public final int hp;
+        public final int maxHp;
+        public final int shield;
+        public final int str;
+        public final int baseStr;
+        public final int gold;
+        public final int depth;
+        public final int branch;
+        public final int color;
+        public final List<ProfileItem> equipment;
+        public final List<ProfileItem> backpack;
+        public final List<ProfileEffect> effects;
+
+        public MemberProfile(int seatId, String name, int heroClass, int subClass, int armorTier,
+                             int level, int exp, int maxExp, int hp, int maxHp, int shield,
+                             int str, int baseStr, int gold, int depth, int branch, int color,
+                             List<ProfileItem> equipment, List<ProfileItem> backpack, List<ProfileEffect> effects) {
+            this.seatId = seatId;
+            this.name = name;
+            this.heroClass = heroClass;
+            this.subClass = subClass;
+            this.armorTier = armorTier;
+            this.level = level;
+            this.exp = exp;
+            this.maxExp = Math.max(1, maxExp);
+            this.hp = hp;
+            this.maxHp = maxHp;
+            this.shield = shield;
+            this.str = str;
+            this.baseStr = baseStr;
+            this.gold = gold;
+            this.depth = depth;
+            this.branch = branch;
+            this.color = color;
+            this.equipment = Snapshot.freeze(equipment, false);
+            this.backpack = Snapshot.freeze(backpack, false);
+            this.effects = Snapshot.freeze(effects, false);
         }
     }
 
@@ -1078,6 +1230,17 @@ public final class Wire {
         } else if (packet instanceof ClaimSeat) {
             w.octet(CLAIM_SEAT);
             w.uint(((ClaimSeat) packet).seatId, 1, Integer.MAX_VALUE, "claimed seat ID");
+        } else if (packet instanceof SetActivity) {
+            SetActivity p = (SetActivity) packet;
+            require(p.activity != null, "Missing activity");
+            w.octet(SET_ACTIVITY);
+            w.octet(p.activity.ordinal());
+        } else if (packet instanceof InspectMember) {
+            w.octet(INSPECT_MEMBER);
+            w.uint(((InspectMember) packet).seatId, 1, Integer.MAX_VALUE, "inspected seat ID");
+        } else if (packet instanceof MemberProfile) {
+            w.octet(MEMBER_PROFILE);
+            writeMemberProfile(w, (MemberProfile) packet);
         } else if (packet instanceof Error) {
             w.octet(ERROR);
             w.string(((Error) packet).reason, MAX_REASON, "error reason");
@@ -1099,14 +1262,19 @@ public final class Wire {
             require(action.token == null, "Unexpected action token");
             if (action.command == Command.NATIVE_CELL || action.command == Command.REST
                     || action.command == Command.ACTIVATE_SKILL || action.command == Command.OFFER_GIFT
-                    || action.command == Command.REVIVE) {
+                    || action.command == Command.REVIVE || action.command == Command.CANCEL
+                    || action.command == Command.FOLLOW || action.command == Command.GOTO_CELL
+                    || action.command == Command.SWAP) {
                 require(action.round > 0, "Invalid intent round");
             }
             if (action.command == Command.REST) require(action.target <= 1, "Invalid rest mode");
             if (action.command == Command.SEARCH) require(action.target == 0, "Invalid search target");
+            if (action.command == Command.CANCEL) require(action.target == 0, "Invalid cancel target");
             if (action.command == Command.ACTIVATE_SKILL) require(action.target > 0, "Invalid skill target");
             if (action.command == Command.OFFER_GIFT) require(action.target > 0, "Invalid recipient seat");
             if (action.command == Command.REVIVE) require(action.target > 0, "Invalid revive seat");
+            if (action.command == Command.FOLLOW) require(action.target > 0, "Invalid follow seat");
+            if (action.command == Command.SWAP) require(action.target > 0, "Invalid swap seat");
         }
     }
 
@@ -1156,6 +1324,15 @@ public final class Wire {
             }
             case CLAIM_SEAT:
                 packet = new ClaimSeat(r.uint(1, Integer.MAX_VALUE, "claimed seat ID"));
+                break;
+            case SET_ACTIVITY:
+                packet = new SetActivity(Activity.CODES[r.uint(0, Activity.CODES.length - 1, "activity")]);
+                break;
+            case INSPECT_MEMBER:
+                packet = new InspectMember(r.uint(1, Integer.MAX_VALUE, "inspected seat ID"));
+                break;
+            case MEMBER_PROFILE:
+                packet = readMemberProfile(r);
                 break;
             case PACK_START:
                 packet = new PackStart(r.string(MAX_ID, "pack ID"), r.uint(1, MAX_PACK, "pack length"),
@@ -1674,8 +1851,13 @@ public final class Wire {
         w.uint(m.cell + 1, "member cell");
         w.uint(m.hp, "member HP");
         w.uint(m.maxHp, m.hp, Integer.MAX_VALUE, "member max HP");
+        w.uint(m.shield, "member shield");
         w.uint(m.level, 0, 30, "member level");
+        w.uint(m.exp, "member exp");
+        w.uint(m.maxExp, 1, Integer.MAX_VALUE, "member max exp");
+        w.uint(m.str, "member STR");
         w.uint(m.heroClass, 0, MODDED_HERO, "member class");
+        w.uint(m.subClass, 0, 63, "member subclass");
         w.uint(m.armorTier, 0, 6, "member armor tier");
         w.uint(m.effects.size(), 0, MAX_EFFECTS, "effect count");
         for (Effect effect : m.effects) {
@@ -1685,7 +1867,10 @@ public final class Wire {
         }
         w.octet(m.decision.ordinal());
         w.uint(m.waitRounds, 0, WAIT_ME_ROUNDS, "wait rounds");
+        w.uint(m.remainingMillis, 0, WAIT_ME_MILLIS, "member remaining millis");
         w.uint(m.color, 0, MAX_PLAYERS - 1, "party color");
+        w.octet(m.activity == null ? 0 : m.activity.ordinal());
+        w.octet(m.autoActing ? 1 : 0);
         w.octet(m.intent == null ? 0 : m.intent.kind.ordinal() + 1);
         if (m.intent != null) {
             Intent intent = m.intent;
@@ -1711,8 +1896,13 @@ public final class Wire {
         int cell = r.uint(maxCell < 0 ? 0 : 1, maxCell + 1, "member cell") - 1;
         int hp = r.uint("member HP");
         int maxHp = r.uint(hp, Integer.MAX_VALUE, "member max HP");
+        int shield = r.uint("member shield");
         int level = r.uint(0, 30, "member level");
+        int exp = r.uint("member exp");
+        int maxExp = r.uint(1, Integer.MAX_VALUE, "member max exp");
+        int str = r.uint("member STR");
         int heroClass = r.uint(0, MODDED_HERO, "member class");
+        int subClass = r.uint(0, 63, "member subclass");
         int armorTier = r.uint(0, 6, "member armor tier");
         int count = r.count(MAX_EFFECTS, MIN_EFFECT_BYTES, "effect count");
         List<Effect> effects = new ArrayList<>(count);
@@ -1721,7 +1911,10 @@ public final class Wire {
         }
         Decision decision = Decision.CODES[r.uint(0, Decision.CODES.length - 1, "member decision")];
         int waitRounds = r.uint(0, WAIT_ME_ROUNDS, "wait rounds");
+        int remainingMillis = r.uint(0, WAIT_ME_MILLIS, "member remaining millis");
         int color = r.uint(0, MAX_PLAYERS - 1, "party color");
+        Activity activity = Activity.CODES[r.uint(0, Activity.CODES.length - 1, "member activity")];
+        boolean autoActing = r.bool();
         int kind = r.uint(0, IntentKind.values().length, "intent kind");
         Intent intent = null;
         if (kind != 0) {
@@ -1739,8 +1932,106 @@ public final class Wire {
             }
             intent = new Intent(IntentKind.values()[kind - 1], destination, detail, turns, route);
         }
-        return new Member(id, name, memberDepth, memberBranch, cell, hp, maxHp, level, heroClass,
-                armorTier, effects, decision, waitRounds, color, intent);
+        return new Member(id, name, memberDepth, memberBranch, cell, hp, maxHp, shield, level, exp, maxExp, str,
+                heroClass, subClass, armorTier, effects, decision, waitRounds, remainingMillis, color, intent, activity, autoActing);
+    }
+
+    private static void writeMemberProfile(Writer w, MemberProfile p) throws IOException {
+        require(p != null && p.equipment != null && p.backpack != null && p.effects != null, "Missing member profile");
+        w.uint(p.seatId, 1, Integer.MAX_VALUE, "profile seat ID");
+        w.string(p.name, MAX_NAME, "profile name");
+        w.uint(p.heroClass, 0, MODDED_HERO, "profile class");
+        w.uint(p.subClass, 0, 63, "profile subclass");
+        w.uint(p.armorTier, 0, 6, "profile armor tier");
+        w.uint(p.level, 0, 30, "profile level");
+        w.uint(p.exp, "profile exp");
+        w.uint(p.maxExp, 1, Integer.MAX_VALUE, "profile max exp");
+        w.uint(p.hp, "profile HP");
+        w.uint(p.maxHp, p.hp, Integer.MAX_VALUE, "profile max HP");
+        w.uint(p.shield, "profile shield");
+        w.uint(p.str, "profile STR");
+        w.uint(p.baseStr, "profile base STR");
+        w.uint(p.gold, "profile gold");
+        w.uint(p.depth, 1, Integer.MAX_VALUE, "profile depth");
+        w.uint(p.branch, "profile branch");
+        w.uint(p.color, 0, MAX_PLAYERS - 1, "profile color");
+        w.uint(p.equipment.size(), 0, MAX_PROFILE_EQUIPMENT, "profile equipment count");
+        for (ProfileItem item : p.equipment) writeProfileItem(w, item);
+        w.uint(p.backpack.size(), 0, MAX_INVENTORY, "profile backpack count");
+        for (ProfileItem item : p.backpack) writeProfileItem(w, item);
+        w.uint(p.effects.size(), 0, MAX_EFFECTS, "profile effect count");
+        for (ProfileEffect effect : p.effects) {
+            require(effect != null, "Missing profile effect");
+            w.uint(effect.icon, 0, MAX_EFFECT_ICON, "profile effect icon");
+            w.string(effect.name, MAX_NAME, "profile effect name");
+            w.string(effect.desc, MAX_EFFECT_DESC, "profile effect desc");
+        }
+    }
+
+    private static MemberProfile readMemberProfile(Reader r) throws IOException {
+        int seatId = r.uint(1, Integer.MAX_VALUE, "profile seat ID");
+        String name = r.string(MAX_NAME, "profile name");
+        int heroClass = r.uint(0, MODDED_HERO, "profile class");
+        int subClass = r.uint(0, 63, "profile subclass");
+        int armorTier = r.uint(0, 6, "profile armor tier");
+        int level = r.uint(0, 30, "profile level");
+        int exp = r.uint("profile exp");
+        int maxExp = r.uint(1, Integer.MAX_VALUE, "profile max exp");
+        int hp = r.uint("profile HP");
+        int maxHp = r.uint(hp, Integer.MAX_VALUE, "profile max HP");
+        int shield = r.uint("profile shield");
+        int str = r.uint("profile STR");
+        int baseStr = r.uint("profile base STR");
+        int gold = r.uint("profile gold");
+        int depth = r.uint(1, Integer.MAX_VALUE, "profile depth");
+        int branch = r.uint("profile branch");
+        int color = r.uint(0, MAX_PLAYERS - 1, "profile color");
+        int eqCount = r.count(MAX_PROFILE_EQUIPMENT, 8, "profile equipment count");
+        List<ProfileItem> equipment = new ArrayList<>(eqCount);
+        for (int i = 0; i < eqCount; i++) equipment.add(readProfileItem(r));
+        int bagCount = r.count(MAX_INVENTORY, 8, "profile backpack count");
+        List<ProfileItem> backpack = new ArrayList<>(bagCount);
+        for (int i = 0; i < bagCount; i++) backpack.add(readProfileItem(r));
+        int effCount = r.count(MAX_EFFECTS, 3, "profile effect count");
+        List<ProfileEffect> effects = new ArrayList<>(effCount);
+        for (int i = 0; i < effCount; i++) {
+            effects.add(new ProfileEffect(r.uint(0, MAX_EFFECT_ICON, "profile effect icon"),
+                    r.string(MAX_NAME, "profile effect name"), r.string(MAX_EFFECT_DESC, "profile effect desc")));
+        }
+        return new MemberProfile(seatId, name, heroClass, subClass, armorTier, level, exp, maxExp,
+                hp, maxHp, shield, str, baseStr, gold, depth, branch, color, equipment, backpack, effects);
+    }
+
+    private static void writeProfileItem(Writer w, ProfileItem item) throws IOException {
+        require(item != null, "Missing profile item");
+        w.uint(item.slot, 0, 6, "profile item slot");
+        w.string(item.name, MAX_NAME, "profile item name");
+        w.uint(item.quantity, 1, Integer.MAX_VALUE, "profile item quantity");
+        w.uint(item.image, 0, MAX_ITEM_IMAGE, "profile item image");
+        w.string(item.contentId, MAX_CONTENT_ID, "profile item content ID");
+        w.uint(item.glowColor, 0, 0xFFFFFF, "profile item glow color");
+        int periodCs = Float.isFinite(item.glowPeriod) && item.glowPeriod > 0
+                ? Math.min(1000, Math.round(item.glowPeriod * 100f)) : 0;
+        w.uint(periodCs, 0, 1000, "profile item glow period");
+        w.uint(Math.max(0, Math.min(1024, item.level + 64)), 0, 1024, "profile item level");
+        int flags = (item.levelKnown ? 1 : 0) | (item.cursed ? 2 : 0) | (item.cursedKnown ? 4 : 0);
+        w.octet(flags);
+        w.string(item.info, MAX_PROFILE_INFO, "profile item info");
+    }
+
+    private static ProfileItem readProfileItem(Reader r) throws IOException {
+        int slot = r.uint(0, 6, "profile item slot");
+        String name = r.string(MAX_NAME, "profile item name");
+        int quantity = r.uint(1, Integer.MAX_VALUE, "profile item quantity");
+        int image = r.uint(0, MAX_ITEM_IMAGE, "profile item image");
+        String contentId = r.string(MAX_CONTENT_ID, "profile item content ID");
+        int glowColor = r.uint(0, 0xFFFFFF, "profile item glow color");
+        float glowPeriod = r.uint(0, 1000, "profile item glow period") / 100f;
+        int level = r.uint(0, 1024, "profile item level") - 64;
+        int flags = r.uint(0, 7, "profile item flags");
+        String info = r.string(MAX_PROFILE_INFO, "profile item info");
+        return new ProfileItem(slot, name, quantity, image, contentId, glowColor, glowPeriod,
+                level, (flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0, info);
     }
 
     private static int memberCellLimit(int memberDepth, int memberBranch, int depth, int branch, int tiles) {

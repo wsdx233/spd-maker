@@ -74,6 +74,8 @@ public final class RoomClient implements AutoCloseable {
     private int quickslotInFlight;
     private Wire.ModMismatch modMismatch;
     private List<Wire.VacantSeat> seatOffer;
+    private Wire.MemberProfile inspectedProfile;
+    private long inspectedProfileSequence;
     private boolean welcomed;
     private boolean ready;
     private boolean joined;
@@ -152,6 +154,13 @@ public final class RoomClient implements AutoCloseable {
         long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - snapshotReceived);
         return (int) Math.max(0, snapshot.remainingMillis - elapsed);
     }
+    public int memberRemainingMillis(Wire.Member member) {
+        if (!joined || snapshot == null || member == null || member.remainingMillis <= 0) return 0;
+        long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - snapshotReceived);
+        return (int) Math.max(0, member.remainingMillis - elapsed);
+    }
+    Wire.MemberProfile inspectedProfile() { return inspectedProfile; }
+    long inspectedProfileSequence() { return inspectedProfileSequence; }
     public int playerId() { return playerId; }
     public boolean joined() { return joined; }
     public String status() { return status; }
@@ -337,6 +346,9 @@ public final class RoomClient implements AutoCloseable {
                         break;
                     }
                 }
+            } else if (packet instanceof Wire.MemberProfile && joined) {
+                inspectedProfile = (Wire.MemberProfile) packet;
+                inspectedProfileSequence++;
             } else throw new IOException("Invalid server packet");
         }
     }
@@ -416,6 +428,22 @@ public final class RoomClient implements AutoCloseable {
     public void rest(boolean untilHealthy) { action(Wire.Command.REST, untilHealthy ? 1 : 0); }
 
     public void search() { action(Wire.Command.SEARCH, 0); }
+
+    public void cancel() { action(Wire.Command.CANCEL, 0); }
+
+    public void follow(int seatId) { action(Wire.Command.FOLLOW, seatId); }
+
+    public void gotoCell(int cell) { action(Wire.Command.GOTO_CELL, cell); }
+
+    public void swap(int seatId) { action(Wire.Command.SWAP, seatId); }
+
+    void setActivity(Wire.Activity activity) {
+        if (joined && playing()) submit(new Wire.SetActivity(activity));
+    }
+
+    void inspectMember(int seatId) {
+        if (joined && playing() && seatId > 0) submit(new Wire.InspectMember(seatId));
+    }
 
     void activateSkill(int buffId) { action(Wire.Command.ACTIVATE_SKILL, buffId); }
 

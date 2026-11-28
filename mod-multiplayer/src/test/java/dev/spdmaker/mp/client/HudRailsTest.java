@@ -21,10 +21,10 @@ public final class HudRailsTest {
         equals(61, room.bottom);
         RectF wait = lane(box(0, room.top + 24, 320, 180), nativeHud, 296, 24, 24);
         equals(0, wait.height()); // Not enough clearance: Wait Me remains available in the menu.
-        RectF roster = lane(safe, nativeHud, 2, 94, 14);
+        RectF roster = lane(safe, nativeHud, 2, HudRails.ROSTER_WIDTH, 14);
         point(roster, 2, 2);
-        equals(2, HudRails.rows(roster.height(), 3)); // The log leaves 86 px; three full rows need 88.
-        equals(3, HudRails.rows(lane(safe, List.of(menu, status, toolbar, attack, action), 2, 94, 14).height(), 3));
+        equals(2, HudRails.rows(roster.height(), 3)); // The log leaves 86 px; two 32px rows need 80, three need 112.
+        equals(2, HudRails.rows(lane(safe, List.of(menu, status, toolbar, attack, action), 2, HudRails.ROSTER_WIDTH, 14).height(), 3));
     }
 
     @Test public void portrait() {

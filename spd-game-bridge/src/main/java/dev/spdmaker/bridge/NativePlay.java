@@ -78,6 +78,7 @@ public final class NativePlay {
         void bindQuickslot(int slot, Item item);
         void rest(boolean full);
         void search();
+        default boolean cancel() { return false; }
         void talent(String name);
         void activateSkill(int buffId);
         SmartTexture weaponTexture(String id);
@@ -201,6 +202,7 @@ public final class NativePlay {
         void updateFogCells(BitSet cells);
         void addPartyMapOverlay(com.watabou.noosa.Group overlay);
         int partyHudBounds(List<com.watabou.utils.RectF> occupied);
+        com.shatteredpixel.shatteredpixeldungeon.ui.Window topWindow();
     }
 
     public interface TileCells { void roomUpdateTileCells(BitSet cells); }

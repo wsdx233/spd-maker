@@ -12,6 +12,7 @@ public final class RoomStepTweener extends PosTweener {
     private static float cameraDelta = -1f;
     private static boolean blendGuestLanding;
     private boolean blendedLanding;
+    private float completedOverrun;
 
     public static void beginFrame() {
         cameraDelta = -1f;
@@ -27,6 +28,21 @@ public final class RoomStepTweener extends PosTweener {
 
     public RoomStepTweener(Visual sprite, PointF to, float interval) {
         super(sprite, to, interval);
+    }
+
+    public float remaining() {
+        return elapsed < 0f ? 0f : Math.max(0f, interval - elapsed);
+    }
+
+    public float overrun() {
+        return completedOverrun;
+    }
+
+    public void seedElapsed(float carry) {
+        if (elapsed == 0f && carry > 0f && interval > 0f) {
+            elapsed = Math.min(carry, interval * 0.25f);
+            updateValues(elapsed / interval);
+        }
     }
 
     @Override protected void updateValues(float progress) {
@@ -51,6 +67,7 @@ public final class RoomStepTweener extends PosTweener {
         }
         if (localHero) cameraDelta = Math.max(0f, Math.min(remaining, delta));
         if (remaining <= delta + 0.00001f) {
+            completedOverrun = Math.max(0f, delta - remaining);
             elapsed = interval;
             updateValues(1f);
             onComplete();

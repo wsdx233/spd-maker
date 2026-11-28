@@ -15,8 +15,13 @@ import com.shatteredpixel.shatteredpixeldungeon.scenes.TitleScene;
 import com.shatteredpixel.shatteredpixeldungeon.sprites.HeroSprite;
 import com.shatteredpixel.shatteredpixeldungeon.ui.Icons;
 import com.shatteredpixel.shatteredpixeldungeon.Chrome;
+import com.shatteredpixel.shatteredpixeldungeon.ui.RenderedTextBlock;
+import com.shatteredpixel.shatteredpixeldungeon.ui.ScrollPane;
 import com.shatteredpixel.shatteredpixeldungeon.ui.StyledButton;
+import com.shatteredpixel.shatteredpixeldungeon.ui.Window;
+import com.watabou.noosa.ui.Component;
 import dev.spdmaker.mp.protocol.RoomAddress;
+import dev.spdmaker.mp.server.MultiplayerSave;
 import static dev.spdmaker.mp.client.HudText.text;
 import com.shatteredpixel.shatteredpixeldungeon.utils.GLog;
 import com.shatteredpixel.shatteredpixeldungeon.windows.WndGame;
@@ -47,10 +52,19 @@ import java.util.function.IntFunction;
 
 /** The room controller never creates a replacement scene or gameplay HUD. */
 final class NativeRoom implements NativePlay.Controller {
+    interface HostControls {
+        boolean canSave();
+        String activeSaveId();
+        String activeSaveName();
+        String defaultSaveName();
+        String saveGame(String saveId, String saveName);
+    }
+
     private final NativeMirror objects = new NativeMirror();
     private final NativeEffects effects = new NativeEffects();
     private final RoomClient client;
     private final IntConsumer tick;
+    private final HostControls host;
     private final NativePromptView prompts;
     // Item IDs and asset paths may refer to the same validated PNG array.
     private final Map<byte[], SmartTexture> roomTextures = new IdentityHashMap<>();
@@ -70,15 +84,37 @@ final class NativeRoom implements NativePlay.Controller {
     private AlchemyScene alchemyScene;
     private long loggedSequence;
     private NativePartyOverlay.MapMarks mapMarks;
+    private NativeRoomHud roomHud;
+    private Wire.Activity sentActivity = Wire.Activity.NONE;
+    private boolean locallyCancelled;
     boolean rosterCollapsed;
     private boolean selectingMark;
     private boolean leaving;
     private long floorChangeSeen;
 
     NativeRoom(RoomClient client, IntConsumer tick) {
+        this(client, tick, null);
+    }
+
+    NativeRoom(RoomClient client, IntConsumer tick, HostControls host) {
         this.client = client;
         this.tick = tick;
+        this.host = host;
         prompts = new NativePromptView(client, objects);
+        effects.setCardListener(new NativeEffects.CardEventListener() {
+            @Override public void onAllyPickup(int actorId, Event event) {
+                int seat = objects.allySeat(actorId);
+                if (seat > 0 && roomHud != null) roomHud.onAllyPickup(seat, event);
+            }
+            @Override public void onAllyAttack(int actorId, Event event) {
+                int seat = objects.allySeat(actorId);
+                if (seat > 0 && roomHud != null) roomHud.onAllyAttack(seat, event);
+            }
+            @Override public void onAllyDamage(int actorId, int amount) {
+                int seat = objects.allySeat(actorId);
+                if (seat > 0 && roomHud != null) roomHud.onAllyDamage(seat, amount);
+            }
+        });
     }
 
     void enter(MirrorState initial) { switchFloor(initial, true); }
@@ -194,6 +230,7 @@ final class NativeRoom implements NativePlay.Controller {
         try {
             objects.update(applied, (NativePlay.SceneAccess) scene);
             effects.syncVaultLocks(objects.vaultLocks());
+            GameScene.updateKeyDisplay();
         } catch (IOException | RuntimeException e) { roomError(e); return; }
         // Vanilla ordinarily installs the default listener when its Actor thread makes the hero ready.
         GameScene.ready();
@@ -203,7 +240,7 @@ final class NativeRoom implements NativePlay.Controller {
         mapMarks = new NativePartyOverlay.MapMarks(client, this, objects);
         access.addPartyMapOverlay(mapMarks);
         scene.add(new NativePartyMarkers(objects, client, insets));
-        scene.add(new NativeRoomHud(this, client, scene));
+        scene.add(roomHud = new NativeRoomHud(this, client, scene));
     }
 
     boolean showsPartyMap() {
@@ -259,7 +296,7 @@ final class NativeRoom implements NativePlay.Controller {
             dispatchBuffered();
             if (waitingForGuestStride()) RoomStepTweener.blendGuestLanding();
         }
-        syncHud();
+        syncHud(access);
     }
 
     private void dispatchBuffered() {
@@ -274,7 +311,7 @@ final class NativeRoom implements NativePlay.Controller {
     }
 
     private boolean waitingForGuestStride() {
-        if (bufferedInput != null || client.prompt() != null || !effects.heroWalking()) return false;
+        if (locallyCancelled || bufferedInput != null || client.prompt() != null || !effects.heroWalking()) return false;
         MirrorState current = presenting != null ? presenting.state : applied;
         if (current == null || current != client.mirror()) return false;
         if (presenting != null && !effects.loneWalk()) return false;
@@ -301,8 +338,17 @@ final class NativeRoom implements NativePlay.Controller {
 
     private int hostPresentedRevision() {
         // A buffered click gets first refusal when the previous stride lands.
-        return bufferedInput == null && presenting == null && applied != null && applied == client.mirror()
-                && !effects.heroMoving() && !Game.switchingScene() ? applied.revision : 0;
+        if (locallyCancelled || bufferedInput != null || applied == null || Game.switchingScene()) return 0;
+        if (presenting == null && applied == client.mirror() && !effects.heroMoving()) {
+            return applied.revision;
+        }
+        // Pipeline at most one automatic walk step during the final ~45ms of the current stride
+        // so the next tile's mirror is already queued on the exact frame this stride lands.
+        if (presenting != null && presenting.state == client.mirror()
+                && effects.loneWalk() && effects.heroMoveRemaining() <= 0.045f) {
+            return presenting.state.revision;
+        }
+        return 0;
     }
 
     /** Drain already-ready visuals until a scene switch or the next native animation barrier. */
@@ -350,7 +396,9 @@ final class NativeRoom implements NativePlay.Controller {
                     int backlog = client.visualBacklog();
                     float rate = 1f + Math.min(.5f, .08f * Math.max(0, backlog - 2));
                     effects.replay(presenting, access, rate);
-                    if (guestCommitted || !effects.canCommit(presenting)) break;
+                    boolean allowHeroRetain = presenting.state != latest
+                            && effects.hasIndependentMotion(latest, presenting.state.revision, objects.heroId());
+                    if (guestCommitted || !effects.canCommit(presenting, allowHeroRetain)) break;
                     commitPresented(access);
                     if (applied == latest) break;
                     next = client.nextVisualMirror(applied);
@@ -373,23 +421,26 @@ final class NativeRoom implements NativePlay.Controller {
         NativePlay.refreshTargeting();
     }
 
-    private void syncHud() {
+    private void syncHud(NativePlay.SceneAccess access) {
         long start = FrameTrace.begin();
         try {
-            syncHudContents();
+            syncHudContents(access);
         } finally {
             FrameTrace.end(FrameTrace.Phase.ROOM_HUD, start);
         }
     }
 
-    private void syncHudContents() {
+    private void syncHudContents(NativePlay.SceneAccess access) {
         boolean mirrorCurrent = applied == client.mirror() && presenting == null && !effects.heroMoving()
                 && !client.presentationPending();
+        Wire.Member self = client.member();
+        if (locallyCancelled && (self == null || !self.autoActing)) locallyCancelled = false;
         syncInputReady();
         if (appliedDefeat) {
             syncDefeatWindow();
             return;
         }
+        syncActivity(detectActivity(access));
         Wire.Prompt current = client.prompt();
         if (selectingMark && (!Dungeon.hero.ready || current != null)) GameScene.cancelCellSelector();
         if (mirrorCurrent && client.joined() && current != null && current.kind.alchemy() && !Game.switchingScene()) {
@@ -453,6 +504,51 @@ final class NativeRoom implements NativePlay.Controller {
             prompts.recreateAlchemy();
         }
         prompts.syncAlchemy(scene);
+        syncActivity(Wire.Activity.ALCHEMY);
+    }
+
+    private static Wire.Activity detectActivity(NativePlay.SceneAccess access) {
+        if (access == null) return Wire.Activity.NONE;
+        Window top = access.topWindow();
+        if (top == null) return Wire.Activity.NONE;
+        if (top instanceof com.shatteredpixel.shatteredpixeldungeon.windows.WndBag) return Wire.Activity.BAG;
+        if (top instanceof com.shatteredpixel.shatteredpixeldungeon.windows.WndHero) return Wire.Activity.HERO;
+        if (top instanceof com.shatteredpixel.shatteredpixeldungeon.windows.WndJournal) return Wire.Activity.JOURNAL;
+        if (top instanceof WndPartyMember
+                || top instanceof com.shatteredpixel.shatteredpixeldungeon.windows.WndInfoItem
+                || top instanceof com.shatteredpixel.shatteredpixeldungeon.windows.WndInfoMob
+                || top instanceof com.shatteredpixel.shatteredpixeldungeon.windows.WndInfoCell) {
+            return Wire.Activity.INSPECT;
+        }
+        if (top instanceof WndGame || top instanceof WndRoomQuickMenu
+                || top instanceof com.shatteredpixel.shatteredpixeldungeon.windows.WndSettings) {
+            return Wire.Activity.PAUSED;
+        }
+        return Wire.Activity.NONE;
+    }
+
+    private void syncActivity(Wire.Activity next) {
+        if (next == sentActivity) return;
+        sentActivity = next;
+        client.setActivity(next);
+    }
+
+    private boolean hasLongAction() {
+        if (locallyCancelled || !client.joined() || !client.playing()) return false;
+        Wire.Member self = client.member();
+        if (self != null && self.autoActing) return true;
+        if (Dungeon.hero != null && Dungeon.hero.resting) return true;
+        return self != null && self.intent != null && self.intent.kind == Wire.IntentKind.MOVE
+                && self.intent.route.size() > 1;
+    }
+
+    @Override public boolean cancel() {
+        if (!hasLongAction()) return false;
+        locallyCancelled = true;
+        bufferedInput = null;
+        if (Dungeon.hero != null) Dungeon.hero.resting = false;
+        client.cancel();
+        return true;
     }
 
     @Override public void alchemyAction(int target) { prompts.alchemyAction(target); }
@@ -461,6 +557,12 @@ final class NativeRoom implements NativePlay.Controller {
     @Override public void cell(int cell) {
         FrameTrace.add(FrameTrace.Value.CELL_REQUESTS, 1);
         if (!client.joined() || !client.playing() || client.prompt() != null) return;
+        // Tapping the map while a long walk / follow / rest / revive is active cancels it just like solo SPD.
+        if (hasLongAction()) {
+            cancel();
+            return;
+        }
+        locallyCancelled = false;
         Wire.Snapshot view = client.snapshot();
         if (view == null || view.depth != Dungeon.depth || view.branch != Dungeon.branch
                 || cell < 0 || cell >= view.tiles.length) return;
@@ -477,12 +579,56 @@ final class NativeRoom implements NativePlay.Controller {
             });
             return;
         }
+        Wire.Member clickedTeammate = teammateAt(view, cell);
+        if (clickedTeammate != null) {
+            if (Dungeon.level != null && Dungeon.hero != null && Dungeon.level.adjacent(Dungeon.hero.pos, cell)) {
+                int seatId = clickedTeammate.id;
+                buffer(() -> client.swap(seatId));
+            } else {
+                openTeammateMoveOptions(clickedTeammate, cell);
+            }
+            return;
+        }
         buffer(() -> {
             Wire.Snapshot latest = client.snapshot();
             if (latest.depth == view.depth && latest.branch == view.branch && cell < latest.tiles.length
                     && (Byte.toUnsignedInt(latest.tiles[cell]) != 255 || latest.visible[cell] != 0)) {
                 NativePlay.rememberTarget(com.shatteredpixel.shatteredpixeldungeon.actors.Actor.findChar(cell));
                 client.nativeCell(cell);
+            }
+        });
+    }
+
+    private Wire.Member teammateAt(Wire.Snapshot view, int cell) {
+        if (cell < 0 || cell >= view.visible.length || view.visible[cell] == 0) return null;
+        for (Wire.Member member : view.members) {
+            if (member.id != client.playerId() && member.hp > 0
+                    && member.decision != Wire.Decision.DOWN && member.decision != Wire.Decision.OFFLINE
+                    && member.depth == view.depth && member.branch == view.branch && member.cell == cell) {
+                return member;
+            }
+        }
+        return null;
+    }
+
+    private void openTeammateMoveOptions(Wire.Member teammate, int targetCell) {
+        int seatId = teammate.id;
+        String displayName = RoomScene.display(teammate.name, 22);
+        GameScene.show(new WndOptions(
+                HeroSprite.avatar(NativePartyOverlay.heroClass(teammate), teammate.armorTier),
+                text("teammate_click_title", displayName),
+                text("teammate_click_body"),
+                text("teammate_follow"),
+                text("teammate_goto"),
+                text("cancel")) {
+            @Override protected void onSelect(int index) {
+                if (index == 0) {
+                    locallyCancelled = false;
+                    buffer(() -> client.follow(seatId));
+                } else if (index == 1) {
+                    locallyCancelled = false;
+                    buffer(() -> client.gotoCell(targetCell));
+                }
             }
         });
     }
@@ -568,6 +714,27 @@ final class NativeRoom implements NativePlay.Controller {
         if (member != null) GameScene.show(new WndPartyMember(this, member));
     }
 
+    RoomClient client() { return client; }
+    Wire.Member selfMember() { return client.member(); }
+    Wire.Member memberById(int id) { return member(id); }
+    void inspectMember(int id) { client.inspectMember(id); }
+    Wire.MemberProfile inspectedProfile() { return client.inspectedProfile(); }
+    long inspectedProfileSequence() { return client.inspectedProfileSequence(); }
+
+    boolean canFollowMember(int id) {
+        Wire.Member m = member(id);
+        return m != null && id != client.playerId() && client.deciding() && client.prompt() == null
+                && m.decision != Wire.Decision.DOWN && m.decision != Wire.Decision.OFFLINE && m.hp > 0
+                && Dungeon.hero != null && m.depth == Dungeon.depth && m.branch == Dungeon.branch && m.cell >= 0;
+    }
+
+    void followMember(int id) {
+        if (canFollowMember(id)) {
+            locallyCancelled = false;
+            buffer(() -> client.follow(id));
+        }
+    }
+
     private Wire.Member member(int id) {
         Wire.Snapshot view = client.snapshot();
         if (view != null) for (Wire.Member member : view.members) if (member.id == id) return member;
@@ -644,6 +811,124 @@ final class NativeRoom implements NativePlay.Controller {
     }
 
     void openQuickMenu() { GameScene.show(new WndRoomQuickMenu(this)); }
+
+    boolean canSave() {
+        return host != null && host.canSave() && client.joined() && client.playing() && !client.defeated();
+    }
+
+    void openSaveMenu() {
+        if (!canSave()) return;
+        GameScene.show(new WndSaveSlots());
+    }
+
+    private void saveToSlot(String saveId, String saveName) {
+        if (!canSave()) return;
+        String error = host.saveGame(saveId, saveName);
+        if (error != null) GLog.w("%s", RoomMessages.notice(error));
+        else GLog.p("%s", text("save_done", RoomScene.display(host.activeSaveName(), 28)));
+    }
+
+    private final class WndSaveSlots extends Window {
+        WndSaveSlots() {
+            int w = Math.min(168, PixelScene.uiCamera.width - 20);
+            RenderedTextBlock title = PixelScene.renderTextBlock(text("save_title"), 9);
+            title.hardlight(TITLE_COLOR);
+            title.setPos(0, 0);
+            add(title);
+            float y = title.bottom() + 4;
+
+            String currentId = host.activeSaveId();
+            String currentName = host.activeSaveName();
+            if (currentId != null && currentName != null && !currentName.isEmpty()) {
+                StyledButton quick = new StyledButton(Chrome.Type.GREY_BUTTON_TR,
+                        text("save_quick", RoomScene.display(currentName, 20)), 7) {
+                    @Override protected void onClick() {
+                        hide();
+                        saveToSlot(currentId, currentName);
+                    }
+                };
+                quick.icon(Icons.DATA.get());
+                quick.textColor(TITLE_COLOR);
+                quick.setRect(0, y, w, 20);
+                add(quick);
+                y += 22;
+            }
+
+            StyledButton createNew = new StyledButton(Chrome.Type.GREY_BUTTON_TR, text("save_new"), 7) {
+                @Override protected void onClick() {
+                    hide();
+                    GameScene.show(new WndTextInput(HudText.text("save_new_title"),
+                            HudText.text("save_name_hint"),
+                            host.defaultSaveName(), 40, false,
+                            HudText.text("save_confirm"), HudText.text("cancel")) {
+                        @Override public void onSelect(boolean positive, String value) {
+                            if (positive) saveToSlot(null, value);
+                        }
+                    });
+                }
+            };
+            createNew.icon(Icons.PLUS.get());
+            createNew.setRect(0, y, w, 20);
+            add(createNew);
+            y += 24;
+
+            List<MultiplayerSave.Summary> existing = MultiplayerSave.list();
+            if (!existing.isEmpty()) {
+                RenderedTextBlock existingLabel = PixelScene.renderTextBlock(text("save_existing", existing.size()), 6);
+                existingLabel.hardlight(0xCCCCCC);
+                existingLabel.setPos(0, y);
+                add(existingLabel);
+                y = existingLabel.bottom() + 3;
+
+                Component list = new Component();
+                float ry = 0;
+                int rowH = 24;
+                for (MultiplayerSave.Summary entry : existing) {
+                    String caption = RoomScene.display(entry.name, 22) + "\n"
+                            + text("save_row_info", entry.maxDepth, entry.seats.size(), RoomScene.formatSaveTime(entry.savedAt));
+                    StyledButton row = new StyledButton(Chrome.Type.GREY_BUTTON_TR, caption, 6) {
+                        @Override protected void onClick() {
+                            hide();
+                            GameScene.show(new WndOptions(RoomScene.display(entry.name, 26),
+                                    HudText.text("save_slot_action", entry.maxDepth, entry.seats.size()),
+                                    HudText.text("save_overwrite"),
+                                    HudText.text("save_delete"),
+                                    HudText.text("cancel")) {
+                                @Override protected void onSelect(int index) {
+                                    if (index == 0) {
+                                        saveToSlot(entry.id, entry.name);
+                                    } else if (index == 1) {
+                                        MultiplayerSave.delete(entry.id);
+                                        GLog.i("%s", HudText.text("save_deleted", RoomScene.display(entry.name, 24)));
+                                        if (canSave()) openSaveMenu();
+                                    }
+                                }
+                            });
+                        }
+                    };
+                    row.multiline = true;
+                    row.icon(Icons.DATA.get());
+                    row.setRect(0, ry, w, rowH);
+                    list.add(row);
+                    ry += rowH + 2;
+                }
+                int total = (int) Math.ceil(ry - 2);
+                int maxH = Math.max(rowH, PixelScene.uiCamera.height - (int) y - 34);
+                if (total > maxH) {
+                    list.setSize(w, total);
+                    ScrollPane scroll = new ScrollPane(list);
+                    add(scroll);
+                    scroll.setRect(0, y, w, maxH);
+                    y += maxH;
+                } else {
+                    list.setPos(0, y);
+                    add(list);
+                    y += total;
+                }
+            }
+            resize(w, (int) Math.ceil(y));
+        }
+    }
 
     void openParty() {
         Wire.Snapshot view = client.snapshot();

@@ -12,6 +12,7 @@ final class RoomMessages {
         // Fixed room notices
         EXACT.put("Goo has been defeated!", "notice_goo_defeated");
         EXACT.put("The party has fallen.", "notice_party_fallen");
+        EXACT.put("The host saved the expedition.", "notice_host_saved");
 
         // RoomServer / DungeonWorld / Bridge validation and presentation errors
         EXACT.put("Only the room leader can start", "err_leader_start");
@@ -139,6 +140,8 @@ final class RoomMessages {
         EXACT.put("That jump is no longer available", "err_jump_unavailable");
         EXACT.put("That hero is no longer available", "err_seat_unavailable");
         EXACT.put("The expedition has ended; join the lobby again", "err_expedition_ended");
+        EXACT.put("No active expedition to save", "err_no_active_save");
+        EXACT.put("Required Lua mods do not match this save", "err_save_mod_mismatch");
     }
 
     private RoomMessages() { }

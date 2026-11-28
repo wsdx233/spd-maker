@@ -50,6 +50,18 @@ final class NativeRoomHud extends Group {
         layoutHud();
     }
 
+    void onAllyPickup(int seatId, dev.spdmaker.bridge.RoomEffects.Event event) {
+        if (roster != null) roster.triggerPickup(seatId, event);
+    }
+
+    void onAllyAttack(int seatId, dev.spdmaker.bridge.RoomEffects.Event event) {
+        if (roster != null) roster.triggerAttack(seatId, event);
+    }
+
+    void onAllyDamage(int seatId, int amount) {
+        if (roster != null) roster.triggerDamage(seatId, amount);
+    }
+
     private static boolean sameRect(RectF a, RectF b) {
         return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
     }

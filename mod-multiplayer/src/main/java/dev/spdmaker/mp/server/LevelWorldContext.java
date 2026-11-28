@@ -20,7 +20,7 @@ final class LevelWorldContext {
     final int depth;
     final int branch;
     // Rendering variance must stay stable across seats and revisits without exposing the generation RNG.
-    final long cosmeticSeed = ThreadLocalRandom.current().nextLong();
+    final long cosmeticSeed;
     final List<DungeonWorld.Player> members = new ArrayList<>();
     final Authority.Floor roster = new Authority.Floor(members);
     final Authority.ActorState actors;
@@ -39,10 +39,26 @@ final class LevelWorldContext {
     private float mobsToChampion = 1;
 
     LevelWorldContext(int depth, int branch, long seed) {
+        this(depth, branch, seed, ThreadLocalRandom.current().nextLong());
+    }
+
+    LevelWorldContext(int depth, int branch, long seed, long cosmeticSeed) {
         this.depth = depth;
         this.branch = branch;
+        this.cosmeticSeed = cosmeticSeed;
         actors = new Authority.ActorState(1);
         random = new Authority.RandomState(seed ^ ((long) branch << 32) ^ (depth * 0x9e3779b97f4a7c15L));
+    }
+
+    int gold() { return gold; }
+    int energy() { return energy; }
+    float mobsToChampion() { return mobsToChampion; }
+
+    void restoreFloorScalars(int gold, int energy, float mobsToChampion, boolean ascentPrepared) {
+        this.gold = gold;
+        this.energy = energy;
+        this.mobsToChampion = mobsToChampion;
+        this.ascentPrepared = ascentPrepared;
     }
 
     boolean forcedTurnDue(long now, boolean waitingForForcedTurns) {

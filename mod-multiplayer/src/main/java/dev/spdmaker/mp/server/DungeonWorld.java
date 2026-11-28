@@ -32,10 +32,13 @@ import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Goo;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Mimic;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Mob;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.npcs.Blacksmith;
+import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.npcs.Ghost;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.npcs.Imp;
+import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.npcs.Wandmaker;
 import com.shatteredpixel.shatteredpixeldungeon.items.Amulet;
 import com.shatteredpixel.shatteredpixeldungeon.items.ArcaneResin;
 import com.shatteredpixel.shatteredpixeldungeon.items.BrokenSeal;
+import com.shatteredpixel.shatteredpixeldungeon.items.Generator;
 import com.shatteredpixel.shatteredpixeldungeon.items.Heap;
 import com.shatteredpixel.shatteredpixeldungeon.items.EquipableItem;
 import com.shatteredpixel.shatteredpixeldungeon.items.Item;
@@ -58,8 +61,10 @@ import com.shatteredpixel.shatteredpixeldungeon.items.bombs.Bomb;
 import com.shatteredpixel.shatteredpixeldungeon.items.keys.CrystalKey;
 import com.shatteredpixel.shatteredpixeldungeon.items.keys.IronKey;
 import com.shatteredpixel.shatteredpixeldungeon.items.keys.WornKey;
+import com.shatteredpixel.shatteredpixeldungeon.items.potions.Potion;
 import com.shatteredpixel.shatteredpixeldungeon.items.quest.EscapeCrystal;
 import com.shatteredpixel.shatteredpixeldungeon.items.quest.Pickaxe;
+import com.shatteredpixel.shatteredpixeldungeon.items.rings.Ring;
 import com.shatteredpixel.shatteredpixeldungeon.items.scrolls.InventoryScroll;
 import com.shatteredpixel.shatteredpixeldungeon.items.scrolls.Scroll;
 import com.shatteredpixel.shatteredpixeldungeon.items.scrolls.exotic.ScrollOfEnchantment;
@@ -91,15 +96,21 @@ import com.shatteredpixel.shatteredpixeldungeon.levels.VaultLevel;
 import com.shatteredpixel.shatteredpixeldungeon.levels.features.Chasm;
 import com.shatteredpixel.shatteredpixeldungeon.levels.features.LevelTransition;
 import com.shatteredpixel.shatteredpixeldungeon.levels.rooms.Room;
+import com.shatteredpixel.shatteredpixeldungeon.levels.rooms.secret.SecretRoom;
 import com.shatteredpixel.shatteredpixeldungeon.levels.rooms.special.PitRoom;
+import com.shatteredpixel.shatteredpixeldungeon.levels.rooms.special.SpecialRoom;
 import com.shatteredpixel.shatteredpixeldungeon.levels.rooms.special.WeakFloorRoom;
 import com.shatteredpixel.shatteredpixeldungeon.messages.Messages;
 import com.shatteredpixel.shatteredpixeldungeon.sprites.ItemSpriteSheet;
 import com.shatteredpixel.shatteredpixeldungeon.ui.BuffIndicator;
 import com.shatteredpixel.shatteredpixeldungeon.windows.WndBag;
+import com.watabou.noosa.Game;
+import com.watabou.utils.Bundlable;
+import com.watabou.utils.Bundle;
 import com.watabou.utils.PathFinder;
 import com.watabou.utils.Point;
 import com.watabou.utils.Random;
+import com.watabou.utils.SparseArray;
 import dev.spdmaker.api.Events;
 import dev.spdmaker.api.ModRuntime;
 import dev.spdmaker.bridge.Authority;
@@ -122,6 +133,7 @@ import dev.spdmaker.bridge.RoomVault;
 import dev.spdmaker.bridge.RoomVisuals;
 import dev.spdmaker.mp.protocol.Wire;
 
+import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -146,7 +158,7 @@ public final class DungeonWorld implements AutoCloseable {
     private static final long COMBAT_IDLE_NANOS = TimeUnit.SECONDS.toNanos(8);
     private static final int COMBAT_BUBBLE_RANGE = 8;
     private static final int ALLY_BUBBLE_RANGE = 6;
-    private static final float MAX_COMBO_CREDIT = 2.0f;
+    private static final float MAX_COMBO_CREDIT = 1.0f;
     private static final int REVIVAL_TURNS = 10;
     private static final Comparator<Actor> TURN_ORDER = Comparator
             .comparingDouble((Actor actor) -> access(actor).authorityTime())
@@ -235,8 +247,12 @@ public final class DungeonWorld implements AutoCloseable {
         final int cell;
 
         Grave(Player owner) {
+            this(owner, owner.hero.pos);
+        }
+
+        Grave(Player owner, int cell) {
             this.owner = owner;
-            cell = owner.hero.pos;
+            this.cell = cell;
         }
     }
 
@@ -251,6 +267,7 @@ public final class DungeonWorld implements AutoCloseable {
         final int terrain;
         final Grave grave;
         final Player follow;
+        final boolean gotoCell;
         int turnsLeft;
         long nextStepAt;
         int interrupts, pos, hp;
@@ -264,6 +281,19 @@ public final class DungeonWorld implements AutoCloseable {
             this.terrain = terrain;
             this.grave = null;
             this.follow = null;
+            this.gotoCell = false;
+        }
+
+        AutoAction(int gotoTarget) {
+            this.cellAction = new HeroAction.Move(gotoTarget);
+            this.target = gotoTarget;
+            this.heap = null;
+            this.heapType = null;
+            this.heapItem = null;
+            this.terrain = 0;
+            this.grave = null;
+            this.follow = null;
+            this.gotoCell = true;
         }
 
         AutoAction(Grave grave, boolean approach) {
@@ -275,6 +305,7 @@ public final class DungeonWorld implements AutoCloseable {
             this.terrain = 0;
             this.grave = grave;
             this.follow = null;
+            this.gotoCell = false;
             this.turnsLeft = approach ? -1 : REVIVAL_TURNS;
         }
 
@@ -287,11 +318,12 @@ public final class DungeonWorld implements AutoCloseable {
             this.terrain = 0;
             this.grave = null;
             this.follow = follow;
+            this.gotoCell = false;
         }
 
         boolean approachingGrave() { return grave != null && turnsLeft < 0; }
         boolean following() { return follow != null; }
-        boolean walking() { return cellAction != null || approachingGrave() || following(); }
+        boolean walking() { return cellAction != null || approachingGrave() || following() || gotoCell; }
     }
 
     private static final class PendingPrompt {
@@ -382,6 +414,7 @@ public final class DungeonWorld implements AutoCloseable {
     private int nextPrompt;
     private Authority.ActorAccess scheduler;
     private LevelWorldContext activeFloor;
+    private Set<Integer> activeMovedIntoCells;
     private final ArrayDeque<String> notices = new ArrayDeque<>();
     private boolean closed;
     private boolean partyLost;
@@ -447,6 +480,409 @@ public final class DungeonWorld implements AutoCloseable {
             }
             throw failure;
         }
+    }
+
+    private DungeonWorld(Bundle bundle, Wire.Mode mode, CombatMode combatMode, IntPredicate online) throws IOException {
+        this.online = online;
+        this.mode = java.util.Objects.requireNonNull(mode);
+        this.combatMode = java.util.Objects.requireNonNull(combatMode);
+        if (bundle == null || bundle.isNull()) throw new IOException("Missing saved world bundle");
+        int playerCount = bundle.getInt("playerCount");
+        if (playerCount < 1 || playerCount > Wire.MAX_PLAYERS) {
+            throw new IOException("Invalid saved party size: " + playerCount);
+        }
+        Bundle[] playerBundles = new Bundle[playerCount];
+        for (int i = 0; i < playerCount; i++) {
+            Bundle pb = bundle.getBundle("player_" + i);
+            if (pb == null || pb.isNull()) throw new IOException("Missing saved player " + i);
+            int seatId = pb.getInt("seatId");
+            String seatName = pb.getString("seatName");
+            int heroClass = pb.getInt("heroClass");
+            int color = Math.max(0, Math.min(Wire.MAX_PLAYERS - 1, pb.getInt("color")));
+            if (seatId <= 0 || seatName == null || seatName.isEmpty() || HeroArchetypes.roomClass(heroClass) == null) {
+                throw new IOException("Invalid saved hero seat");
+            }
+            Seat seat = new Seat(seatId, seatName, heroClass, color);
+            if (players.putIfAbsent(seat.id, new Player(seat, mode == Wire.Mode.SPLIT)) != null) {
+                throw new IOException("Duplicate saved seat ID: " + seat.id);
+            }
+            playerBundles[i] = pb;
+        }
+        authority = Authority.acquire(players.values(), players.size());
+        try (Authority.Scope ignored = authority.enter()) {
+            Dungeon.initialVersion = bundle.getInt("initialVersion");
+            Dungeon.version = bundle.getInt("version");
+            Dungeon.seed = bundle.getLong("seed");
+            Dungeon.customSeedText = bundle.getString("customSeedText");
+            Dungeon.daily = bundle.getBoolean("daily");
+            Dungeon.dailyReplay = bundle.getBoolean("dailyReplay");
+            Dungeon.challenges = bundle.getInt("challenges");
+            Dungeon.gold = bundle.getInt("gold");
+            Dungeon.energy = bundle.getInt("energy");
+            Dungeon.level = null;
+            Dungeon.depth = -1;
+
+            Actor.clear();
+            int savedNextId = Math.max(1, bundle.getInt("nextActorId"));
+            restoreActorNextId(savedNextId);
+            scheduler = access(new Hero());
+
+            Scroll.restore(bundle);
+            Potion.restore(bundle);
+            Ring.restore(bundle);
+
+            Dungeon.LimitedDrops.restore(bundle.getBundle("limdrops"));
+
+            Dungeon.chapters = new HashSet<>();
+            int[] chapters = bundle.getIntArray("chapters");
+            if (chapters != null) for (int id : chapters) Dungeon.chapters.add(id);
+
+            Bundle quests = bundle.getBundle("quests");
+            if (quests != null && !quests.isNull()) {
+                Ghost.Quest.restoreFromBundle(quests);
+                Wandmaker.Quest.restoreFromBundle(quests);
+                Blacksmith.Quest.restoreFromBundle(quests);
+                Imp.Quest.restoreFromBundle(quests);
+            } else {
+                Ghost.Quest.reset();
+                Wandmaker.Quest.reset();
+                Blacksmith.Quest.reset();
+                Imp.Quest.reset();
+            }
+
+            SpecialRoom.restoreRoomsFromBundle(bundle);
+            SecretRoom.restoreRoomsFromBundle(bundle);
+
+            Dungeon.generatedLevels.clear();
+            int[] gen = bundle.getIntArray("generatedLevels");
+            if (gen != null) for (int d : gen) Dungeon.generatedLevels.add(d);
+
+            Dungeon.droppedItems = new SparseArray<>();
+            for (int d = 1; d <= 26; d++) {
+                String key = "dropped_" + d;
+                if (!bundle.contains(key)) continue;
+                ArrayList<Item> items = new ArrayList<>();
+                for (Bundlable item : bundle.getCollection(key)) {
+                    if (item instanceof Item) items.add((Item) item);
+                }
+                if (!items.isEmpty()) Dungeon.droppedItems.put(d, items);
+            }
+
+            Bundle badges = bundle.getBundle("badges");
+            if (badges != null && !badges.isNull()) Badges.loadLocal(badges);
+            else Badges.reset();
+
+            Notes.restoreFromBundle(bundle);
+            Statistics.restoreFromBundle(bundle);
+            Generator.restoreFromBundle(bundle);
+            ModDataComponent modData = ModDataComponent.beginDungeon();
+            modData.restore(bundle);
+
+            partyWon = bundle.getBoolean("partyWon");
+            partyLost = bundle.getBoolean("partyLost");
+
+            int floorCount = bundle.getInt("floorCount");
+            if (floorCount < 1) throw new IOException("No saved dungeon floors");
+            Map<LevelWorldContext, Float> floorNows = new IdentityHashMap<>();
+            Map<LevelWorldContext, Integer> floorBossIds = new IdentityHashMap<>();
+            Map<LevelWorldContext, Boolean> floorBossBleeds = new IdentityHashMap<>();
+            for (int i = 0; i < floorCount; i++) {
+                Bundle fb = bundle.getBundle("floor_" + i);
+                if (fb == null || fb.isNull()) throw new IOException("Missing saved floor " + i);
+                int depth = fb.getInt("depth");
+                int branch = fb.getInt("branch");
+                long cosmeticSeed = fb.getLong("cosmeticSeed");
+                LevelWorldContext ctx = new LevelWorldContext(depth, branch, Dungeon.seed, cosmeticSeed);
+                ctx.restoreFloorScalars(fb.getInt("gold"), fb.getInt("energy"),
+                        fb.contains("mobsToChampion") ? fb.getFloat("mobsToChampion") : 1f,
+                        fb.getBoolean("ascentPrepared"));
+                long key = ((long) branch << 32) | (depth & 0xffffffffL);
+                floors.put(key, ctx);
+                try (Authority.Scope mounted = mount(ctx)) {
+                    Actor.clear();
+                    Level level = (Level) fb.get("level");
+                    if (level == null) throw new IOException("Corrupted saved floor " + depth + ":" + branch);
+                    ctx.level = Dungeon.level = level;
+                    PathFinder.setMapSize(level.width(), level.height());
+                    List<Mob> mobs = new ArrayList<>(level.mobs);
+                    mobs.sort(Comparator.comparingInt(mob -> mob.pos));
+                    for (Mob mob : mobs) {
+                        Authority.bind(mob);
+                        Actor.add(mob);
+                        if (mob instanceof Goo) ctx.goo = (Goo) mob;
+                    }
+                    for (Blob blob : level.blobs.values()) Actor.add(blob);
+                    for (Heap heap : level.heaps.valueList()) Authority.bind(heap);
+                    level.addRespawner();
+                    GameEvents.levelReady(level, true);
+                }
+                floorNows.put(ctx, fb.getFloat("actorNow"));
+                floorBossIds.put(ctx, fb.getInt("bossId"));
+                floorBossBleeds.put(ctx, fb.getBoolean("bossBleeding"));
+            }
+
+            Map<Player, Integer> targetIds = new IdentityHashMap<>();
+            int idx = 0;
+            for (Player player : players.values()) {
+                Bundle pb = playerBundles[idx++];
+                int fDepth = pb.getInt("floorDepth");
+                int fBranch = pb.getInt("floorBranch");
+                LevelWorldContext playerFloor = floors.get(((long) fBranch << 32) | (fDepth & 0xffffffffL));
+                if (playerFloor == null || playerFloor.level == null) {
+                    throw new IOException("Missing floor for saved hero " + player.seat.name);
+                }
+                try (Authority.Scope mounted = mount(playerFloor); Authority.Scope member = authority.route(player)) {
+                    GamesInProgress.selectedClass = HeroArchetypes.roomClass(player.seat.heroClass);
+                    player.quickslot.reset();
+                    player.quickslot.restorePlaceholders(pb);
+                    Hero hero = (Hero) pb.get("hero");
+                    if (hero == null) throw new IOException("Corrupted saved hero " + player.seat.name);
+                    hero.curAction = hero.lastAction = null;
+                    hero.resting = false;
+                    player.hero = hero;
+                    Dungeon.hero = hero;
+                    if (idx == 1) scheduler = access(hero);
+                    Authority.bind(hero);
+                    if (player.notes != null && pb.contains("notes")) {
+                        Notes.restoreFromBundle(pb.getBundle("notes"));
+                    }
+                    String arrival = pb.getString("arrival");
+                    player.arrival = arrival == null || arrival.isEmpty() ? "NONE" : arrival;
+                    player.highestAscent = pb.getInt("highestAscent");
+                    int memCount = pb.getInt("memoryCount");
+                    for (int m = 0; m < memCount; m++) {
+                        Bundle mb = pb.getBundle("mem_" + m);
+                        if (mb == null || mb.isNull()) continue;
+                        LevelWorldContext memFloor = floors.get(((long) mb.getInt("branch") << 32)
+                                | (mb.getInt("depth") & 0xffffffffL));
+                        if (memFloor == null || memFloor.level == null) continue;
+                        Fog fog = new Fog(memFloor.level);
+                        boolean[] visited = mb.getBooleanArray("visited");
+                        boolean[] mapped = mb.getBooleanArray("mapped");
+                        int[] remembered = mb.getIntArray("remembered");
+                        if (visited != null && visited.length == fog.visited.length) {
+                            System.arraycopy(visited, 0, fog.visited, 0, visited.length);
+                        }
+                        if (mapped != null && mapped.length == fog.mapped.length) {
+                            System.arraycopy(mapped, 0, fog.mapped, 0, mapped.length);
+                        }
+                        if (remembered != null && remembered.length == fog.remembered.length) {
+                            for (int c = 0; c < remembered.length; c++) fog.remembered[c] = (byte) (remembered[c] & 0xFF);
+                        }
+                        player.memories.put(memFloor, fog);
+                    }
+                    player.floor = playerFloor;
+                    player.fog = player.memories.computeIfAbsent(playerFloor, unused -> new Fog(playerFloor.level));
+                    playerFloor.members.add(player);
+                    playerFloor.rosterChanged = true;
+                    hero.fieldOfView = player.directFov();
+                    hero.viewDistance = hero.buff(Light.class) == null
+                            ? playerFloor.level.viewDistance : Math.max(Light.DISTANCE, playerFloor.level.viewDistance);
+                    if (player.alive()) {
+                        Actor.add(hero);
+                    } else {
+                        int graveCell = pb.contains("graveCell") ? pb.getInt("graveCell") : hero.pos;
+                        if (graveCell >= 0 && graveCell < playerFloor.level.length()) {
+                            player.grave = new Grave(player, graveCell);
+                        }
+                    }
+                    int targetId = pb.getInt("targetId");
+                    if (targetId > 0) targetIds.put(player, targetId);
+                    GameEvents.dungeonReady(true, modData);
+                }
+            }
+
+            for (LevelWorldContext ctx : floors.values()) {
+                if (ctx.level == null) continue;
+                try (Authority.Scope mounted = mount(ctx)) {
+                    for (Mob mob : ctx.level.mobs) mob.restoreEnemy();
+                    for (Player member : ctx.members) {
+                        Integer tid = targetIds.get(member);
+                        if (tid != null) {
+                            Actor found = Actor.findById(tid);
+                            if (found instanceof Char) member.target = (Char) found;
+                        }
+                    }
+                    int bossId = floorBossIds.getOrDefault(ctx, 0);
+                    if (bossId > 0) {
+                        Actor found = Actor.findById(bossId);
+                        if (found instanceof Mob) {
+                            Authority.boss((Mob) found);
+                            Authority.bossBleeding(floorBossBleeds.getOrDefault(ctx, false));
+                        }
+                    }
+                    scheduler.authoritySetNow(floorNows.getOrDefault(ctx, 0f));
+                    if (scheduler.authorityNextId() < savedNextId) restoreActorNextId(savedNextId);
+                    if (!ctx.members.isEmpty()) refreshVision(ctx);
+                }
+            }
+            Player first = firstLivingOrSeat();
+            Dungeon.hero = first.hero;
+            Dungeon.quickslot = first.quickslot;
+            if (scheduler.authorityNextId() < savedNextId) restoreActorNextId(savedNextId);
+        } catch (IOException | RuntimeException | Error failure) {
+            try {
+                close();
+            } catch (RuntimeException | Error cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            if (failure instanceof IOException) throw (IOException) failure;
+            if (failure instanceof RuntimeException) throw new IOException("Could not restore multiplayer save", failure);
+            throw (Error) failure;
+        }
+    }
+
+    static DungeonWorld loadFromBundle(Bundle bundle, Wire.Mode mode, CombatMode combatMode, IntPredicate online)
+            throws IOException {
+        return new DungeonWorld(bundle, mode, combatMode, online);
+    }
+
+    Bundle saveToBundle() {
+        if (closed) throw new IllegalStateException("World is closed");
+        try (Authority.Scope world = authority.enter()) {
+            Bundle bundle = new Bundle();
+            bundle.put("initialVersion", Dungeon.initialVersion);
+            bundle.put("version", Game.versionCode);
+            bundle.put("seed", Dungeon.seed);
+            bundle.put("customSeedText", Dungeon.customSeedText == null ? "" : Dungeon.customSeedText);
+            bundle.put("daily", Dungeon.daily);
+            bundle.put("dailyReplay", Dungeon.dailyReplay);
+            bundle.put("challenges", Dungeon.challenges);
+            bundle.put("gold", Dungeon.gold);
+            bundle.put("energy", Dungeon.energy);
+            bundle.put("nextActorId", scheduler.authorityNextId());
+            bundle.put("partyWon", partyWon);
+            bundle.put("partyLost", partyLost);
+
+            for (int d : Dungeon.droppedItems.keyArray()) {
+                bundle.put("dropped_" + d, Dungeon.droppedItems.get(d));
+            }
+            Bundle limDrops = new Bundle();
+            Dungeon.LimitedDrops.store(limDrops);
+            bundle.put("limdrops", limDrops);
+
+            int[] chapters = new int[Dungeon.chapters.size()];
+            int ci = 0;
+            for (Integer id : Dungeon.chapters) chapters[ci++] = id;
+            bundle.put("chapters", chapters);
+
+            Bundle quests = new Bundle();
+            Ghost.Quest.storeInBundle(quests);
+            Wandmaker.Quest.storeInBundle(quests);
+            Blacksmith.Quest.storeInBundle(quests);
+            Imp.Quest.storeInBundle(quests);
+            bundle.put("quests", quests);
+
+            SpecialRoom.storeRoomsInBundle(bundle);
+            SecretRoom.storeRoomsInBundle(bundle);
+            Statistics.storeInBundle(bundle);
+            Notes.storeInBundle(bundle);
+            Generator.storeInBundle(bundle);
+
+            int[] gen = new int[Dungeon.generatedLevels.size()];
+            for (int i = 0; i < Dungeon.generatedLevels.size(); i++) gen[i] = Dungeon.generatedLevels.get(i);
+            bundle.put("generatedLevels", gen);
+
+            Scroll.save(bundle);
+            Potion.save(bundle);
+            Ring.save(bundle);
+
+            Bundle badges = new Bundle();
+            Badges.saveLocal(badges);
+            bundle.put("badges", badges);
+
+            ModDataComponent modData = ModDataComponent.dungeon();
+            if (modData != null) modData.store(bundle);
+
+            int floorIndex = 0;
+            for (LevelWorldContext ctx : floors.values()) {
+                if (ctx.level == null) continue;
+                Bundle fb = new Bundle();
+                try (Authority.Scope mounted = mount(ctx)) {
+                    fb.put("depth", ctx.depth);
+                    fb.put("branch", ctx.branch);
+                    fb.put("cosmeticSeed", ctx.cosmeticSeed);
+                    fb.put("ascentPrepared", ctx.ascentPrepared);
+                    boolean localCurrency = mode == Wire.Mode.SPLIT || ctx.level instanceof VaultLevel;
+                    fb.put("gold", localCurrency ? Dungeon.gold : ctx.gold());
+                    fb.put("energy", localCurrency ? Dungeon.energy : ctx.energy());
+                    fb.put("mobsToChampion", Dungeon.mobsToChampion);
+                    fb.put("actorNow", Actor.now());
+                    fb.put("level", ctx.level);
+                    Mob boss = Authority.assignedBoss();
+                    fb.put("bossId", boss == null ? 0 : boss.id());
+                    fb.put("bossBleeding", boss != null && Authority.bossBleeding());
+                }
+                bundle.put("floor_" + floorIndex++, fb);
+            }
+            bundle.put("floorCount", floorIndex);
+
+            int playerIndex = 0;
+            for (Player player : players.values()) {
+                Bundle pb = new Bundle();
+                pb.put("seatId", player.seat.id);
+                pb.put("seatName", player.seat.name);
+                pb.put("heroClass", player.seat.heroClass);
+                pb.put("color", player.seat.color);
+                pb.put("floorDepth", player.floor == null ? 1 : player.floor.depth);
+                pb.put("floorBranch", player.floor == null ? 0 : player.floor.branch);
+                pb.put("arrival", player.arrival == null ? "NONE" : player.arrival);
+                pb.put("highestAscent", player.highestAscent);
+                pb.put("graveCell", player.grave == null ? -1 : player.grave.cell);
+                pb.put("targetId", player.target == null ? 0 : player.target.id());
+                try (Authority.Scope mounted = mount(player.floor); Authority.Scope member = authority.route(player)) {
+                    player.quickslot.storePlaceholders(pb);
+                    pb.put("hero", player.hero);
+                    if (player.notes != null) {
+                        Bundle notesBundle = new Bundle();
+                        Notes.storeInBundle(notesBundle);
+                        pb.put("notes", notesBundle);
+                    }
+                }
+                int memIndex = 0;
+                for (Map.Entry<LevelWorldContext, Fog> entry : player.memories.entrySet()) {
+                    LevelWorldContext memFloor = entry.getKey();
+                    if (memFloor == null || memFloor.level == null) continue;
+                    Fog fog = entry.getValue();
+                    Bundle mb = new Bundle();
+                    mb.put("depth", memFloor.depth);
+                    mb.put("branch", memFloor.branch);
+                    mb.put("visited", fog.visited);
+                    mb.put("mapped", fog.mapped);
+                    int[] remembered = new int[fog.remembered.length];
+                    for (int c = 0; c < fog.remembered.length; c++) remembered[c] = fog.remembered[c] & 0xFF;
+                    mb.put("remembered", remembered);
+                    pb.put("mem_" + memIndex++, mb);
+                }
+                pb.put("memoryCount", memIndex);
+                bundle.put("player_" + playerIndex++, pb);
+            }
+            bundle.put("playerCount", playerIndex);
+            return bundle;
+        }
+    }
+
+    private static void restoreActorNextId(int nextId) {
+        Bundle b = new Bundle();
+        b.put("nextid", Math.max(1, nextId));
+        Actor.restoreNextID(b);
+    }
+
+    int maxDepth() {
+        int max = 1;
+        for (Player player : players.values()) {
+            if (player.floor != null) max = Math.max(max, player.floor.depth);
+        }
+        return max;
+    }
+
+    List<Wire.VacantSeat> allSeatSummaries() {
+        List<Wire.VacantSeat> result = new ArrayList<>(players.size());
+        for (Player player : players.values()) {
+            Wire.VacantSeat seat = vacantSeat(player.seat.id);
+            if (seat != null) result.add(seat);
+        }
+        return result;
     }
 
     Authority.Scope batch() { return authority.batch(); }
@@ -561,6 +997,8 @@ public final class DungeonWorld implements AutoCloseable {
                 case ACTIVATE_SKILL:
                     if (promptId(seat) != 0 || player.hero.paralysed > 0) return false;
                     return action.target > 0 && RoomActionIndicator.isInstantActivation(action.target);
+                case CANCEL:
+                    return action.target == 0;
                 default:
                     return false;
             }
@@ -698,6 +1136,19 @@ public final class DungeonWorld implements AutoCloseable {
         return player != null && player.automatic != null;
     }
 
+    boolean isAutomaticWalking(int seat) {
+        Player player = players.get(seat);
+        return player != null && player.automatic != null && player.automatic.walking();
+    }
+
+    boolean walkStepDueSoon(int seat, long now, long windowNanos) {
+        Player player = players.get(seat);
+        AutoAction automatic = player == null ? null : player.automatic;
+        if (automatic == null || !automatic.walking() || !canContinue(player, automatic)) return false;
+        if (automatic.following() && player.floor.level.adjacent(player.hero.pos, automatic.follow.hero.pos)) return false;
+        return now + windowNanos - automatic.nextStepAt >= 0;
+    }
+
     boolean hasPendingEffects(int seat) {
         Player player = players.get(seat);
         return player != null && authority.hasPendingEffects(player);
@@ -750,7 +1201,8 @@ public final class DungeonWorld implements AutoCloseable {
         }
         if (automatic.walking() && pace == WalkPace.REPLAYING) return null;
         if ((!automatic.walking() || pace != WalkPace.LANDED) && now - automatic.nextStepAt < 0) return null;
-        Wire.Command command = automatic.approachingGrave() ? Wire.Command.NATIVE_CELL
+        Wire.Command command = automatic.gotoCell ? Wire.Command.GOTO_CELL
+                : automatic.approachingGrave() ? Wire.Command.NATIVE_CELL
                 : automatic.grave != null ? Wire.Command.REVIVE
                 : automatic.cellAction == null ? Wire.Command.REST : Wire.Command.NATIVE_CELL;
         return player.queuedStep = new Wire.Action(round, depth, branch, command, automatic.target);
@@ -1000,17 +1452,26 @@ public final class DungeonWorld implements AutoCloseable {
             if (target != 0 && hero.paralysed > 0) return "You are paralysed";
             return validatePromptResponse(player, target);
         }
-        if (promptId(player.seat.id) != 0 && action.command != Wire.Command.WAIT) return "Answer or cancel the current prompt";
-        if (hero.paralysed > 0 && action.command != Wire.Command.WAIT) return "You are paralysed";
-        if (hero.rooted && (action.command == Wire.Command.REVIVE
+        if (promptId(player.seat.id) != 0 && action.command != Wire.Command.WAIT && action.command != Wire.Command.CANCEL) return "Answer or cancel the current prompt";
+        if (hero.paralysed > 0 && action.command != Wire.Command.WAIT && action.command != Wire.Command.CANCEL) return "You are paralysed";
+        if (hero.rooted && (action.command == Wire.Command.REVIVE || action.command == Wire.Command.FOLLOW
+                || action.command == Wire.Command.SWAP
                 || action.command == Wire.Command.NATIVE_CELL && graveAt(player, target) != null)) return "You are rooted";
         switch (action.command) {
             case WAIT:
                 return target == 0 ? null : "Invalid wait";
+            case CANCEL:
+                return target == 0 ? null : "Invalid action";
             case SEARCH:
                 return target == 0 ? null : "Invalid search";
             case NATIVE_CELL:
+            case GOTO_CELL:
                 return known(player, target) ? null : "That tile is not visible or explored";
+            case FOLLOW:
+                return canFollow(player, players.get(target)) ? null : "There is no path to that teammate";
+            case SWAP:
+                return canSwap(player, players.get(target)) ? null
+                        : "You can only swap with an available teammate on an adjacent walkable tile";
             case ITEM_ACTION:
                 return offeredAction(player, action, item(player, target)) != null
                         ? null : "That item no longer offers this action";
@@ -1365,6 +1826,7 @@ public final class DungeonWorld implements AutoCloseable {
         final boolean combatRound, checkCombat;
         final long now;
         final List<Player> pending = new ArrayList<>(), forced = new ArrayList<>(), advanced = new ArrayList<>();
+        final Set<Integer> movedIntoCells = new HashSet<>();
         boolean initialized, advancingForced, enteredCombat;
         int iterations;
 
@@ -1394,6 +1856,8 @@ public final class DungeonWorld implements AutoCloseable {
         LevelWorldContext floor = turn.floor;
         Map<Integer, Wire.Action> actions = turn.actions;
         List<Player> pending = turn.pending, forced = turn.forced, advanced = turn.advanced;
+        Set<Integer> previousMoved = activeMovedIntoCells;
+        activeMovedIntoCells = turn.movedIntoCells;
         try (Authority.Scope travel = authority.travelWith(this::requestTravel);
              Authority.Scope transit = authority.transitWith(this::requestTransit);
              Authority.Scope escape = RoomVault.captureEscape(this::requestVaultEscape)) {
@@ -1412,7 +1876,7 @@ public final class DungeonWorld implements AutoCloseable {
                     if (access(player.hero).authorityTime() < Actor.now()) player.hero.timeToNow();
                 }
             }
-            if (combatMode == CombatMode.FLOW && !pending.isEmpty()) {
+            if (combatMode == CombatMode.FLOW && !pending.isEmpty() && livingOnFloorCount() > 1) {
                 if (!resolveFlowLoop(turn, deadline)) return false;
             } else {
                 for (;;) {
@@ -1504,6 +1968,8 @@ public final class DungeonWorld implements AutoCloseable {
             publishGifts();
             updateNotices();
             return true;
+        } finally {
+            activeMovedIntoCells = previousMoved;
         }
     }
 
@@ -1519,21 +1985,39 @@ public final class DungeonWorld implements AutoCloseable {
         }
     }
 
-    /** Flow-combo resolution: each player acts immediately, personal buffs tick 1x, bubble enemies advance 1/n. */
+    private int livingOnFloorCount() {
+        int count = 0;
+        for (Player member : floorMembers()) if (member.alive()) count++;
+        return count;
+    }
+
+    /** Flow-combo resolution: simultaneous ready players share one world advance; personal buffs tick 1x; bubble enemies advance fairly. */
     private boolean resolveFlowLoop(Resolution turn, long deadline) {
         LevelWorldContext floor = turn.floor;
         List<Player> pending = turn.pending;
+        pending.removeIf(player -> !player.alive() || incapacitated(player));
+        if (pending.isEmpty() || firstLiving() == null) return true;
+
+        pending.sort((a, b) -> TURN_ORDER.compare(a.hero, b.hero));
+        float batchStart = Actor.now();
+        for (Player candidate : pending) {
+            if (access(candidate.hero).authorityTime() < batchStart) candidate.hero.timeToNow();
+            batchStart = Math.max(batchStart, access(candidate.hero).authorityTime());
+        }
+
+        List<Player> acted = new ArrayList<>(pending.size());
+        Map<Player, Float> afterTimes = new IdentityHashMap<>();
+        Map<Player, Float> spentTimes = new IdentityHashMap<>();
+        boolean engaged = false;
+        Set<Player> activePlayers = new HashSet<>();
+        Set<Mob> bubbleMobs = new HashSet<>();
+
+        // 1. Execute all ready players in this simultaneous batch and tick each acting hero's personal buffs 1x.
         while (!pending.isEmpty()) {
-            pending.removeIf(player -> !player.alive());
-            if (pending.isEmpty() || firstLiving() == null) break;
-            Player selected = null;
-            for (Player candidate : pending) {
-                if (selected == null || TURN_ORDER.compare(candidate.hero, selected.hero) < 0) selected = candidate;
-            }
-            final Player actor = selected;
-            pending.remove(actor);
+            Player actor = pending.remove(0);
             if (!actor.alive() || incapacitated(actor)) continue;
-            if (access(actor.hero).authorityTime() < Actor.now()) actor.hero.timeToNow();
+            scheduler.authoritySetNow(batchStart);
+            if (access(actor.hero).authorityTime() < batchStart) actor.hero.timeToNow();
             float heroBefore = access(actor.hero).authorityTime();
             CombatBubble preBubble = combatBubbleFor(actor, turn.now);
             if (!submittedTurn(actor, turn.actions.get(actor.seat.id), turn.now)) {
@@ -1545,13 +2029,15 @@ public final class DungeonWorld implements AutoCloseable {
             FrameTrace.add(FrameTrace.Value.TURNS, 1);
             refreshVisionIfNeeded(floor, true);
             updateNotices();
-            if (partyTravel.containsKey(floor) || vaultEscapes.containsKey(floor) || firstLiving() == null) break;
+            if (partyTravel.containsKey(floor) || vaultEscapes.containsKey(floor) || firstLiving() == null) {
+                pending.clear();
+                return true;
+            }
 
             float heroAfter = access(actor.hero).authorityTime();
             float spent = Math.max(0f, heroAfter - heroBefore);
             if (spent <= 1e-6f) continue;
 
-            // 1. Advance the acting hero's personal buffs by the full action cost.
             if (actor.alive()) {
                 for (;;) {
                     Actor personal = scheduler.authorityNextMatching(heroAfter, a -> isPersonalHeroBuff(a, actor.hero));
@@ -1565,129 +2051,169 @@ public final class DungeonWorld implements AutoCloseable {
                     if (!actor.alive() || partyTravel.containsKey(floor) || vaultEscapes.containsKey(floor)) break;
                 }
             }
-            if (partyTravel.containsKey(floor) || vaultEscapes.containsKey(floor) || firstLiving() == null) break;
+            if (partyTravel.containsKey(floor) || vaultEscapes.containsKey(floor) || firstLiving() == null) {
+                pending.clear();
+                return true;
+            }
 
-            // 2. Merge pre- and post-action combat bubbles (handles both waking a mob and killing the last mob).
+            acted.add(actor);
+            afterTimes.put(actor, heroAfter);
+            spentTimes.put(actor, spent);
+
             CombatBubble postBubble = combatBubbleFor(actor, turn.now);
-            boolean engaged = preBubble.engaged || postBubble.engaged;
-            Set<Player> activePlayers = new HashSet<>(preBubble.activePlayers);
+            engaged |= preBubble.engaged || postBubble.engaged;
+            activePlayers.addAll(preBubble.activePlayers);
             activePlayers.addAll(postBubble.activePlayers);
-            activePlayers.add(actor);
-            Set<Mob> bubbleMobs = new HashSet<>(preBubble.mobs);
+            if (actor.alive()) activePlayers.add(actor);
+            bubbleMobs.addAll(preBubble.mobs);
             bubbleMobs.addAll(postBubble.mobs);
-            int n = engaged ? Math.max(1, activePlayers.size()) : 1;
+        }
+        if (acted.isEmpty()) return true;
 
-            // 3. Compute fractional world advance with soft combo credit (prevents infinite solo 3x kiting without blocking).
-            float worldDelta;
-            if (n <= 1) {
+        // 2. Compute one shared world advance for the batch (1x when peaceful or when all n living engaged players act together).
+        activePlayers.removeIf(p -> !p.alive());
+        int n = engaged ? Math.max(1, activePlayers.size()) : 1;
+        int livingActed = 0;
+        for (Player a : acted) if (a.alive()) livingActed++;
+        float worldDelta = 0f;
+        float maxSpent = 0f;
+        for (Player actor : acted) {
+            float spent = spentTimes.get(actor);
+            if (spent > maxSpent) maxSpent = spent;
+            if (!engaged) {
                 actor.comboCredit = MAX_COMBO_CREDIT;
-                worldDelta = spent;
+                worldDelta += spent / Math.max(1, livingActed);
+            } else if (n <= 1) {
+                actor.comboCredit = MAX_COMBO_CREDIT;
+                worldDelta += spent;
             } else if (actor.comboCredit > 1e-3f) {
                 float creditCost = spent * (1f - 1f / n);
                 actor.comboCredit = Math.max(0f, actor.comboCredit - creditCost);
-                worldDelta = spent / n;
+                float contribution = spent / n;
+                worldDelta += contribution;
                 for (Player other : activePlayers) {
-                    if (other != actor) other.comboCredit = Math.min(MAX_COMBO_CREDIT, other.comboCredit + worldDelta);
+                    if (other != actor) other.comboCredit = Math.min(MAX_COMBO_CREDIT, other.comboCredit + contribution);
                 }
             } else {
-                worldDelta = spent;
+                worldDelta += spent;
                 for (Player other : activePlayers) {
                     if (other != actor) other.comboCredit = Math.min(MAX_COMBO_CREDIT, other.comboCredit + spent);
                 }
             }
-            float worldTarget = snapTime(heroBefore + worldDelta);
+        }
+        worldDelta = Math.min(maxSpent, worldDelta);
+        float worldTarget = snapTime(batchStart + worldDelta);
 
-            // 4. Align acting hero back to worldTarget; freeze non-acting teammates, out-of-bubble mobs, and distant blobs.
-            float pullBack = worldTarget - heroAfter;
+        // 3. Align acting heroes to worldTarget; freeze non-acting teammates, out-of-bubble mobs, and distant blobs.
+        Set<Player> actedSet = new HashSet<>(acted);
+        for (Player actor : acted) {
+            float pullBack = worldTarget - afterTimes.get(actor);
             if (actor.alive() && Math.abs(pullBack) > 1e-6f) {
                 access(actor.hero).authorityShiftTime(pullBack);
                 scheduler.authorityShiftMatching(pullBack, a -> isPersonalHeroBuff(a, actor.hero));
             }
-            Set<Hero> frozenHeroes = new HashSet<>();
-            int otherLivingOnFloor = 0;
-            for (Player other : floorMembers()) {
-                if (other == actor || !other.alive()) continue;
-                otherLivingOnFloor++;
-                if (!incapacitated(other)) frozenHeroes.add(other.hero);
-            }
-            Set<Mob> frozenMobs = new HashSet<>();
+        }
+        Set<Hero> frozenHeroes = new HashSet<>();
+        int nonActingLiving = 0;
+        for (Player other : floorMembers()) {
+            if (actedSet.contains(other) || !other.alive()) continue;
+            nonActingLiving++;
+            if (!incapacitated(other)) frozenHeroes.add(other.hero);
+        }
+        Set<Mob> frozenMobs = new HashSet<>();
+        if (nonActingLiving > 0) {
             if (engaged) {
                 for (Mob mob : Dungeon.level.mobs) {
-                    if (!bubbleMobs.contains(mob)) frozenMobs.add(mob);
+                    if (bubbleMobs.contains(mob)) continue;
+                    boolean nearActor = false;
+                    for (Player actor : acted) {
+                        if (actor.alive() && actor.fov() != null && mob.pos >= 0 && mob.pos < actor.fov().length
+                                && actor.fov()[mob.pos] && Dungeon.level.distance(actor.hero.pos, mob.pos) <= COMBAT_BUBBLE_RANGE) {
+                            nearActor = true;
+                            break;
+                        }
+                    }
+                    if (!nearActor) frozenMobs.add(mob);
                 }
-            } else if (otherLivingOnFloor > 0) {
+            } else {
                 for (Mob mob : Dungeon.level.mobs) {
                     for (Player other : floorMembers()) {
-                        if (other != actor && other.alive() && engagedWith(other, mob)) {
+                        if (!actedSet.contains(other) && other.alive() && engagedWith(other, mob)) {
                             frozenMobs.add(mob);
                             break;
                         }
                     }
                 }
             }
-            Set<Blob> frozenBlobs = new HashSet<>();
-            if (otherLivingOnFloor > 0 && actor.alive()) {
-                for (Blob blob : Dungeon.level.blobs.values()) {
-                    if (blob.volume > 0 && !blobNear(blob, actor.hero.pos, Dungeon.level)) frozenBlobs.add(blob);
+        }
+        Set<Blob> frozenBlobs = new HashSet<>();
+        if (nonActingLiving > 0) {
+            for (Blob blob : Dungeon.level.blobs.values()) {
+                if (blob.volume <= 0) continue;
+                boolean nearAnyActor = false;
+                for (Player actor : acted) {
+                    if (actor.alive() && blobNear(blob, actor.hero.pos, Dungeon.level)) {
+                        nearAnyActor = true;
+                        break;
+                    }
                 }
+                if (!nearAnyActor) frozenBlobs.add(blob);
             }
-            scheduler.authorityShiftMatching(worldDelta, candidate -> {
-                if (candidate instanceof Hero) return frozenHeroes.contains(candidate);
-                if (candidate instanceof Mob) return frozenMobs.contains(candidate);
-                if (candidate instanceof Blob) return frozenBlobs.contains(candidate);
+        }
+        scheduler.authorityShiftMatching(worldDelta, candidate -> {
+            if (candidate instanceof Hero) return frozenHeroes.contains(candidate);
+            if (candidate instanceof Mob) return frozenMobs.contains(candidate);
+            if (candidate instanceof Blob) return frozenBlobs.contains(candidate);
+            if (candidate instanceof Buff) {
+                Char target = ((Buff) candidate).target;
+                if (target instanceof Hero) return frozenHeroes.contains(target) && isPersonalHeroBuff(candidate, (Hero) target);
+                if (target instanceof Mob) return frozenMobs.contains(target);
+            }
+            return false;
+        });
+
+        // 4. Reset clock to batchStart before advancing bubble mobs, local blobs, VFX/traps, and paralysis up to worldTarget.
+        scheduler.authoritySetNow(batchStart);
+        for (;;) {
+            Actor next = scheduler.authorityNextMatching(worldTarget, candidate -> {
+                if (candidate instanceof Hero) {
+                    Player p = player((Hero) candidate);
+                    return p != null && p.alive() && incapacitated(p) && online.test(p.seat.id);
+                }
+                if (candidate instanceof Mob) return !frozenMobs.contains(candidate);
+                if (candidate instanceof Blob) return !frozenBlobs.contains(candidate);
                 if (candidate instanceof Buff) {
                     Char target = ((Buff) candidate).target;
-                    if (target instanceof Hero) return frozenHeroes.contains(target) && isPersonalHeroBuff(candidate, (Hero) target);
-                    if (target instanceof Mob) return frozenMobs.contains(target);
+                    if (target instanceof Hero) return !isPersonalHeroBuff(candidate, (Hero) target);
+                    if (target instanceof Mob) return !frozenMobs.contains(target);
                 }
-                return false;
+                return true;
             });
-
-            // 5. Advance bubble mobs, local blobs, VFX/traps, and incapacitated heroes' paralysis up to worldTarget.
-            for (;;) {
-                Actor next = scheduler.authorityNextMatching(worldTarget, candidate -> {
-                    if (candidate instanceof Hero) {
-                        Player p = player((Hero) candidate);
-                        return p != null && p.alive() && incapacitated(p) && online.test(p.seat.id);
-                    }
-                    if (candidate instanceof Mob) return !frozenMobs.contains(candidate);
-                    if (candidate instanceof Blob) return !frozenBlobs.contains(candidate);
-                    if (candidate instanceof Buff) {
-                        Char target = ((Buff) candidate).target;
-                        if (target instanceof Hero) return !isPersonalHeroBuff(candidate, (Hero) target);
-                        if (target instanceof Mob) return !frozenMobs.contains(target);
-                    }
-                    return true;
-                });
-                if (next == null) break;
-                if (++turn.iterations == MAX_ACTS_PER_RESOLUTION) {
-                    throw new IllegalStateException("Flow actor timeline did not settle on " + floor.depth + ":" + floor.branch
-                            + ": " + next.getClass().getName() + " #" + next.id());
-                }
-                if (next instanceof Hero) {
-                    Player stunned = player((Hero) next);
-                    if (stunned != null) forcedTurn(stunned);
-                } else {
-                    long start = FrameTrace.begin();
-                    try {
-                        simulate(next);
-                    } finally {
-                        FrameTrace.end(FrameTrace.Phase.HOST_ACTOR_SIM, start);
-                    }
-                }
-                refreshVisionIfNeeded(floor, false);
-                updateNotices();
-                if (partyTravel.containsKey(floor) || vaultEscapes.containsKey(floor) || firstLiving() == null) break;
-                if (deadline != 0 && System.nanoTime() - deadline >= 0) return false;
+            if (next == null) break;
+            if (++turn.iterations == MAX_ACTS_PER_RESOLUTION) {
+                throw new IllegalStateException("Flow actor timeline did not settle on " + floor.depth + ":" + floor.branch
+                        + ": " + next.getClass().getName() + " #" + next.id());
             }
-            scheduler.authoritySetNow(worldTarget);
-            for (Player member : floorMembers()) {
-                if (member.alive() && !incapacitated(member) && access(member.hero).authorityTime() < worldTarget) {
-                    member.hero.timeToNow();
+            if (next instanceof Hero) {
+                Player stunned = player((Hero) next);
+                if (stunned != null) forcedTurn(stunned);
+            } else {
+                long start = FrameTrace.begin();
+                try {
+                    simulate(next);
+                } finally {
+                    FrameTrace.end(FrameTrace.Phase.HOST_ACTOR_SIM, start);
                 }
             }
-            if (partyTravel.containsKey(floor) || vaultEscapes.containsKey(floor)) break;
-            if (!pending.isEmpty() && deadline != 0 && System.nanoTime() - deadline >= 0) return false;
+            refreshVisionIfNeeded(floor, false);
+            updateNotices();
+            if (partyTravel.containsKey(floor) || vaultEscapes.containsKey(floor) || firstLiving() == null) break;
+        }
+        scheduler.authoritySetNow(worldTarget);
+        for (Player member : floorMembers()) {
+            if (member.alive() && !incapacitated(member) && access(member.hero).authorityTime() < worldTarget) {
+                member.hero.timeToNow();
+            }
         }
         return true;
     }
@@ -1760,7 +2286,8 @@ public final class DungeonWorld implements AutoCloseable {
             }
         }
         if (!anyEngaged.contains(focus)) {
-            return new CombatBubble(Collections.singleton(focus), Collections.emptySet(), false);
+            return new CombatBubble(focus.alive() ? Collections.singleton(focus) : Collections.emptySet(),
+                    Collections.emptySet(), false);
         }
         Set<Player> bubblePlayers = new HashSet<>();
         Set<Mob> bubbleMobs = new HashSet<>();
@@ -1898,7 +2425,9 @@ public final class DungeonWorld implements AutoCloseable {
         return command == Wire.Command.NATIVE_CELL || command == Wire.Command.ITEM_ACTION
                 || command == Wire.Command.REST || command == Wire.Command.SEARCH || command == Wire.Command.PROMPT_RESPONSE
                 || command == Wire.Command.ACTIVATE_SKILL || command == Wire.Command.OFFER_GIFT
-                || command == Wire.Command.REVIVE;
+                || command == Wire.Command.REVIVE || command == Wire.Command.CANCEL
+                || command == Wire.Command.FOLLOW || command == Wire.Command.GOTO_CELL
+                || command == Wire.Command.SWAP;
     }
 
     private boolean semanticTurn(Player player, Wire.Action action, AutoAction continuation, long now) {
@@ -1935,6 +2464,18 @@ public final class DungeonWorld implements AutoCloseable {
                             else if (atGrave(player, grave)) confirmRevival(player, grave);
                             else approachGrave(player, continuation == null ? new AutoAction(grave, true) : continuation, now);
                         }
+                        break;
+                    case FOLLOW:
+                        startFollowing(player, players.get(action.target), now);
+                        break;
+                    case GOTO_CELL:
+                        gotoCellStep(player, continuation != null ? continuation : new AutoAction(action.target), now);
+                        break;
+                    case SWAP:
+                        swapTeammate(player, players.get(action.target));
+                        break;
+                    case CANCEL:
+                        stopAutomaticAction(player);
                         break;
                     case ITEM_ACTION:
                         String token = offeredAction(player, action, owned);
@@ -1982,6 +2523,7 @@ public final class DungeonWorld implements AutoCloseable {
                 access.authorityEnd();
             }
             boolean advanced = access.authorityTime() > time || hero.pos != pos;
+            if (hero.pos != pos && activeMovedIntoCells != null) activeMovedIntoCells.add(hero.pos);
             if (advanced) GameEvents.turn(hero);
             return advanced;
         }
@@ -2113,23 +2655,23 @@ public final class DungeonWorld implements AutoCloseable {
         Char occupant = player.fov()[cell] ? Actor.findChar(cell) : null;
         Player teammate = occupant instanceof Hero ? player((Hero) occupant) : null;
         if (continuation != null && !validNativeTarget(player, continuation)) return;
-        if (continuation == null && teammate != null && teammate != player) {
-            if (!teammate.alive() || !online.test(teammate.seat.id)) {
-                rejectedActions.put(player.seat.id, "You can only swap with an available teammate on an adjacent walkable tile");
-                return;
-            }
-            if (!level.adjacent(hero.pos, teammate.hero.pos)) {
-                startFollowing(player, teammate, now);
-                return;
-            }
-            if (teammate.prompt != null || level.pit[hero.pos] || level.pit[cell]
-                    || !level.passable[hero.pos] || !level.passable[cell]) {
-                rejectedActions.put(player.seat.id, "You can only swap with an available teammate on an adjacent walkable tile");
-                return;
-            }
-            hero.curAction = new HeroAction.Interact(teammate.hero);
-        } else if (continuation != null) {
+        if (teammate != null && teammate != player) {
+            // Explicit adjacent swaps use SWAP; distant teammate clicks use FOLLOW/GOTO_CELL.
+            // If two players target the same cell (or a teammate stepped onto this cell in-flight),
+            // cancel the second player's action instead of triggering an accidental swap or follow.
+            stopAutomaticAction(player);
+            return;
+        }
+        if (continuation != null) {
             hero.curAction = continuation.cellAction;
+            if (hero.curAction instanceof HeroAction.Move && activeMovedIntoCells != null) {
+                PathFinder.Path path = ((Authority.HeroAccess) hero).authorityPath();
+                int nextStep = path != null && !path.isEmpty() ? path.getFirst() : cell;
+                if (activeMovedIntoCells.contains(nextStep) && Actor.findChar(nextStep) instanceof Hero) {
+                    stopAutomaticAction(player);
+                    return;
+                }
+            }
         } else if (!hero.handle(cell)) {
             return;
         }
@@ -2233,6 +2775,84 @@ public final class DungeonWorld implements AutoCloseable {
         }
     }
 
+    private boolean canSwap(Player player, Player teammate) {
+        if (teammate == null || teammate == player || !player.alive() || !teammate.alive()
+                || !online.test(teammate.seat.id) || teammate.floor != player.floor || teammate.prompt != null) {
+            return false;
+        }
+        Level level = Dungeon.level;
+        Hero hero = player.hero;
+        int target = teammate.hero.pos;
+        return level.adjacent(hero.pos, target) && player.fov()[target] && teammate.hero.invisible <= 0
+                && !level.pit[hero.pos] && !level.pit[target] && level.passable[hero.pos] && level.passable[target];
+    }
+
+    private void swapTeammate(Player player, Player teammate) {
+        if (!canSwap(player, teammate)) {
+            rejectedActions.put(player.seat.id, "You can only swap with an available teammate on an adjacent walkable tile");
+            return;
+        }
+        Hero hero = player.hero;
+        int before = hero.pos;
+        int target = teammate.hero.pos;
+        hero.curAction = new HeroAction.Interact(teammate.hero);
+        hero.act();
+        if (hero.pos == target && teammate.hero.pos == before) {
+            stopAutomaticAction(teammate);
+        }
+    }
+
+    private PathFinder.Path gotoPath(Player player, int destination) {
+        Level level = Dungeon.level;
+        Hero hero = player.hero;
+        if (!cell(destination) || hero.pos == destination) return null;
+        Char occupant = player.fov()[destination] ? Actor.findChar(destination) : null;
+        if (occupant instanceof Hero && occupant != hero) {
+            if (level.adjacent(hero.pos, destination)) return null;
+            boolean[] passable = routeTerrain(player, false);
+            passable[destination] = false;
+            PathFinder.buildDistanceMap(hero.pos, passable);
+            int best = -1, distance = Integer.MAX_VALUE;
+            for (int offset : PathFinder.NEIGHBOURS8) {
+                int cell = destination + offset;
+                if (level.insideMap(cell) && level.adjacent(destination, cell) && passable[cell]
+                        && PathFinder.distance[cell] < distance) {
+                    best = cell;
+                    distance = PathFinder.distance[cell];
+                }
+            }
+            return best < 0 ? null : PathFinder.find(hero.pos, best, passable);
+        }
+        return movePath(player, destination);
+    }
+
+    private void gotoCellStep(Player player, AutoAction automatic, long now) {
+        Hero hero = player.hero;
+        Level level = Dungeon.level;
+        int target = automatic.target;
+        if (!cell(target) || hero.pos == target) return;
+        Char occupant = player.fov()[target] ? Actor.findChar(target) : null;
+        if (occupant instanceof Hero && occupant != hero && level.adjacent(hero.pos, target)) {
+            return; // Arrived adjacent to the teammate standing at that position; never swap.
+        }
+        PathFinder.Path path = gotoPath(player, target);
+        if (path == null || path.isEmpty()) return;
+        int step = path.getFirst();
+        if (activeMovedIntoCells != null && activeMovedIntoCells.contains(step) && Actor.findChar(step) instanceof Hero) {
+            return; // Another player just moved into our step cell; cancel cleanly.
+        }
+        if (automatic.nextStepAt == 0) hero.checkVisibleMobs();
+        int from = hero.pos, interruptsBefore = interrupts(hero), hpBefore = hero.HP;
+        hero.curAction = new HeroAction.Move(step);
+        ((Authority.HeroAccess) hero).authorityContinueAction();
+        if (hero.pos != from && hero.pos == step && hero.pos != target && hero.HP >= hpBefore) {
+            Char afterOcc = player.fov()[target] ? Actor.findChar(target) : null;
+            if (!(afterOcc instanceof Hero && afterOcc != hero && level.adjacent(hero.pos, target))) {
+                continueAfterStride(player, automatic, interruptsBefore, now, from);
+            }
+        }
+    }
+
     private static boolean heapAction(HeroAction action) {
         return action instanceof HeroAction.PickUp || action instanceof HeroAction.OpenChest || action instanceof HeroAction.Buy;
     }
@@ -2269,6 +2889,10 @@ public final class DungeonWorld implements AutoCloseable {
                 rejectedActions.put(player.seat.id, error);
                 return;
             }
+            if (action.command == Wire.Command.MOVE && activeMovedIntoCells != null
+                    && activeMovedIntoCells.contains(action.target) && Actor.findChar(action.target) instanceof Hero) {
+                return; // Another player moved onto this tile first; cancel cleanly without spending a turn.
+            }
             boolean valid = (!stairAction || mode == Wire.Mode.SPLIT) && error == null;
             access.authorityBegin();
             try {
@@ -2290,7 +2914,9 @@ public final class DungeonWorld implements AutoCloseable {
                             int terrain = Dungeon.level.map[action.target];
                             hero.curAction = terrain == Terrain.LOCKED_DOOR || terrain == Terrain.CRYSTAL_DOOR || terrain == Terrain.LOCKED_EXIT
                                     ? new HeroAction.Unlock(action.target) : new HeroAction.Move(action.target);
+                            int moveBefore = hero.pos;
                             access.authorityAct();
+                            if (hero.pos != moveBefore && activeMovedIntoCells != null) activeMovedIntoCells.add(hero.pos);
                             break;
                         case ATTACK:
                             Mob target = enemy(player, action.target);
@@ -3178,13 +3804,21 @@ public final class DungeonWorld implements AutoCloseable {
     Publication publication(int seat, int revision, int round, boolean combat, int remainingMillis,
                             Map<Integer, Wire.Decision> decisions, Map<Integer, Integer> waitRounds,
                             Map<Integer, Wire.Action> actions, boolean captureMirror, int lastPromptId, Wire.Snapshot previous) {
+        return publication(seat, revision, round, combat, remainingMillis, decisions, waitRounds,
+                Collections.emptyMap(), Collections.emptyMap(), actions, captureMirror, lastPromptId, previous);
+    }
+
+    Publication publication(int seat, int revision, int round, boolean combat, int remainingMillis,
+                            Map<Integer, Wire.Decision> decisions, Map<Integer, Integer> waitRounds,
+                            Map<Integer, Integer> memberRemaining, Map<Integer, Wire.Activity> clientActivities,
+                            Map<Integer, Wire.Action> actions, boolean captureMirror, int lastPromptId, Wire.Snapshot previous) {
         Player player = players.get(seat);
         if (closed || player == null) throw new IllegalArgumentException("Unknown seat");
         try (Authority.Scope world = authority.enter(); Authority.Scope mounted = mount(player.floor);
              Authority.Scope member = authority.route(player)) {
             boolean prepareMirror = captureMirror || authority.hasPendingEffects(player);
             Wire.Snapshot snapshot = snapshotMounted(player, revision, round, combat, remainingMillis, decisions, waitRounds,
-                    actions, prepareMirror, previous);
+                    memberRemaining, clientActivities, actions, prepareMirror, previous);
             if (!prepareMirror && authority.hasPendingEffects(player)) {
                 prepareMirrorItemIds(player);
                 prepareMirror = true;
@@ -3202,17 +3836,19 @@ public final class DungeonWorld implements AutoCloseable {
         if (closed || player == null) throw new IllegalArgumentException("Unknown seat");
         try (Authority.Scope world = authority.enter(); Authority.Scope mounted = mount(player.floor);
              Authority.Scope member = authority.route(player)) {
-            return snapshotMounted(player, revision, round, combat, remainingMillis, decisions, waitRounds, actions, false, null);
+            return snapshotMounted(player, revision, round, combat, remainingMillis, decisions, waitRounds,
+                    Collections.emptyMap(), Collections.emptyMap(), actions, false, null);
         }
     }
 
     private Wire.Snapshot snapshotMounted(Player player, int revision, int round, boolean combat, int remainingMillis,
                                           Map<Integer, Wire.Decision> decisions, Map<Integer, Integer> waitRounds,
+                                          Map<Integer, Integer> memberRemaining, Map<Integer, Wire.Activity> clientActivities,
                                           Map<Integer, Wire.Action> actions, boolean prepareMirror, Wire.Snapshot previous) {
         long start = FrameTrace.begin();
         try {
             return projectSnapshot(player, revision, round, combat, remainingMillis, decisions, waitRounds,
-                    actions, prepareMirror, previous);
+                    memberRemaining, clientActivities, actions, prepareMirror, previous);
         } finally {
             FrameTrace.end(FrameTrace.Phase.HOST_SNAPSHOT, start);
         }
@@ -3220,6 +3856,7 @@ public final class DungeonWorld implements AutoCloseable {
 
     private Wire.Snapshot projectSnapshot(Player player, int revision, int round, boolean combat, int remainingMillis,
                                           Map<Integer, Wire.Decision> decisions, Map<Integer, Integer> waitRounds,
+                                          Map<Integer, Integer> memberRemaining, Map<Integer, Wire.Activity> clientActivities,
                                           Map<Integer, Wire.Action> actions, boolean prepareMirror, Wire.Snapshot previous) {
         Level level = Dungeon.level;
         boolean reuseWorld = previous != null && !prepareMirror;
@@ -3233,7 +3870,8 @@ public final class DungeonWorld implements AutoCloseable {
         byte[] visible = reuseWorld ? previous.visible : snapshotVisibility(player.fov(), previous == null ? null : previous.visible);
         return Wire.Snapshot.projected(revision, round, Dungeon.depth, Dungeon.branch, mode, stairs,
                 level.width(), level.height(), combat, remainingMillis, tiles, entities, inventory,
-                Math.min(4, (Dungeon.depth - 1) / 5), visible, snapshotMembers(player, decisions, waitRounds, actions), previous);
+                Math.min(4, (Dungeon.depth - 1) / 5), visible,
+                snapshotMembers(player, decisions, waitRounds, memberRemaining, clientActivities, actions), previous);
     }
 
     private List<Wire.Entity> snapshotEntities(Player player, Level level) {
@@ -3316,7 +3954,10 @@ public final class DungeonWorld implements AutoCloseable {
     }
 
     private List<Wire.Member> snapshotMembers(Player player, Map<Integer, Wire.Decision> decisions,
-                                               Map<Integer, Integer> waitRounds, Map<Integer, Wire.Action> actions) {
+                                               Map<Integer, Integer> waitRounds,
+                                               Map<Integer, Integer> memberRemaining,
+                                               Map<Integer, Wire.Activity> clientActivities,
+                                               Map<Integer, Wire.Action> actions) {
         int cells = Dungeon.level.length();
         List<Wire.Member> members = new ArrayList<>(players.size());
         for (Player other : players.values()) {
@@ -3333,14 +3974,123 @@ public final class DungeonWorld implements AutoCloseable {
             }
             effects.sort(Comparator.comparingInt((Wire.Effect effect) -> effect.icon).thenComparing(effect -> effect.name));
             int hp = Math.max(0, hero.HP);
+            int shield = Math.max(0, hero.shielding());
+            int exp = Math.max(0, hero.exp);
+            int maxExp = Math.max(1, hero.maxExp());
+            int str = Math.max(0, hero.STR());
+            int subClass = hero.subClass == null ? 0 : hero.subClass.ordinal();
             int cell = sameFloor ? Math.max(0, Math.min(hero.pos, cells - 1)) : -1;
+            Wire.Decision decision = decisions.getOrDefault(other.seat.id, Wire.Decision.OFFLINE);
             Wire.Intent intent = sameFloor ? preview(player, other, actions.get(other.seat.id)) : null;
+            Wire.Activity activity = memberActivity(other, decision, clientActivities.getOrDefault(other.seat.id, Wire.Activity.NONE));
+            boolean autoActing = other.alive() && other.automatic != null;
+            int remaining = memberRemaining.getOrDefault(other.seat.id, 0);
             members.add(new Wire.Member(other.seat.id, other.seat.name, depth, branch, cell,
-                    hp, Math.max(hp, hero.HT), hero.lvl, other.seat.heroClass, hero.tier(), effects,
-                    decisions.getOrDefault(other.seat.id, Wire.Decision.OFFLINE), waitRounds.getOrDefault(other.seat.id, 0),
-                    other.seat.color, intent));
+                    hp, Math.max(hp, hero.HT), shield, hero.lvl, exp, maxExp, str,
+                    other.seat.heroClass, subClass, hero.tier(), effects,
+                    decision, waitRounds.getOrDefault(other.seat.id, 0), remaining,
+                    other.seat.color, intent, activity, autoActing));
         }
         return members;
+    }
+
+    private static Wire.Activity memberActivity(Player member, Wire.Decision decision, Wire.Activity clientActivity) {
+        if (!member.alive() || decision == Wire.Decision.OFFLINE || decision == Wire.Decision.DOWN) {
+            return Wire.Activity.NONE;
+        }
+        if (member.prompt != null) {
+            RoomPrompts.Request req = member.prompt.action;
+            if (req.alchemy || req.kind == RoomPrompts.Kind.ALCHEMY) return Wire.Activity.ALCHEMY;
+            if (req.kind == RoomPrompts.Kind.BUY || req.kind == RoomPrompts.Kind.SELL) return Wire.Activity.SHOP;
+            return Wire.Activity.PROMPT;
+        }
+        if (clientActivity != null && clientActivity != Wire.Activity.NONE) return clientActivity;
+        if (member.automatic != null) {
+            if (member.automatic.following()) return Wire.Activity.FOLLOWING;
+            if (member.automatic.grave != null) return Wire.Activity.REVIVING;
+            if (member.automatic.cellAction == null) return Wire.Activity.RESTING;
+        }
+        return Wire.Activity.NONE;
+    }
+
+    Wire.MemberProfile memberProfile(int seatId) {
+        Player target = players.get(seatId);
+        if (closed || target == null || target.hero == null || target.floor == null) return null;
+        try (Authority.Scope world = authority.enter(); Authority.Scope mounted = mount(target.floor);
+             Authority.Scope member = authority.route(target)) {
+            Hero hero = target.hero;
+            List<Wire.ProfileItem> equipment = new ArrayList<>(6);
+            addProfileItem(equipment, 0, hero.belongings.weapon);
+            addProfileItem(equipment, 1, hero.belongings.armor);
+            addProfileItem(equipment, 2, hero.belongings.artifact);
+            addProfileItem(equipment, 3, hero.belongings.misc);
+            addProfileItem(equipment, 4, hero.belongings.ring);
+            addProfileItem(equipment, 5, hero.belongings.secondWep);
+
+            List<Wire.ProfileItem> backpack = new ArrayList<>();
+            boolean lost = hero.belongings.lostInventory();
+            collectBagItems(hero.belongings.backpack, lost, backpack);
+
+            List<Wire.ProfileEffect> effects = new ArrayList<>();
+            for (Buff buff : hero.buffs()) {
+                int icon = buff.icon();
+                if (icon >= 0 && icon < BuffIndicator.NONE && effects.size() < Wire.MAX_EFFECTS) {
+                    String desc = "";
+                    try { desc = boundedRewardText(buff.desc(), Wire.MAX_EFFECT_DESC); }
+                    catch (RuntimeException ignored) { }
+                    effects.add(new Wire.ProfileEffect(icon, wireName(buff.name()), desc));
+                }
+            }
+            effects.sort(Comparator.comparingInt((Wire.ProfileEffect e) -> e.icon).thenComparing(e -> e.name));
+
+            int hp = Math.max(0, hero.HP);
+            int maxHp = Math.max(hp, hero.HT);
+            int shield = Math.max(0, hero.shielding());
+            int subClass = hero.subClass == null ? 0 : hero.subClass.ordinal();
+            return new Wire.MemberProfile(target.seat.id, wireName(target.seat.name), target.seat.heroClass, subClass,
+                    Math.max(0, Math.min(6, hero.tier())), Math.max(0, Math.min(30, hero.lvl)),
+                    Math.max(0, hero.exp), Math.max(1, hero.maxExp()), hp, maxHp, shield,
+                    Math.max(0, hero.STR()), Math.max(0, hero.STR), Math.max(0, Dungeon.gold),
+                    Math.max(1, target.floor.depth), Math.max(0, target.floor.branch),
+                    target.seat.color, equipment, backpack, effects);
+        }
+    }
+
+    private static void collectBagItems(Bag bag, boolean lost, List<Wire.ProfileItem> out) {
+        if (bag == null || bag.items == null) return;
+        for (Item item : bag.items) {
+            if (out.size() >= 128) return;
+            if (item == null || item.quantity() <= 0) continue;
+            if (lost && !item.keptThroughLostInventory()) continue;
+            if (item instanceof Bag) {
+                collectBagItems((Bag) item, lost, out);
+            } else {
+                addProfileItem(out, 6, item);
+            }
+        }
+    }
+
+    private static void addProfileItem(List<Wire.ProfileItem> out, int slot, Item item) {
+        if (item == null || item.quantity() <= 0) return;
+        String content = ContentBundles.id(item);
+        if (content == null) content = "";
+        int glowColor = 0;
+        float glowPeriod = 0f;
+        try {
+            com.shatteredpixel.shatteredpixeldungeon.sprites.ItemSprite.Glowing glow = item.glowing();
+            if (glow != null && Float.isFinite(glow.period) && glow.period > 0) {
+                glowColor = glow.color & 0xFFFFFF;
+                glowPeriod = Math.min(10f, glow.period);
+            }
+        } catch (RuntimeException ignored) { }
+        String title;
+        try { title = wireName(item.title()); }
+        catch (RuntimeException ignored) { title = wireName(item.name()); }
+        String info = "";
+        try { info = boundedRewardText(item.info(), Wire.MAX_PROFILE_INFO); }
+        catch (RuntimeException ignored) { }
+        out.add(new Wire.ProfileItem(slot, title, Math.max(1, item.quantity()), nativeImage(item), content,
+                glowColor, glowPeriod, item.level(), item.levelKnown, item.cursed, item.cursedKnown, info));
     }
 
     private Wire.Intent preview(Player viewer, Player owner, Wire.Action action) {
@@ -3348,6 +4098,14 @@ public final class DungeonWorld implements AutoCloseable {
         if (action == null) {
             AutoAction ongoing = owner.automatic;
             if (ongoing != null && canContinue(owner, ongoing)) {
+                if (ongoing.following()) {
+                    PathFinder.Path path = followPath(owner, ongoing.follow);
+                    return path == null ? null : moveIntent(viewer, owner, path.getLast(), path);
+                }
+                if (ongoing.gotoCell) {
+                    PathFinder.Path path = gotoPath(owner, ongoing.target);
+                    return path == null ? null : moveIntent(viewer, owner, path.getLast(), path);
+                }
                 if (ongoing.approachingGrave()) return graveIntent(viewer, owner, ongoing.grave);
                 if (ongoing.grave != null) {
                     int cell = ongoing.grave.cell;
@@ -3416,6 +4174,21 @@ public final class DungeonWorld implements AutoCloseable {
                 if (selected != null) detail = wireName(selected.name());
                 break;
             case OFFER_GIFT: kind = Wire.IntentKind.INTERACT; break;
+            case SWAP:
+                kind = Wire.IntentKind.INTERACT;
+                Player partner = players.get(action.target);
+                destination = partner == null || partner.floor != owner.floor ? -1 : partner.hero.pos;
+                break;
+            case FOLLOW: {
+                Player leader = players.get(action.target);
+                PathFinder.Path fPath = leader != null && canFollow(owner, leader) ? followPath(owner, leader) : null;
+                return fPath == null ? null : moveIntent(viewer, owner, fPath.getLast(), fPath);
+            }
+            case GOTO_CELL: {
+                PathFinder.Path gPath = gotoPath(owner, action.target);
+                return gPath == null ? null : moveIntent(viewer, owner, gPath.getLast(), gPath);
+            }
+            case CANCEL: return null;
             case REVIVE:
                 kind = Wire.IntentKind.INTERACT;
                 Grave grave = grave(action.target);

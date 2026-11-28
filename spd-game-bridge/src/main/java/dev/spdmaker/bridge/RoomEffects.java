@@ -129,6 +129,7 @@ public final class RoomEffects {
         void spdBridge$roomClearDeath();
         void spdBridge$roomMotion(Event cue, float rate, Callback done);
         boolean spdBridge$roomCheckMotion(boolean[] fov);
+        float spdBridge$roomMotionRemaining();
         void spdBridge$roomIdle();
         void spdBridge$roomRelink(Char replacement, boolean keepPosition);
     }

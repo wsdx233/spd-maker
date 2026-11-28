@@ -35,6 +35,7 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
     private static final long ERROR_LINGER = TimeUnit.SECONDS.toNanos(1);
     // Soft limit: finish an indivisible actor, transition or seat projection before yielding.
     private static final long HOST_SLICE = TimeUnit.MILLISECONDS.toNanos(5);
+    private static final long WALK_COALESCE_WINDOW = TimeUnit.MILLISECONDS.toNanos(35);
 
     private final String version;
     private final Long fixedSeed;
@@ -67,6 +68,9 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
     private long nextSnapshot;
     private boolean tickingSnapshot;
     private boolean dirty;
+    private int hostSeatId;
+    private String activeSaveId;
+    private String activeSaveName;
     private volatile boolean closed;
     private String failure;
 
@@ -121,6 +125,80 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
     public InetSocketAddress address() { return endpoint.address(); }
     public String failure() { return failure; }
     public boolean closed() { return closed; }
+    public boolean canSave() { return !closed && world != null && !defeated; }
+    public String activeSaveId() { return activeSaveId; }
+    public String activeSaveName() { return activeSaveName; }
+
+    /** Restore a saved multiplayer expedition on the room owner thread before connecting clients. */
+    public void restoreFromSave(MultiplayerSave.Loaded loaded) throws IOException {
+        if (owner == null) owner = Thread.currentThread();
+        checkOwner();
+        if (closed || world != null || !players.isEmpty()) throw new IOException("Room is already initialized");
+        Wire.ModMismatch mismatch = RoomRules.requiredModMismatch(loaded.summary.requiredMods, requiredMods);
+        if (mismatch != null) throw new IOException("Required Lua mods do not match this save");
+        int maxId = 0;
+        for (Wire.VacantSeat seat : loaded.summary.seats) {
+            Player member = new Player(seat.id, seat.name, seat.heroClass, seat.color);
+            member.joined = true;
+            member.expires = Long.MAX_VALUE;
+            players.put(member.id, member);
+            if (seat.id > maxId) maxId = seat.id;
+        }
+        nextId = Math.max(nextId, maxId + 1);
+        hostSeatId = loaded.summary.hostSeatId;
+        activeSaveId = loaded.summary.id;
+        activeSaveName = loaded.summary.name;
+        world = DungeonWorld.loadFromBundle(loaded.world, mode, combatMode, id -> {
+            Player member = players.get(id);
+            return member != null && online(member);
+        });
+        run = 1;
+        defeated = world.defeated();
+        syncWindows(System.nanoTime());
+        worldChanged();
+    }
+
+    /** Save the active multiplayer expedition to a new or existing local slot on the owner thread. */
+    public MultiplayerSave.Summary saveGame(String saveId, String saveName) throws IOException {
+        if (owner == null) owner = Thread.currentThread();
+        checkOwner();
+        if (closed || world == null || defeated) throw new IOException("No active expedition to save");
+        // Settle any in-progress host turn slice before snapshotting the world.
+        while (windowPass.remaining != null) advanceWindows(System.nanoTime(), -1, 0);
+        String id = saveId != null && MultiplayerSave.validSaveId(saveId) ? saveId : MultiplayerSave.newSaveId();
+        String label = saveName == null ? "" : saveName.trim();
+        if (label.isEmpty()) label = defaultSaveName();
+        int currentHostSeat = hostSeatId;
+        for (Connection connection : peers.values()) {
+            if (isLocal(connection) && connection.player != null) {
+                currentHostSeat = connection.player.id;
+                break;
+            }
+        }
+        if (currentHostSeat <= 0) {
+            Player lead = leader();
+            currentHostSeat = lead != null ? lead.id : players.keySet().iterator().next();
+        }
+        com.watabou.utils.Bundle worldBundle = world.saveToBundle();
+        MultiplayerSave.Summary summary = new MultiplayerSave.Summary(
+                id, label, version, System.currentTimeMillis(), mode, combatMode,
+                currentHostSeat, world.maxDepth(), requiredMods, world.allSeatSummaries());
+        MultiplayerSave.save(summary, worldBundle);
+        hostSeatId = currentHostSeat;
+        activeSaveId = id;
+        activeSaveName = label;
+        broadcast(new Wire.Message(0, "Room", "The host saved the expedition."));
+        return summary;
+    }
+
+    public String defaultSaveName() {
+        if (world == null) return "Save";
+        int depth = world.maxDepth();
+        Player lead = leader();
+        String leadName = lead != null ? lead.name
+                : (players.isEmpty() ? "Party" : players.values().iterator().next().name);
+        return "F" + depth + " · " + leadName + (players.size() > 1 ? " (" + players.size() + ")" : "");
+    }
 
     public interface LocalListener extends NettyTransport.Listener {
         boolean receivedSnapshot(NettyTransport.Peer peer, Wire.Snapshot snapshot);
@@ -320,6 +398,18 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
             }
         } else if (incoming instanceof Wire.WaitMe) {
             waitMe(player, (Wire.WaitMe) incoming, now);
+        } else if (incoming instanceof Wire.SetActivity) {
+            Wire.Activity next = ((Wire.SetActivity) incoming).activity;
+            if (world != null && onlineHero(player) && player.activity != next) {
+                player.activity = next;
+                dirty = true;
+            }
+        } else if (incoming instanceof Wire.InspectMember) {
+            if (world != null && online(player) && now - connection.lastInspect >= PING_COOLDOWN) {
+                connection.lastInspect = now;
+                Wire.MemberProfile profile = world.memberProfile(((Wire.InspectMember) incoming).seatId);
+                if (profile != null) send(connection, profile);
+            }
         } else {
             throw new IOException("Unexpected client packet");
         }
@@ -341,6 +431,12 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
     private void act(Player player, Wire.Action action, long now) {
         Window window = acceptingWindow(player, action.round, action.depth, action.branch, now);
         if (window == null) return;
+        if (action.command == Wire.Command.CANCEL) {
+            boolean cleared = window.actions.remove(player.id) != null;
+            stopAutomaticAction(player);
+            if (cleared) dirty = true;
+            return;
+        }
         if (action.command == Wire.Command.TALENT) {
             if (window.actions.containsKey(player.id)) return;
             String error = world.upgradeTalent(player.id, action);
@@ -457,6 +553,13 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
                 return;
             }
         } else if (world != null) {
+            if (isLocal(connection) && hostSeatId > 0) {
+                Player preferred = players.get(hostSeatId);
+                if (preferred != null && preferred.connection == null) {
+                    takeOverSeat(connection, preferred, name, now);
+                    return;
+                }
+            }
             List<Wire.VacantSeat> vacant = vacantSeats();
             if (vacant.isEmpty()) {
                 reject(connection, "This expedition has already started", now);
@@ -601,6 +704,9 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         world.close();
         world = null;
         defeated = false;
+        activeSaveId = null;
+        activeSaveName = null;
+        hostSeatId = 0;
         // Free seats that were left vacant during the ended expedition.
         players.values().removeIf(member -> member.connection == null);
         // Keep the lobby roster, resume tokens, transports, and shared packs. Mirrors and prompts
@@ -797,6 +903,7 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
     }
 
     private void queueAutomaticSteps(LevelWorldContext floor, Window window, long now, int localPresentedRevision) {
+        boolean queuedAnyWalker = false;
         for (Player player : players.values()) {
             if (!onlineHero(player) || world.currentFloor(player.id) != floor || world.incapacitated(player.id)
                     || window.actions.containsKey(player.id) || isWaiting(window, player)
@@ -807,13 +914,34 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
                 pace = localPresentedRevision != 0 && localPresentedRevision == player.connection.mirrorRevision
                         ? DungeonWorld.WalkPace.LANDED : DungeonWorld.WalkPace.REPLAYING;
             }
+            boolean walking = world.isAutomaticWalking(player.id);
             Wire.Action step = world.nextAutomaticStep(player.id, window.token(player.id), window.depth, window.branch, now, pace);
             if (step != null) {
                 window.startClock(now);
                 window.actions.put(player.id, step);
                 dirty = true;
+                if (walking) queuedAnyWalker = true;
             } else if (!world.hasAutomaticAction(player.id)) {
                 worldChanged(); // nextAutomaticStep cancelled an interrupted action.
+            }
+        }
+        // Coalesce other walking teammates whose next stride is within WALK_COALESCE_WINDOW
+        // into the same server tick so party members lock into a synchronized smooth beat.
+        if (queuedAnyWalker) {
+            for (Player player : players.values()) {
+                if (!onlineHero(player) || world.currentFloor(player.id) != floor || world.incapacitated(player.id)
+                        || window.actions.containsKey(player.id) || isWaiting(window, player)
+                        || !world.isAutomaticWalking(player.id)) continue;
+                if (localPresentedRevision >= 0 && isLocal(player.connection)
+                        && canPaceLocalWalk(floor, window, player)) continue;
+                if (!world.walkStepDueSoon(player.id, now, WALK_COALESCE_WINDOW)) continue;
+                Wire.Action step = world.nextAutomaticStep(player.id, window.token(player.id), window.depth, window.branch,
+                        now, DungeonWorld.WalkPace.LANDED);
+                if (step != null) {
+                    window.startClock(now);
+                    window.actions.put(player.id, step);
+                    dirty = true;
+                }
             }
         }
     }
@@ -868,6 +996,7 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
 
     private void forgetAction(Player player) {
         player.waitRounds = 0;
+        player.activity = Wire.Activity.NONE;
         if (world == null) return;
         world.clearPrompt(player.id);
         world.forgetGiftOffers(player.id);
@@ -932,7 +1061,7 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         while (pass.projected < pass.count) {
             Connection connection = pass.seats[pass.projected++];
             connection.publication = project(pass, connection);
-            if (sliceSpent(sliceDeadline)) return;
+            if (pass.projected < pass.count && sliceSpent(sliceDeadline)) return;
         }
         while (pass.sent < pass.count) {
             Connection connection = pass.seats[pass.sent++];
@@ -977,10 +1106,26 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         }
         PublicationPass pass = new PublicationPass(sequence, now);
         for (Player player : players.values()) {
-            Wire.Decision decision = decisionFor(player, windows.get(world.currentFloor(player.id)));
+            Window window = windows.get(world.currentFloor(player.id));
+            Wire.Decision decision = decisionFor(player, window);
             pass.decisions.put(player.id, decision);
             if (decision != Wire.Decision.OFFLINE && decision != Wire.Decision.DOWN && player.waitRounds > 0) {
                 pass.waitRounds.put(player.id, player.waitRounds);
+            }
+            if (decision != Wire.Decision.OFFLINE && decision != Wire.Decision.DOWN
+                    && player.activity != Wire.Activity.NONE) {
+                pass.activities.put(player.id, player.activity);
+            }
+            if (window != null && (decision == Wire.Decision.THINKING || decision == Wire.Decision.WAIT_ME)) {
+                long deadline = deadline(window, player);
+                if (deadline != Long.MAX_VALUE) {
+                    long nanos = Math.max(0L, deadline - now);
+                    int left = (int) TimeUnit.NANOSECONDS.toMillis(nanos + 999_999L);
+                    if (left > 0) {
+                        pass.remaining.put(player.id, left);
+                        tickingSnapshot = true;
+                    }
+                }
             }
             if (online(player)) pass.seats[pass.count++] = player.connection;
         }
@@ -998,20 +1143,12 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         Player player = connection.player;
         Window window = windows.get(world.currentFloor(player.id));
         boolean combat = window != null && window.combat;
-        Wire.Decision decision = pass.decisions.get(player.id);
-        int left = 0;
-        if (window != null && (decision == Wire.Decision.THINKING || decision == Wire.Decision.WAIT_ME)) {
-            long deadline = deadline(window, player);
-            if (deadline != Long.MAX_VALUE) {
-                long nanos = Math.max(0L, deadline - pass.now);
-                left = (int) TimeUnit.NANOSECONDS.toMillis(nanos + 999_999L);
-                if (left > 0) tickingSnapshot = true;
-            }
-        }
+        int left = pass.remaining.getOrDefault(player.id, 0);
         boolean capture = connection.mirror == null || connection.mirrorWorldVersion != worldVersion;
         // Snapshot assigns item IDs before mirror capture in the same authority mount.
         return world.publication(player.id, pass.sequence, window == null ? 0 : window.token(player.id),
-                combat, left, pass.decisions, pass.waitRounds, window == null ? Collections.emptyMap() : window.actions,
+                combat, left, pass.decisions, pass.waitRounds, pass.remaining, pass.activities,
+                window == null ? Collections.emptyMap() : window.actions,
                 capture, connection.promptId, connection.snapshot);
     }
 
@@ -1147,6 +1284,8 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         final long now;
         final Map<Integer, Wire.Decision> decisions = new LinkedHashMap<>();
         final Map<Integer, Integer> waitRounds = new LinkedHashMap<>();
+        final Map<Integer, Integer> remaining = new LinkedHashMap<>();
+        final Map<Integer, Wire.Activity> activities = new LinkedHashMap<>();
         final Connection[] seats = new Connection[Wire.MAX_PLAYERS];
         int count, projected, sent;
 
@@ -1231,6 +1370,7 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         long lastChat;
         long lastPing;
         long lastMark;
+        long lastInspect;
         int packIndex;
         int ack;
         int sent;
@@ -1266,6 +1406,7 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
         boolean joined;
         long expires;
         int waitRounds;
+        Wire.Activity activity = Wire.Activity.NONE;
         Player(int id, String name, int heroClass, int color) {
             this.id = id;
             this.name = name;

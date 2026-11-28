@@ -5,7 +5,7 @@ import java.util.List;
 
 /** Places top-anchored rail contents in the first uninterrupted lane below the native header. */
 final class HudRails {
-    static final int GAP = 2, HEADER = 14, ROW = 24, ROSTER_WIDTH = 94;
+    static final int GAP = 2, HEADER = 14, ROW = 32, ROSTER_WIDTH = 108;
 
     private HudRails() { }
 

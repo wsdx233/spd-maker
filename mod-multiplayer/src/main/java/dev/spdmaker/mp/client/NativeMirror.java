@@ -194,6 +194,8 @@ final class NativeMirror {
     private boolean bossBleeding;
     private RoomMusic playing;
 
+    int heroId() { return heroId; }
+
     int itemId(Item item) { return itemIds.getOrDefault(item, 0); }
     boolean hasItem(int id) { return inventory.containsKey(id); }
 
@@ -211,6 +213,13 @@ final class NativeMirror {
     HeroSprite partySprite(int seat) {
         for (Ally ally : allies.values()) if (ally.seat == seat) return ally.sprite;
         return null;
+    }
+
+    int allySeat(int actorId) {
+        Ally ally = allies.get(actorId);
+        if (ally != null) return ally.seat;
+        for (AllyData data : allyData) if (data.id == actorId) return data.seat;
+        return 0;
     }
 
     List<AllyData> visibleAllies() {
@@ -1180,6 +1189,7 @@ final class NativeMirror {
 
         if (changedJournal && (changedRecords(lastJournal, journal, "records") || changedRecords(lastJournal, journal, "next_custom_id"))) {
             Notes.restoreFromBundle(MirrorBundles.wrap(journal));
+            GameScene.updateKeyDisplay();
         }
         if (sprite != null) {
             if (!alive && hero.isAlive()) {

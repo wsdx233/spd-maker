@@ -143,6 +143,25 @@ abstract class NativeGameSceneMixin implements NativePlay.SceneAccess, HudRender
         if (NativePlay.active()) ci.cancel();
     }
 
+    @Inject(method = "cancel()Z", at = @At("HEAD"), cancellable = true)
+    private static void spdBridge$cancelRoomAction(CallbackInfoReturnable<Boolean> cir) {
+        NativePlay.Controller controller = NativePlay.controller();
+        if (controller != null && controller.cancel()) {
+            cir.setReturnValue(true);
+        }
+    }
+
+    @Override public com.shatteredpixel.shatteredpixeldungeon.ui.Window topWindow() {
+        List<Gizmo> children = ((MenuAccess.Children) this).spdBridge$members();
+        for (int i = children.size() - 1; i >= 0; i--) {
+            Gizmo child = children.get(i);
+            if (child instanceof com.shatteredpixel.shatteredpixeldungeon.ui.Window && child.alive && child.visible) {
+                return (com.shatteredpixel.shatteredpixeldungeon.ui.Window) child;
+            }
+        }
+        return null;
+    }
+
     @Inject(method = "getObjectsAtCell(I)Ljava/util/ArrayList;", at = @At("RETURN"))
     private static void spdBridge$appendTeammates(int cell, CallbackInfoReturnable<ArrayList<Object>> cir) {
         NativePlay.Controller room = NativePlay.controller();

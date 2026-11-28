@@ -36,6 +36,8 @@ public final class RoomMessagesTest {
         assertEquals("Alice 重新加入了冒险。", RoomMessages.notice("Alice rejoined the expedition."));
         assertEquals("Bob 接替了 Alice 的角色。", RoomMessages.notice("Bob took over Alice's hero."));
         assertEquals("该角色已不可用", RoomMessages.notice("That hero is no longer available"));
+        assertEquals("房主已保存多人存档。", RoomMessages.notice("The host saved the expedition."));
+        assertEquals("当前启用的必需 Lua 模组与该存档不匹配", RoomMessages.notice("Required Lua mods do not match this save"));
         assertEquals("自定义消息", RoomMessages.notice("自定义消息"));
     }
 

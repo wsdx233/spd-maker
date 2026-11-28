@@ -63,9 +63,18 @@ import java.util.function.IntFunction;
 
 /** Render-thread timeline. The final snapshot is committed only after its causal cues play. */
 final class NativeEffects {
+    interface CardEventListener {
+        void onAllyPickup(int actorId, Event event);
+        void onAllyAttack(int actorId, Event event);
+        void onAllyDamage(int actorId, int amount);
+    }
+
     private static final int MAX_REPLAY = 128, MAX_ACTIVE = 128;
     // Keep retirement tombs through the causal frame even if the owned corpse has already gone.
     private final ArrayDeque<Event> events = new ArrayDeque<>();
+    private CardEventListener cardListener;
+
+    void setCardListener(CardEventListener listener) { cardListener = listener; }
     private final Set<CharSprite> deadSprites = new HashSet<>();
     private final Map<CharSprite, Float> idleAfter = new HashMap<>();
     private final List<DelayedSound> sounds = new ArrayList<>();
@@ -144,14 +153,51 @@ final class NativeEffects {
     boolean playing() { return !motions.isEmpty() || barrier != null || !events.isEmpty(); }
 
     boolean canCommit(NativeMirror.Frame frame) {
+        return canCommit(frame, false);
+    }
+
+    boolean canCommit(NativeMirror.Frame frame, boolean allowHeroRetain) {
         if (!events.isEmpty() || !barrierFinished()) return false;
-        // A trailing enemy stride can finish as art after its state commits. Its own next
-        // stride and all later impact cues still wait for the same live motion slot.
+        // A trailing ally/mob stride can finish as art after its state commits. The local hero
+        // only retains its motion across a commit when another actor's queued motion can start
+        // in parallel right away; otherwise landing commits cleanly at finishUpdate.
+        CharSprite heroSprite = Dungeon.hero == null ? null : Dungeon.hero.sprite;
         for (int i = 0; i < motions.size(); i++) {
             Motion step = motions.get(i);
+            if (!allowHeroRetain && step.sprite == heroSprite) return false;
             if (!frame.retainsMotion(step.cue, step.sprite)) return false;
         }
         return true;
+    }
+
+    boolean hasIndependentMotion(MirrorState later, int afterRevision, int heroActorId) {
+        Level level = Dungeon.level;
+        if (later == null || level == null || later.revision <= afterRevision
+                || later.depth != Dungeon.depth || later.branch != Dungeon.branch) return false;
+        for (MirrorState.EffectFrame section : later.effectsAfter(afterRevision)) {
+            List<Event> cues;
+            try {
+                cues = section.cues(level.length());
+            } catch (java.io.IOException ignored) {
+                return false;
+            }
+            for (Event event : cues) {
+                if (orderedBoundary(event)) return false;
+                if (RoomEffects.motion(event.kind) && event.actor != 0 && event.actor != heroActorId) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    float heroMoveRemaining() {
+        if (!barrierFinished() || !events.isEmpty()) return Float.POSITIVE_INFINITY;
+        if (Dungeon.hero == null || Dungeon.hero.sprite == null) return 0f;
+        Event cue = motion(Dungeon.hero.sprite);
+        if (cue == null) return 0f;
+        if (cue.kind != Kind.MOVE) return Float.POSITIVE_INFINITY;
+        return ((SpritePresentation) Dungeon.hero.sprite).spdBridge$roomMotionRemaining();
     }
 
     boolean heroMoving() {
@@ -308,13 +354,25 @@ final class NativeEffects {
                     if (length > 0 && event.kind != Kind.OPERATE && event.kind != Kind.ZAP) {
                         barrier = new Barrier(Game.timeTotal + length);
                     }
+                    if (cardListener != null && (event.kind == Kind.ATTACK || event.kind == Kind.ZAP)
+                            && actor instanceof Hero && actor != Dungeon.hero && event.actor > 0) {
+                        cardListener.onAllyAttack(event.actor, event);
+                    }
                     break;
                 }
                 case READ:
                     if (sprite instanceof RoomEffects.HeroPresentation) ((RoomEffects.HeroPresentation) sprite).spdBridge$roomRead();
                     break;
                 case HEALTH:
-                    if (actor != null) actor.HP = Math.min(actor.HT, event.value);
+                    if (actor != null) {
+                        int prevHp = actor.HP;
+                        int nextHp = Math.min(actor.HT, event.value);
+                        actor.HP = nextHp;
+                        if (cardListener != null && actor instanceof Hero && actor != Dungeon.hero
+                                && event.actor > 0 && nextHp < prevHp) {
+                            cardListener.onAllyDamage(event.actor, prevHp - nextHp);
+                        }
+                    }
                     break;
                 case IDENTIFY:
                     if (active.size() < MAX_ACTIVE) {
@@ -338,9 +396,15 @@ final class NativeEffects {
                     break;
                 case PROJECTILE:
                     if (active.size() < MAX_ACTIVE) replayProjectile(event, sprite, rate);
+                    if (cardListener != null && actor instanceof Hero && actor != Dungeon.hero && event.actor > 0) {
+                        cardListener.onAllyAttack(event.actor, event);
+                    }
                     break;
                 case WAND_MISSILE: case WAND_BEAM:
                     if (active.size() < MAX_ACTIVE) replayWandCast(event, sprite, level, rate);
+                    if (cardListener != null && actor instanceof Hero && actor != Dungeon.hero && event.actor > 0) {
+                        cardListener.onAllyAttack(event.actor, event);
+                    }
                     break;
                 case LIGHTNING:
                     if (active.size() < MAX_ACTIVE) replayLightning(event, sprite, actors, level);
@@ -583,6 +647,9 @@ final class NativeEffects {
             GameScene.effect(art);
             if (art.parent != null) active.add(new Active(event, art, null, .35f));
             else art.destroy();
+        }
+        if (cardListener != null && actor != Dungeon.hero && event.actor > 0) {
+            cardListener.onAllyPickup(event.actor, event);
         }
     }
 
@@ -983,7 +1050,7 @@ final class NativeEffects {
         Motion(Event cue, CharSprite sprite) { this.cue = cue; this.sprite = sprite; }
 
         @Override public void call() {
-            if (motions.remove(this)) idleAfter.put(sprite, Game.timeTotal + .065f);
+            if (motions.remove(this)) idleAfter.put(sprite, Game.timeTotal + .085f);
         }
     }
 

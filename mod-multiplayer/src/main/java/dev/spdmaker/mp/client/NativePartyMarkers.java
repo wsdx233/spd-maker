@@ -1,5 +1,6 @@
 package dev.spdmaker.mp.client;
 
+import com.badlogic.gdx.graphics.Pixmap;
 import com.shatteredpixel.shatteredpixeldungeon.Dungeon;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.HeroClass;
 import com.shatteredpixel.shatteredpixeldungeon.levels.Level;
@@ -11,9 +12,12 @@ import com.shatteredpixel.shatteredpixeldungeon.tiles.DungeonTilemap;
 import com.shatteredpixel.shatteredpixeldungeon.ui.BuffIcon;
 import com.shatteredpixel.shatteredpixeldungeon.ui.BuffIndicator;
 import com.shatteredpixel.shatteredpixeldungeon.ui.HealthBar;
-import com.shatteredpixel.shatteredpixeldungeon.ui.Icons;
 import com.shatteredpixel.shatteredpixeldungeon.ui.RenderedTextBlock;
+import com.watabou.gltextures.SmartTexture;
+import com.watabou.gltextures.TextureCache;
 import com.watabou.noosa.Camera;
+import com.watabou.noosa.ColorBlock;
+import com.watabou.noosa.Game;
 import com.watabou.noosa.Group;
 import com.watabou.noosa.Image;
 import com.watabou.noosa.RenderedText;
@@ -21,8 +25,14 @@ import com.watabou.utils.DeviceCompat;
 import com.watabou.utils.RectF;
 import dev.spdmaker.mp.protocol.Wire;
 
+import static dev.spdmaker.mp.client.HudText.text;
+
 /** Non-interactive party annotations over the original scene; never creates actors. */
 final class NativePartyMarkers extends Group {
+    private static final float ARROW_LOGICAL = 11f;
+    private static final int ARROW_SCALE = 6;
+    private static final float ARROW_BORDER = 1.45f;
+
     private final Marker[] markers = new Marker[Wire.MAX_PLAYERS - 1];
     private final TombMarker[] tombs = new TombMarker[Wire.MAX_PLAYERS];
     private Wire.Snapshot tombView;
@@ -91,7 +101,6 @@ final class NativePartyMarkers extends Group {
 
         TombMarker() {
             visible = false;
-            // Use PixelScene's font scale without rebuilding a text block as the camera pans.
             int zoom = Math.round(PixelScene.defaultZoom * DeviceCompat.getRealPixelScaleX());
             name = new RenderedText(5 * zoom);
             name.scale.set(1f / zoom);
@@ -149,21 +158,29 @@ final class NativePartyMarkers extends Group {
 
     private final class Marker extends Group {
         private final RenderedTextBlock name = PixelScene.renderTextBlock(5);
+        private final ColorBlock distBg = new ColorBlock(1, 1, 0xB810141B);
+        private final RenderedTextBlock distLabel = PixelScene.renderTextBlock(5);
         private final HealthBar health = new HealthBar();
-        private final Image arrow = Icons.RIGHTARROW.get();
+        private final Image arrow = new Image();
         private final BuffIcon[] icons = new BuffIcon[3];
         private final int[] iconIds = {-1, -1, -1};
+        private Object arrowKey;
+        private int arrowColor = -1;
         private Wire.Member last;
         private float ratio;
+        private int lastEdgeTiles = -2;
+        private com.shatteredpixel.shatteredpixeldungeon.messages.Languages lastLang;
 
         Marker() {
             visible = false;
             name.setHightlighting(false);
-            arrow.origin.set(arrow.width() / 2, arrow.height() / 2);
+            distLabel.setHightlighting(false);
             health.setSize(16, 2);
             add(health);
             for (int i = 0; i < icons.length; i++) add(icons[i] = new BuffIcon(BuffIndicator.NONE, false));
             add(arrow);
+            add(distBg);
+            add(distLabel);
             add(name);
         }
 
@@ -171,17 +188,31 @@ final class NativePartyMarkers extends Group {
             if (name.left() != x || name.top() != y) name.setPos(x, y);
         }
 
+        private void ensureArrow(int rgb) {
+            if (arrowKey != null && arrowColor == rgb) return;
+            if (arrowKey != null) TextureCache.remove(arrowKey);
+            arrowColor = rgb;
+            Pixmap pixmap = drawChunkyArrow(rgb);
+            arrowKey = pixmap;
+            SmartTexture texture = TextureCache.get(pixmap);
+            texture.filter(SmartTexture.LINEAR, SmartTexture.LINEAR);
+            arrow.texture(texture);
+            arrow.origin.set(arrow.width / 2f, arrow.height / 2f);
+            arrow.scale.set(ARROW_LOGICAL / arrow.width, ARROW_LOGICAL / arrow.height);
+        }
+
         void place(Wire.Member member, HeroSprite sprite) {
             visible = true;
+            int color = NativePartyOverlay.color(member);
             if (last != member) {
                 if (last == null || last.level != member.level || !last.name.equals(member.name)) {
                     name.text(RoomScene.display(member.name, 10) + " Lv" + member.level);
                 }
                 if (last == null || last.color != member.color) {
-                    int color = NativePartyOverlay.color(member);
                     name.hardlight(color);
-                    arrow.hardlight(color);
+                    distLabel.hardlight(0xFFF2D0);
                 }
+                ensureArrow(color);
                 float nextRatio = member.maxHp == 0 ? 0 : (float) member.hp / member.maxHp;
                 if (last == null || nextRatio != ratio) health.level(ratio = nextRatio);
                 for (int i = 0; i < icons.length; i++) {
@@ -197,25 +228,66 @@ final class NativePartyMarkers extends Group {
             float worldY = sprite != null ? sprite.y : (member.cell / width + .5f) * DungeonTilemap.SIZE;
             float x = ((worldX - world.scroll.x) * world.zoom + world.x - ui.x) / ui.zoom + ui.scroll.x;
             float y = ((worldY - world.scroll.y) * world.zoom + world.y - ui.y) / ui.zoom + ui.scroll.y;
-            float left = insets.left + 12, right = ui.width - insets.right - 12;
-            float top = insets.top + 24, bottom = ui.height - insets.bottom - 24;
+            float left = insets.left + 14, right = ui.width - insets.right - 14;
+            float top = insets.top + 26, bottom = ui.height - insets.bottom - 26;
             boolean overhead = sprite != null && sprite.isVisible() && x >= left && x <= right && y >= top && y <= bottom;
             arrow.visible = !overhead;
             health.visible = overhead;
             if (overhead) {
+                distBg.visible = distLabel.visible = false;
                 placeLabel(PixelScene.align(ui, x - name.width() / 2), PixelScene.align(ui, y - 10));
                 float hx = PixelScene.align(ui, x - 8), hy = PixelScene.align(ui, y - 3);
                 if (health.left() != hx || health.top() != hy) health.setPos(hx, hy);
             } else {
-                float dx = x - ui.width / 2, dy = y - ui.height / 2;
-                float edge = Math.max(Math.abs(dx) / Math.max(1, (right - left) / 2),
-                        Math.abs(dy) / Math.max(1, (bottom - top) / 2));
-                float arrowX = clamp(ui.width / 2 + dx / Math.max(1, edge), left, right);
-                float arrowY = clamp(ui.height / 2 + dy / Math.max(1, edge), top, bottom);
-                arrow.x = arrowX - arrow.width() / 2;
-                arrow.y = arrowY - arrow.height() / 2;
+                float dx = x - ui.width / 2f, dy = y - ui.height / 2f;
+                float edge = Math.max(Math.abs(dx) / Math.max(1f, (right - left) / 2f),
+                        Math.abs(dy) / Math.max(1f, (bottom - top) / 2f));
+                float arrowX = clamp(ui.width / 2f + dx / Math.max(1f, edge), left, right);
+                float arrowY = clamp(ui.height / 2f + dy / Math.max(1f, edge), top, bottom);
+                float dirLen = (float) Math.hypot(dx, dy);
+                float ux = dirLen > 0.001f ? dx / dirLen : 1f;
+                float uy = dirLen > 0.001f ? dy / dirLen : 0f;
+                float bob = (float) Math.sin(Game.timeTotal * 4.5f + member.color) * 1.1f;
+                float drawX = arrowX + ux * bob;
+                float drawY = arrowY + uy * bob;
+                arrow.x = drawX - arrow.origin.x;
+                arrow.y = drawY - arrow.origin.y;
                 arrow.angle = (float) Math.toDegrees(Math.atan2(dy, dx));
-                placeLabel(clamp(arrowX - name.width() / 2, insets.left + 2, ui.width - insets.right - name.width() - 2), arrowY + 6);
+
+                // Distance in tiles from camera visible edge to teammate world position.
+                float viewLeft = world.scroll.x, viewRight = world.scroll.x + world.width;
+                float viewTop = world.scroll.y, viewBottom = world.scroll.y + world.height;
+                float outX = worldX < viewLeft ? viewLeft - worldX : (worldX > viewRight ? worldX - viewRight : 0f);
+                float outY = worldY < viewTop ? viewTop - worldY : (worldY > viewBottom ? worldY - viewBottom : 0f);
+                float outDist = (float) Math.hypot(outX, outY);
+                int edgeTiles = outDist <= 0.5f ? 0 : Math.max(1, (int) Math.ceil(outDist / DungeonTilemap.SIZE));
+
+                var lang = com.shatteredpixel.shatteredpixeldungeon.messages.Messages.lang();
+                if (edgeTiles != lastEdgeTiles || lang != lastLang) {
+                    lastEdgeTiles = edgeTiles;
+                    lastLang = lang;
+                    if (edgeTiles > 0) distLabel.text(text("edge_tiles", edgeTiles));
+                    else distLabel.text("");
+                }
+
+                float labelY = arrowY + 7f;
+                float maxLabelBottom = ui.height - insets.bottom - 14f;
+                if (labelY > maxLabelBottom) labelY = arrowY - 14f;
+
+                float nameX = clamp(arrowX - name.width() / 2f, insets.left + 2, ui.width - insets.right - name.width() - 2);
+                placeLabel(PixelScene.align(ui, nameX), PixelScene.align(ui, labelY));
+
+                distLabel.visible = distBg.visible = edgeTiles > 0;
+                if (edgeTiles > 0) {
+                    float dw = distLabel.width() + 4f;
+                    float dh = distLabel.height() + 2f;
+                    float dxPos = clamp(arrowX - dw / 2f, insets.left + 2, ui.width - insets.right - dw - 2);
+                    float dyPos = labelY > arrowY ? name.bottom() + 1f : name.top() - dh - 1f;
+                    distBg.x = PixelScene.align(ui, dxPos);
+                    distBg.y = PixelScene.align(ui, dyPos);
+                    distBg.size(dw, dh);
+                    distLabel.setPos(PixelScene.align(ui, dxPos + 2f), PixelScene.align(ui, dyPos + 1f));
+                }
             }
             int count = Math.min(icons.length, member.effects.size());
             for (int i = 0; i < icons.length; i++) {
@@ -227,6 +299,77 @@ final class NativePartyMarkers extends Group {
                 }
             }
         }
+
+        @Override public synchronized void destroy() {
+            super.destroy();
+            if (arrowKey != null) {
+                TextureCache.remove(arrowKey);
+                arrowKey = null;
+            }
+        }
+    }
+
+    /** Self-drawn solid short chunky arrow with thick dark outline (pointing right at angle 0). */
+    private static Pixmap drawChunkyArrow(int rgb) {
+        int size = Math.round(ARROW_LOGICAL * ARROW_SCALE);
+        Pixmap pixmap = new Pixmap(size, size, Pixmap.Format.RGBA8888);
+        pixmap.setBlending(Pixmap.Blending.None);
+        int outlineRgb = 0x14171F;
+        float half = ARROW_LOGICAL / 2f;
+        float sample = 1f / ARROW_SCALE;
+
+        // Compact chunky notched chevron-arrowhead pointing +X:
+        // Tip (4.2, 0), Outer wing (-3.4, ±4.1), Inner back notch (-1.4, 0)
+        float tipX = 4.2f, tipY = 0f;
+        float wingX = -3.4f, wingY = 4.1f;
+        float notchX = -1.4f, notchY = 0f;
+
+        for (int py = 0; py < size; py++) {
+            float y = Math.abs((py + 0.5f) / ARROW_SCALE - half);
+            for (int px = 0; px < size; px++) {
+                float x = (px + 0.5f) / ARROW_SCALE - half;
+                // Signed distance to the upper half-triangle (tip, wing, notch) mirrored across y=0.
+                float dOuter = edgeSignedDist(x, y, tipX, tipY, wingX, wingY);
+                float dBack = edgeSignedDist(x, y, wingX, wingY, notchX, notchY);
+                // Inside when on the interior side of both outer edge and back notch edge.
+                float sd;
+                if (dOuter <= 0f && dBack <= 0f) {
+                    sd = Math.max(dOuter, dBack); // negative inside
+                } else {
+                    float d1 = segmentDist(x, y, tipX, tipY, wingX, wingY);
+                    float d2 = segmentDist(x, y, wingX, wingY, notchX, notchY);
+                    sd = Math.min(d1, d2);
+                }
+                // Fill region: sd <= -ARROW_BORDER -> solid rgb; outline: -ARROW_BORDER < sd <= 0 -> outlineRgb
+                float coverage = Math.max(0f, Math.min(1f, (-sd) / sample + 0.5f));
+                int alpha = Math.round(255f * coverage);
+                if (alpha <= 0) {
+                    pixmap.drawPixel(px, py, 0);
+                } else {
+                    int col = sd <= -ARROW_BORDER ? rgb : outlineRgb;
+                    pixmap.drawPixel(px, py, (col << 8) | alpha);
+                }
+            }
+        }
+        return pixmap;
+    }
+
+    /** Positive outside (to the left of directed segment a->b when y>=0), negative inside. */
+    private static float edgeSignedDist(float px, float py, float ax, float ay, float bx, float by) {
+        float ex = bx - ax, ey = by - ay;
+        float len = (float) Math.hypot(ex, ey);
+        // Outward normal for (tip -> upper wing -> notch) going counter-clockwise in screen-mirrored space:
+        float nx = ey / len, ny = -ex / len;
+        return (px - ax) * nx + (py - ay) * ny;
+    }
+
+    private static float segmentDist(float px, float py, float ax, float ay, float bx, float by) {
+        float vx = bx - ax, vy = by - ay;
+        float wx = px - ax, wy = py - ay;
+        float len2 = vx * vx + vy * vy;
+        float t = len2 <= 0f ? 0f : Math.max(0f, Math.min(1f, (wx * vx + wy * vy) / len2));
+        float cx = ax + t * vx, cy = ay + t * vy;
+        return (float) Math.hypot(px - cx, py - cy);
     }
 
     private static float clamp(float value, float lower, float upper) {

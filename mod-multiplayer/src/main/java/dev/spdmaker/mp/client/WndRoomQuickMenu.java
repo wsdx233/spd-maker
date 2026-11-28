@@ -10,7 +10,7 @@ import static dev.spdmaker.mp.client.HudText.text;
 
 final class WndRoomQuickMenu extends Window {
     private final NativeRoom room;
-    private final StyledButton ping, wait, lock, copy;
+    private final StyledButton ping, wait, lock, copy, save;
 
     WndRoomQuickMenu(NativeRoom room) {
         this.room = room;
@@ -25,8 +25,15 @@ final class WndRoomQuickMenu extends Window {
         lock = row(text("wait_long"), Icons.BUSY, col + 2, 2, width - col - 2, () -> room.waitMe(true));
         row(text("latency"), Icons.INFO, 0, 3, col, room::ping);
         row(text("leave"), Icons.EXIT, col + 2, 3, width - col - 2, room::leave);
+        if (room.canSave()) {
+            save = row(text("save_game"), Icons.DATA, 0, 4, width, room::openSaveMenu);
+            save.textColor(TITLE_COLOR);
+            resize(width, 108);
+        } else {
+            save = null;
+            resize(width, 86);
+        }
         updateActions();
-        resize(width, 86);
     }
 
     private StyledButton row(String label, Icons icon, int x, int row, int width, Runnable run) {
@@ -48,5 +55,6 @@ final class WndRoomQuickMenu extends Window {
         wait.enable(room.canWait());
         lock.enable(room.canWait());
         copy.enable(room.canCopyInvite());
+        if (save != null) save.enable(room.canSave());
     }
 }

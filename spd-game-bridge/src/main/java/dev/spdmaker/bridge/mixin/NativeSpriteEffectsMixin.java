@@ -53,6 +53,8 @@ abstract class NativeSpriteEffectsMixin extends MovieClip implements RoomEffects
     @Unique private Callback spdBridge$motionDone;
     @Unique private float spdBridge$motionRate;
     @Unique private int spdBridge$visualCell = -1;
+    @Unique private float spdBridge$lastMoveOverrun;
+    @Unique private float spdBridge$lastMoveFinishedAt = -1f;
 
     @Override public float spdBridge$roomGesture(RoomEffects.Kind kind, int target, float rate) {
         if (!NativePlay.active() || ch == null) return 0;
@@ -178,7 +180,21 @@ abstract class NativeSpriteEffectsMixin extends MovieClip implements RoomEffects
             require = 1, allow = 1)
     private PosTweener spdBridge$walk(Visual sprite, PointF to, float vanilla) {
         if (spdBridge$motionCue == null || !NativePlay.active()) return new PosTweener(sprite, to, vanilla);
-        return new RoomStepTweener(sprite, to, vanilla / (spdBridge$motionCue.first * spdBridge$motionRate));
+        RoomStepTweener step = new RoomStepTweener(sprite, to, vanilla / (spdBridge$motionCue.first * spdBridge$motionRate));
+        float sinceLast = com.watabou.noosa.Game.timeTotal - spdBridge$lastMoveFinishedAt;
+        if (spdBridge$lastMoveOverrun > 0f && sinceLast >= 0f && sinceLast <= 0.035f) {
+            step.seedElapsed(spdBridge$lastMoveOverrun);
+        }
+        spdBridge$lastMoveOverrun = 0f;
+        return step;
+    }
+
+    @Override public float spdBridge$roomMotionRemaining() {
+        RoomEffects.Event cue = spdBridge$motionCue;
+        if (cue == null) return 0f;
+        if (cue.kind != RoomEffects.Kind.MOVE) return Float.POSITIVE_INFINITY;
+        if (motion instanceof RoomStepTweener) return ((RoomStepTweener) motion).remaining();
+        return motion != null ? Math.max(0f, motion.interval - motion.elapsed) : 0f;
     }
 
     @Override public boolean spdBridge$roomCheckMotion(boolean[] fov) {
@@ -243,6 +259,12 @@ abstract class NativeSpriteEffectsMixin extends MovieClip implements RoomEffects
         ci.cancel();
         RoomEffects.Event finished = spdBridge$motionCue;
         Callback done = spdBridge$motionDone;
+        if (finished.kind == RoomEffects.Kind.MOVE && tween instanceof RoomStepTweener) {
+            spdBridge$lastMoveOverrun = ((RoomStepTweener) tween).overrun();
+            spdBridge$lastMoveFinishedAt = com.watabou.noosa.Game.timeTotal;
+        } else {
+            spdBridge$lastMoveOverrun = 0f;
+        }
         spdBridge$visualCell = finished.to;
         spdBridge$motionCue = null;
         spdBridge$motionDone = null;

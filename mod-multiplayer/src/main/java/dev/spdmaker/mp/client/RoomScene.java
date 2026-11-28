@@ -40,6 +40,7 @@ import dev.spdmaker.mp.RoomRules;
 import dev.spdmaker.mp.protocol.RoomAddress;
 import dev.spdmaker.mp.protocol.Wire;
 import dev.spdmaker.mp.server.DungeonWorld;
+import dev.spdmaker.mp.server.MultiplayerSave;
 import dev.spdmaker.mp.server.RoomServer;
 
 import java.io.IOException;
@@ -49,8 +50,11 @@ import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
 import java.net.SocketException;
 import java.net.URI;
+import java.text.SimpleDateFormat;
+import java.util.Date;
 import java.util.Enumeration;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.function.Consumer;
 
@@ -70,7 +74,7 @@ public final class RoomScene extends PixelScene {
     private Session state;
     private Group view;
     private boolean showingLobby, showingCreateTab, sideBySide;
-    private Action name, endpoint, paste, hero, scope, transport, mode, combatMode, host, join, joinTab, createTab;
+    private Action name, endpoint, paste, hero, scope, transport, mode, combatMode, host, loadSave, join, joinTab, createTab;
     private Action start, invite, chat;
     private Slot[] slots;
     private RenderedTextBlock setupStatus, status, stats, modeLabel, latest, previous;
@@ -222,7 +226,7 @@ public final class RoomScene extends PixelScene {
                 x + 32 + half + GAP, y + 15, w - half - 40, BUTTON);
         y += 36 + GAP;
         joinTab = createTab = null;
-        endpoint = paste = join = scope = transport = mode = combatMode = host = null;
+        endpoint = paste = join = scope = transport = mode = combatMode = host = loadSave = null;
         if (sideBySide) {
             int panel = (w - GAP) / 2;
             createJoinCard(group, x, y, panel, true);
@@ -271,8 +275,10 @@ public final class RoomScene extends PixelScene {
         combatMode = button(group, "", Icons.TARGET, t("combat_rules"), this::selectCombatMode,
                 x + 7 + half, y + 41, w - half - 11, 14);
         host = button(group, t("host_room"), Icons.PLUS, t("host_tip"), this::host,
-                x + 4, y + 56, w - 8, 15);
+                x + 4, y + 56, half, 15);
         host.accent(true);
+        loadSave = button(group, t("mp_saves"), Icons.DATA, t("mp_saves_tip"), this::openLoadSaves,
+                x + 7 + half, y + 56, w - half - 11, 15);
     }
 
     private void createRoom(Group group, int x, int y, int w, int cols, boolean compact) {
@@ -400,14 +406,21 @@ public final class RoomScene extends PixelScene {
     private void editName() {
         input(t("edit_name"), null, state.name, 24, t("save"), value -> {
             if (!RoomRules.name(value)) state.feedback("invalid_name");
-            else { state.name = value; state.feedback(null); }
+            else {
+                state.name = value;
+                RoomPrefs.saveName(value);
+                state.feedback(null);
+            }
         });
     }
 
     private void chooseHero() {
         Session editing = state;
         if (!editing.closed && !editing.binding && editing.client == null) {
-            NativeHeroSelect.open(editing.hero, RoomScene.class, classId -> editing.hero = classId);
+            NativeHeroSelect.open(editing.hero, RoomScene.class, classId -> {
+                editing.hero = classId;
+                RoomPrefs.saveHero(classId);
+            });
         }
     }
 
@@ -478,6 +491,105 @@ public final class RoomScene extends PixelScene {
             show(new Options(t("confirm_host"), t("host_warning"),
                     index -> { if (index == 0) state.host(); }, t("host_lan"), t("cancel")));
         } else state.host();
+    }
+
+    private void openLoadSaves() {
+        List<MultiplayerSave.Summary> saves = MultiplayerSave.list();
+        if (saves.isEmpty()) {
+            show(new Options(t("mp_saves"), t("mp_saves_empty"), index -> { }, t("close")));
+            return;
+        }
+        show(new SaveListModal(saves));
+    }
+
+    private void hostFromSave(MultiplayerSave.Summary summary) {
+        if (state.lan) {
+            show(new Options(t("confirm_host"), t("host_warning"),
+                    index -> { if (index == 0) state.hostFromSave(summary); }, t("host_lan"), t("cancel")));
+        } else state.hostFromSave(summary);
+    }
+
+    static String formatSaveTime(long millis) {
+        if (millis <= 0) return "—";
+        return new SimpleDateFormat("MM-dd HH:mm", Locale.ROOT).format(new Date(millis));
+    }
+
+    private final class SaveListModal extends Modal {
+        SaveListModal(List<MultiplayerSave.Summary> saves) {
+            int w = Math.min(204, Math.max(modalWidth(), 160));
+            RenderedTextBlock heading = line(this, t("mp_saves"), 9, GOLD, 0, 1, w);
+            float y = heading.bottom() + 3;
+            RenderedTextBlock hint = label(this, 6, MUTED, 0, y);
+            hint.text(t("mp_saves_hint"), w);
+            y = hint.bottom() + 4;
+
+            Component list = new Component();
+            int rowH = 26;
+            float ry = 0;
+            for (MultiplayerSave.Summary entry : saves) {
+                String modeSummary = modeText(entry.mode) + "·"
+                        + t(entry.combatMode == DungeonWorld.CombatMode.SYNC ? "combat_sync" : "combat_flow");
+                String label = display(entry.name, 22) + "\n"
+                        + t("mp_save_meta", entry.maxDepth, entry.seats.size(), modeSummary, formatSaveTime(entry.savedAt));
+                StyledButton option = new StyledButton(Chrome.Type.GREY_BUTTON_TR, label, 6) {
+                    @Override protected void onClick() {
+                        hide();
+                        showSaveDetail(entry);
+                    }
+                };
+                option.multiline = true;
+                option.icon(Icons.DATA.get());
+                option.textColor(INK);
+                option.setRect(0, ry, w, rowH);
+                list.add(option);
+                ry += rowH + 2;
+            }
+            int listH = (int) Math.ceil(ry - 2);
+            int maxListH = Math.max(rowH, modalHeight() - (int) y - BUTTON - 6);
+            if (listH > maxListH) {
+                list.setSize(w, listH);
+                ScrollPane scroll = new ScrollPane(list);
+                add(scroll);
+                scroll.setRect(0, y, w, maxListH);
+                y += maxListH + 3;
+            } else {
+                list.setPos(0, y);
+                add(list);
+                y += listH + 3;
+            }
+            button(this, t("close"), null, null, this::hide, 0, y, w, BUTTON);
+            resize(w, (int) Math.ceil(y + BUTTON));
+        }
+    }
+
+    private void showSaveDetail(MultiplayerSave.Summary entry) {
+        StringBuilder details = new StringBuilder();
+        details.append(t("mp_save_meta", entry.maxDepth, entry.seats.size(),
+                modeText(entry.mode) + "·" + t(entry.combatMode == DungeonWorld.CombatMode.SYNC ? "combat_sync" : "combat_flow"),
+                formatSaveTime(entry.savedAt)));
+        for (Wire.VacantSeat seat : entry.seats) {
+            details.append('\n').append("• ").append(display(seat.name, 16))
+                    .append(" — ").append(classTitle(seat.heroClass))
+                    .append(" Lv.").append(seat.level).append(' ');
+            if (seat.alive) details.append(HudText.text("hp", seat.hp, seat.maxHp));
+            else details.append(HudText.text("down"));
+            details.append(" · ").append(HudText.text("location", seat.depth));
+        }
+        show(new Options(display(entry.name, 26), details.toString(), index -> {
+            if (index == 0) hostFromSave(entry);
+            else if (index == 1) {
+                show(new Options(t("delete_save"), t("delete_save_confirm", display(entry.name, 26)), confirm -> {
+                    if (confirm == 0) {
+                        MultiplayerSave.delete(entry.id);
+                        openLoadSaves();
+                    } else {
+                        showSaveDetail(entry);
+                    }
+                }, t("delete_save"), t("cancel")));
+            } else {
+                openLoadSaves();
+            }
+        }, t("host_from_save"), t("delete_save"), t("back_short")));
     }
 
     private void startRoom() {
@@ -557,7 +669,7 @@ public final class RoomScene extends PixelScene {
             RoomClient client = state.client;
             if (client != null && client.joined() && !client.inLobby() && client.mirror() != null
                     && !Game.switchingScene()) {
-                new NativeRoom(client, state::tick).enter(client.mirror());
+                new NativeRoom(client, state::tick, state.hostControls()).enter(client.mirror());
                 return;
             }
             refresh();
@@ -609,6 +721,7 @@ public final class RoomScene extends PixelScene {
             mode.enabled(enabled);
             combatMode.enabled(enabled);
             host.enabled(enabled);
+            if (loadSave != null) loadSave.enabled(enabled);
         }
         if (!setupRefreshed || shownFeedback != state.infoArgs) {
             shownFeedback = state.infoArgs;
@@ -824,6 +937,7 @@ public final class RoomScene extends PixelScene {
             case "Taking over hero": return t("taking_over_hero");
             case "That hero is no longer available": return t("seat_unavailable");
             case "The expedition has ended; join the lobby again": return t("expedition_ended");
+            case "Required Lua mods do not match this save": return t("save_mod_mismatch");
             case "The room stopped due to a game error": return t("server_error");
             case "Room closed": return t("room_closed");
             default: return RoomMessages.notice(status);
@@ -881,8 +995,28 @@ public final class RoomScene extends PixelScene {
 
         Session(Application app) {
             this.app = app;
-            name = t("default_player");
+            name = RoomPrefs.loadOrCreateName(t("default_player"));
+            hero = RoomPrefs.loadHero();
             app.addLifecycleListener(this);
+        }
+
+        NativeRoom.HostControls hostControls() {
+            if (server == null) return null;
+            return new NativeRoom.HostControls() {
+                @Override public boolean canSave() { return !closed && server != null && server.canSave(); }
+                @Override public String activeSaveId() { return server == null ? null : server.activeSaveId(); }
+                @Override public String activeSaveName() { return server == null ? null : server.activeSaveName(); }
+                @Override public String defaultSaveName() { return server == null ? "" : server.defaultSaveName(); }
+                @Override public String saveGame(String saveId, String saveName) {
+                    if (closed || server == null) return "Room closed";
+                    try {
+                        server.saveGame(saveId, saveName);
+                        return null;
+                    } catch (IOException | RuntimeException e) {
+                        return Objects.toString(e.getMessage(), e.getClass().getSimpleName());
+                    }
+                }
+            };
         }
 
         private void feedback(String key, Object... args) {
@@ -939,24 +1073,34 @@ public final class RoomScene extends PixelScene {
         }
 
         void host() {
+            hostInternal(null);
+        }
+
+        void hostFromSave(MultiplayerSave.Summary saveSummary) {
+            hostInternal(saveSummary);
+        }
+
+        private void hostInternal(MultiplayerSave.Summary saveSummary) {
             if (closed || binding || client != null) return;
             binding = true;
-            feedback("opening_port", PORT);
+            feedback(saveSummary == null ? "opening_port" : "loading_save", saveSummary == null ? PORT : display(saveSummary.name, 20));
             final boolean useWs = websocket, useLan = lan;
-            final Wire.Mode floorMode = mode;
-            final DungeonWorld.CombatMode rhythm = combatMode;
+            final Wire.Mode floorMode = saveSummary == null ? mode : saveSummary.mode;
+            final DungeonWorld.CombatMode rhythm = saveSummary == null ? combatMode : saveSummary.combatMode;
             final String version = Game.version;
             Thread worker = new Thread(() -> {
                 String lanAddress = useLan ? firstLanAddress() : null;
                 try {
+                    MultiplayerSave.Loaded loaded = saveSummary == null ? null : MultiplayerSave.load(saveSummary.id);
                     RoomServer bound = RoomServer.listen(new InetSocketAddress(useLan ? "0.0.0.0" : "127.0.0.1", PORT),
                             useWs, version, floorMode, rhythm);
-                    app.postRunnable(() -> finishHost(bound, useWs, useLan, lanAddress));
+                    app.postRunnable(() -> finishHost(bound, useWs, useLan, lanAddress, loaded));
                 } catch (IOException | RuntimeException e) {
                     app.postRunnable(() -> {
                         if (closed) return;
                         binding = false;
-                        feedback("host_failed", Objects.toString(e.getMessage(), e.getClass().getSimpleName()));
+                        feedback(saveSummary == null ? "host_failed" : "load_save_failed",
+                                localizedStatus(Objects.toString(e.getMessage(), e.getClass().getSimpleName())));
                     });
                 }
             }, "SPD multiplayer bind");
@@ -964,9 +1108,20 @@ public final class RoomScene extends PixelScene {
             worker.start();
         }
 
-        private void finishHost(RoomServer bound, boolean useWs, boolean useLan, String lanAddress) {
+        private void finishHost(RoomServer bound, boolean useWs, boolean useLan, String lanAddress,
+                                MultiplayerSave.Loaded loaded) {
             if (closed) { bound.close(); return; }
             binding = false;
+            if (loaded != null) {
+                try {
+                    Authority.prepareLobby();
+                    bound.restoreFromSave(loaded);
+                } catch (IOException | RuntimeException e) {
+                    bound.close();
+                    feedback("load_save_failed", localizedStatus(Objects.toString(e.getMessage(), e.getClass().getSimpleName())));
+                    return;
+                }
+            }
             server = bound;
             String protocol = useWs ? "ws://" : "tcp://";
             String suffix = useWs ? "/spd" : "";
