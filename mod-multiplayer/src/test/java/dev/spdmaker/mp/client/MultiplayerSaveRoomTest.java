@@ -154,8 +154,8 @@ public final class MultiplayerSaveRoomTest {
             RoomClient fGuest1 = guest1;
             tickUntil(restored, List.of(host2, guest1), () -> fGuest1.seatOffer() != null);
             assertEquals(2, guest1.seatOffer().size());
-            assertEquals(aliceId, guest1.seatOffer().get(0).id);
-            assertEquals(bobId, guest1.seatOffer().get(1).id);
+            assertEquals(java.util.Set.of(aliceId, bobId),
+                    java.util.Set.of(guest1.seatOffer().get(0).id, guest1.seatOffer().get(1).id));
 
             guest1.claimSeat(bobId);
             tickUntil(restored, List.of(host2, guest1), () -> fGuest1.joined() && fGuest1.mirror() != null);

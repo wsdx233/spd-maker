@@ -13,6 +13,7 @@ import com.shatteredpixel.shatteredpixeldungeon.actors.blobs.SmokeScreen;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Awareness;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Blindness;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Buff;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Cripple;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Frost;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Light;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.MagicalSight;
@@ -160,6 +161,9 @@ public final class DungeonWorld implements AutoCloseable {
     private static final int ALLY_BUBBLE_RANGE = 6;
     private static final float MAX_COMBO_CREDIT = 1.0f;
     private static final int REVIVAL_TURNS = 10;
+    private static final float REVIVAL_HP_RATIO = 0.25f;
+    private static final float REVIVAL_CRIPPLE_TURNS = 10f;
+    private static final float REVIVAL_PARALYSIS_TURNS = 5f;
     private static final Comparator<Actor> TURN_ORDER = Comparator
             .comparingDouble((Actor actor) -> access(actor).authorityTime())
             .thenComparingInt(actor -> -access(actor).authorityPriority())
@@ -2632,7 +2636,9 @@ public final class DungeonWorld implements AutoCloseable {
                 }
             }
             hero.updateHT(false);
-            hero.HP = hero.HT;
+            hero.HP = Math.max(1, Math.round(hero.HT * REVIVAL_HP_RATIO));
+            Buff.prolong(hero, Cripple.class, REVIVAL_CRIPPLE_TURNS);
+            Buff.prolong(hero, Paralysis.class, REVIVAL_PARALYSIS_TURNS);
         }
         owner.grave = null;
         refreshVision(owner.floor);

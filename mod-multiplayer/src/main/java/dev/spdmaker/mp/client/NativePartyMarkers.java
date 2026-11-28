@@ -29,9 +29,13 @@ import static dev.spdmaker.mp.client.HudText.text;
 
 /** Non-interactive party annotations over the original scene; never creates actors. */
 final class NativePartyMarkers extends Group {
-    private static final float ARROW_LOGICAL = 11f;
+    private static final float ARROW_LOGICAL = 12f;
     private static final int ARROW_SCALE = 6;
-    private static final float ARROW_BORDER = 1.45f;
+    private static final float ARROW_HEAD_HEIGHT = 4.6f;
+    private static final float ARROW_HEAD_HALF_W = 4.1f;
+    private static final float ARROW_SHAFT_LENGTH = ARROW_HEAD_HEIGHT;
+    private static final float ARROW_SHAFT_HALF_W = 1.9f;
+    private static final float ARROW_OUTLINE = 0.9f;
 
     private final Marker[] markers = new Marker[Wire.MAX_PLAYERS - 1];
     private final TombMarker[] tombs = new TombMarker[Wire.MAX_PLAYERS];
@@ -309,49 +313,64 @@ final class NativePartyMarkers extends Group {
         }
     }
 
-    /** Self-drawn solid short chunky arrow with thick dark outline (pointing right at angle 0). */
+    /**
+     * Self-drawn solid short arrow (triangle head + rectangle shaft of equal length) with a clean
+     * external dark outline (pointing right at angle 0).
+     */
     private static Pixmap drawChunkyArrow(int rgb) {
         int size = Math.round(ARROW_LOGICAL * ARROW_SCALE);
         Pixmap pixmap = new Pixmap(size, size, Pixmap.Format.RGBA8888);
         pixmap.setBlending(Pixmap.Blending.None);
-        int outlineRgb = 0x14171F;
+        int fillR = (rgb >> 16) & 0xFF, fillG = (rgb >> 8) & 0xFF, fillB = rgb & 0xFF;
+        int outR = 0x14, outG = 0x17, outB = 0x1F;
         float half = ARROW_LOGICAL / 2f;
         float sample = 1f / ARROW_SCALE;
-
-        // Compact chunky notched chevron-arrowhead pointing +X:
-        // Tip (4.2, 0), Outer wing (-3.4, ±4.1), Inner back notch (-1.4, 0)
-        float tipX = 4.2f, tipY = 0f;
-        float wingX = -3.4f, wingY = 4.1f;
-        float notchX = -1.4f, notchY = 0f;
 
         for (int py = 0; py < size; py++) {
             float y = Math.abs((py + 0.5f) / ARROW_SCALE - half);
             for (int px = 0; px < size; px++) {
                 float x = (px + 0.5f) / ARROW_SCALE - half;
-                // Signed distance to the upper half-triangle (tip, wing, notch) mirrored across y=0.
-                float dOuter = edgeSignedDist(x, y, tipX, tipY, wingX, wingY);
-                float dBack = edgeSignedDist(x, y, wingX, wingY, notchX, notchY);
-                // Inside when on the interior side of both outer edge and back notch edge.
-                float sd;
-                if (dOuter <= 0f && dBack <= 0f) {
-                    sd = Math.max(dOuter, dBack); // negative inside
-                } else {
-                    float d1 = segmentDist(x, y, tipX, tipY, wingX, wingY);
-                    float d2 = segmentDist(x, y, wingX, wingY, notchX, notchY);
-                    sd = Math.min(d1, d2);
-                }
-                // Fill region: sd <= -ARROW_BORDER -> solid rgb; outline: -ARROW_BORDER < sd <= 0 -> outlineRgb
-                float coverage = Math.max(0f, Math.min(1f, (-sd) / sample + 0.5f));
-                int alpha = Math.round(255f * coverage);
+                float sd = arrowSdf(x, y);
+                // External outline: sd <= 0 is full solid color; 0 < sd <= ARROW_OUTLINE is crisp dark border.
+                float outerAlpha = clamp((ARROW_OUTLINE - sd) / sample + 0.5f, 0f, 1f);
+                int alpha = Math.round(255f * outerAlpha);
                 if (alpha <= 0) {
                     pixmap.drawPixel(px, py, 0);
                 } else {
-                    int col = sd <= -ARROW_BORDER ? rgb : outlineRgb;
+                    float fillMix = clamp((-sd) / sample + 0.5f, 0f, 1f);
+                    int r = Math.round(outR + (fillR - outR) * fillMix);
+                    int g = Math.round(outG + (fillG - outG) * fillMix);
+                    int b = Math.round(outB + (fillB - outB) * fillMix);
+                    int col = (r << 16) | (g << 8) | b;
                     pixmap.drawPixel(px, py, (col << 8) | alpha);
                 }
             }
         }
         return pixmap;
+    }
+
+    /** Signed distance to solid arrow fill (<= 0 inside fill, > 0 outside) for mirrored y >= 0. */
+    static float arrowSdf(float x, float y) {
+        float ay = Math.abs(y);
+        // Rectangle shaft: visible length ARROW_SHAFT_LENGTH ([-L, 0]), overlapped slightly (+0.5 inside head) to avoid any internal AA seam.
+        float rdx = Math.max(-ARROW_SHAFT_LENGTH - x, x - 0.5f);
+        float rdy = ay - ARROW_SHAFT_HALF_W;
+        float sdRect = (rdx <= 0f && rdy <= 0f)
+                ? Math.max(rdx, rdy)
+                : (float) Math.hypot(Math.max(rdx, 0f), Math.max(rdy, 0f));
+
+        // Triangle head: base at x = 0 (|y| <= ARROW_HEAD_HALF_W), tip at (ARROW_HEAD_HEIGHT, 0)
+        float dBase = -x;
+        float dSlope = edgeSignedDist(x, ay, ARROW_HEAD_HEIGHT, 0f, 0f, ARROW_HEAD_HALF_W);
+        float sdTri;
+        if (dBase <= 0f && dSlope <= 0f) {
+            sdTri = Math.max(dBase, dSlope);
+        } else {
+            float d1 = segmentDist(x, ay, 0f, 0f, 0f, ARROW_HEAD_HALF_W);
+            float d2 = segmentDist(x, ay, ARROW_HEAD_HEIGHT, 0f, 0f, ARROW_HEAD_HALF_W);
+            sdTri = Math.min(d1, d2);
+        }
+        return Math.min(sdRect, sdTri);
     }
 
     /** Positive outside (to the left of directed segment a->b when y>=0), negative inside. */

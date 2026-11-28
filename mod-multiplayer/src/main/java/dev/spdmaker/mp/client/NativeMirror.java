@@ -85,6 +85,7 @@ import com.shatteredpixel.shatteredpixeldungeon.ui.BuffIndicator;
 import com.watabou.noosa.Game;
 import com.watabou.noosa.Gizmo;
 import com.watabou.noosa.Image;
+import com.watabou.noosa.MovieClip;
 import com.watabou.utils.Bundlable;
 import com.watabou.utils.Bundle;
 import com.watabou.utils.Reflection;
@@ -1192,25 +1193,24 @@ final class NativeMirror {
             GameScene.updateKeyDisplay();
         }
         if (sprite != null) {
-            if (!alive && hero.isAlive()) {
-                if (!sprite.alive) sprite.revive();
-                if (sprite.listener == null) sprite.listener = sprite;
-                sprite.visible = true;
-                sprite.resetColor();
-                sprite.place(hero.pos);
-                sprite.idle();
+            boolean spriteDead = !sprite.alive || isDeadAnim(sprite);
+            boolean revived = (!alive || spriteDead) && hero.isAlive();
+            if (revived) {
+                reviveSprite(sprite, hero.pos, true);
                 GameScene.updateAvatar();
             } else if (oldPos != hero.pos) {
                 sprite.turnTo(oldPos, hero.pos);
                 sprite.place(hero.pos);
             }
             if (sprite instanceof HeroSprite && (oldTier != hero.tier() || oldClass != hero.heroClass || changedArt)) {
+                if (hero.isAlive() && isDeadAnim(sprite)) sprite.play(null, true);
                 ((HeroSprite) sprite).disguise(hero.heroClass);
                 GameScene.updateAvatar();
             } else if (alive && !hero.isAlive()) {
                 sprite.die();
             }
             if (!simple) updateHeroBuffFx(sprite, oldBuffStates);
+            else if (revived && hero.paralysed > 0) sprite.add(CharSprite.State.PARALYSED);
         }
         refreshHeroHud();
         // Vanilla restore can request a refresh while rebuilding unchanged items and buffs.
@@ -1236,6 +1236,29 @@ final class NativeMirror {
     private static final Field ROSE_GHOST = nativeField(DriedRose.class, "ghost");
     private static final Field ROSE_GHOST_ID = nativeField(DriedRose.class, "ghostID");
     private static final Field ARTIFACT_COOLDOWN = nativeField(Artifact.class, "cooldown");
+    private static final Field SPRITE_CUR_ANIM = nativeField(MovieClip.class, "curAnim");
+    private static final Field CHAR_SPRITE_DIE = nativeField(CharSprite.class, "die");
+
+    static boolean isDeadAnim(CharSprite sprite) {
+        if (sprite == null) return false;
+        Object cur = nativeValue(SPRITE_CUR_ANIM, sprite);
+        Object die = nativeValue(CHAR_SPRITE_DIE, sprite);
+        return cur != null && cur == die;
+    }
+
+    static void reviveSprite(CharSprite sprite, int cell, boolean localHero) {
+        if (sprite == null) return;
+        if (!sprite.alive) sprite.revive();
+        if (sprite.listener == null) sprite.listener = sprite;
+        // CharSprite.play(Animation) ignores any animation while curAnim == die; force-clear it first.
+        sprite.play(null, true);
+        sprite.paused = false;
+        sprite.visible = true;
+        sprite.resetColor();
+        sprite.place(cell);
+        if (localHero && sprite instanceof HeroSprite) ((HeroSprite) sprite).updateArmor();
+        else sprite.idle();
+    }
     private final BitSet chargedItems = new BitSet();
     private boolean unchangedInventoryLayout;
 
@@ -1782,9 +1805,13 @@ final class NativeMirror {
                 ally.hero.pos = data.pos;
                 ally.sprite.place(data.pos);
             }
+            if (ally.hero.HP > 0 && data.hp <= 0) {
+                ally.sprite.die();
+            } else if (data.hp > 0 && (ally.hero.HP <= 0 || isDeadAnim(ally.sprite))) {
+                reviveSprite(ally.sprite, data.pos, false);
+            }
             RoomVisuals.applyBuffStates(ally.sprite, ally.spriteStates, data.spriteStates);
             ally.spriteStates = data.spriteStates;
-            if (ally.hero.HP > 0 && data.hp <= 0) ally.sprite.die();
             ally.hero.HP = data.hp;
             ally.hero.HT = data.ht;
         }

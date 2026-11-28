@@ -9,10 +9,15 @@ import com.badlogic.gdx.backends.headless.HeadlessPreferences;
 import com.badlogic.gdx.files.FileHandle;
 import com.shatteredpixel.shatteredpixeldungeon.SPDSettings;
 import com.shatteredpixel.shatteredpixeldungeon.actors.Actor;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Cripple;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Paralysis;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Hero;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Rat;
 import com.shatteredpixel.shatteredpixeldungeon.levels.Level;
+import com.shatteredpixel.shatteredpixeldungeon.sprites.CharSprite;
 import com.watabou.noosa.Game;
+import com.watabou.noosa.MovieClip;
+import com.watabou.utils.RectF;
 import com.watabou.utils.FileUtils;
 import com.watabou.utils.GameSettings;
 import com.watabou.utils.PathFinder;
@@ -78,6 +83,7 @@ public final class PartyDisplayAndRulesRoomTest {
             verifyActivityProfileAndCancel();
             verifySameCellCollisionCancelsSecondPlayer();
             verifyLivingOnlyFlowTurnDivision();
+            verifyArrowGeometryAndRevivalRules();
         } finally {
             Game.instance = null;
         }
@@ -296,6 +302,86 @@ public final class PartyDisplayAndRulesRoomTest {
                 float delta = Actor.now() - timeBefore;
                 assertEquals("Turn division n must only count living players (1/2 = 0.5, not 1/3)", 0.5f, delta, 0.01f);
             }
+        }
+    }
+
+    private void verifyArrowGeometryAndRevivalRules() throws Exception {
+        // 1) Arrow geometry: solid triangle head + equal-length rectangle shaft, seamless join, crisp external outline
+        assertTrue("Shaft center must be solid fill", NativePartyMarkers.arrowSdf(-2.3f, 0f) <= -1.5f);
+        assertTrue("Shaft/head join must have no internal seam", NativePartyMarkers.arrowSdf(0f, 0f) <= -0.4f);
+        assertTrue("Head center must be solid fill", NativePartyMarkers.arrowSdf(1.5f, 0f) <= -1.5f);
+        assertTrue("Shaft tail edge at -4.6 must lie on boundary", Math.abs(NativePartyMarkers.arrowSdf(-4.6f, 0f)) < 0.01f);
+        assertTrue("Head tip at +4.6 must lie on boundary", Math.abs(NativePartyMarkers.arrowSdf(4.6f, 0f)) < 0.01f);
+        assertTrue("Outside canvas corner must be clear", NativePartyMarkers.arrowSdf(5.8f, 5.8f) > 1.0f);
+
+        // 2) Revival gives critical HP + 10t Cripple + 5t Paralysis, and reviveSprite clears stuck die animation
+        try (DungeonWorld world = new DungeonWorld(
+                List.of(new DungeonWorld.Seat(1, "Rescuer", 0), new DungeonWorld.Seat(2, "Fallen", 1)),
+                0x7777L, Wire.Mode.GROUP, DungeonWorld.CombatMode.FLOW)) {
+            Field playersF = DungeonWorld.class.getDeclaredField("players");
+            playersF.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            Map<Integer, ?> pMap = (Map<Integer, ?>) playersF.get(world);
+            Object p1 = pMap.get(1), p2 = pMap.get(2);
+            Field heroF = p1.getClass().getDeclaredField("hero");
+            heroF.setAccessible(true);
+            Hero h2 = (Hero) heroF.get(p2);
+            Field floorF = p1.getClass().getDeclaredField("floor");
+            floorF.setAccessible(true);
+            Object floor = floorF.get(p1);
+            Field graveF = p2.getClass().getDeclaredField("grave");
+            graveF.setAccessible(true);
+            Field authF = DungeonWorld.class.getDeclaredField("authority");
+            authF.setAccessible(true);
+            Authority auth = (Authority) authF.get(world);
+            Method mountM = DungeonWorld.class.getDeclaredMethod("mount", floor.getClass());
+            mountM.setAccessible(true);
+
+            Class<?> graveCls = graveF.getType();
+            Method reviveM = DungeonWorld.class.getDeclaredMethod("revive", p1.getClass(), graveCls);
+            reviveM.setAccessible(true);
+
+            try (Authority.Scope s1 = auth.enter();
+                 Authority.Scope s2 = (Authority.Scope) mountM.invoke(world, floor)) {
+                h2.HT = 40;
+                h2.HP = 0;
+                Actor.remove(h2);
+                var graveCtor = graveCls.getDeclaredConstructor(p2.getClass(), int.class);
+                graveCtor.setAccessible(true);
+                Object grave = graveCtor.newInstance(p2, h2.pos);
+                graveF.set(p2, grave);
+
+                reviveM.invoke(world, p1, grave);
+
+                assertTrue("Revived hero must be alive", h2.isAlive());
+                assertEquals("Revived hero must be at 25% critical HP", Math.max(1, Math.round(h2.HT * 0.25f)), h2.HP);
+                assertTrue("Revived HP must be strictly below max HP", h2.HP < h2.HT);
+                Cripple cripple = h2.buff(Cripple.class);
+                Paralysis paralysis = h2.buff(Paralysis.class);
+                assertNotNull("Revived hero must have Cripple debuff", cripple);
+                assertEquals("Cripple duration must be 10 turns", 10f, cripple.cooldown(), 0.05f);
+                assertNotNull("Revived hero must have Paralysis debuff", paralysis);
+                assertEquals("Paralysis duration must be 5 turns", 5f, paralysis.cooldown(), 0.05f);
+                assertTrue("Revived hero must be paralysed", h2.paralysed > 0);
+            }
+
+            // Client-side (outside Authority.Scope): verify CharSprite stuck on `die` animation recovers to `idle`.
+            CharSprite sprite = new CharSprite() {
+                {
+                    idle = new MovieClip.Animation(1, true);
+                    idle.frames = new RectF[]{new RectF(0, 0, 1, 1)};
+                    die = new MovieClip.Animation(1, false);
+                    die.frames = new RectF[]{new RectF(0, 0, 1, 1)};
+                }
+                @Override public void place(int cell) { }
+                @Override public void frame(RectF frame) { }
+            };
+            sprite.die();
+            assertTrue("Sprite should enter die animation", NativeMirror.isDeadAnim(sprite));
+            sprite.idle();
+            assertTrue("Vanilla CharSprite.idle() is blocked while curAnim == die", NativeMirror.isDeadAnim(sprite));
+            NativeMirror.reviveSprite(sprite, h2.pos, false);
+            assertFalse("reviveSprite must clear die animation so hero does not stay a skull", NativeMirror.isDeadAnim(sprite));
         }
     }
 
