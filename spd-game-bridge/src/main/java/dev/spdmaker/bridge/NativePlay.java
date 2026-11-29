@@ -13,6 +13,8 @@ import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Mob;
 import com.shatteredpixel.shatteredpixeldungeon.effects.TargetedCell;
 import com.shatteredpixel.shatteredpixeldungeon.items.Heap;
 import com.shatteredpixel.shatteredpixeldungeon.items.Item;
+import com.shatteredpixel.shatteredpixeldungeon.items.wands.Wand;
+import com.shatteredpixel.shatteredpixeldungeon.items.weapon.melee.MagesStaff;
 import com.shatteredpixel.shatteredpixeldungeon.levels.Level;
 import com.shatteredpixel.shatteredpixeldungeon.messages.Messages;
 import com.shatteredpixel.shatteredpixeldungeon.scenes.AlchemyScene;
@@ -187,6 +189,7 @@ public final class NativePlay {
     public interface AlchemyCombine { void enable(boolean enabled, int cost); }
 
     public interface SceneAccess {
+        boolean inventoryVisible();
         void addMob(Mob mob);
         void addHeap(Heap heap);
         void addBlob(Blob blob);
@@ -438,6 +441,11 @@ public final class NativePlay {
         PointF pos = menu.camera.screenToCamera((int) mouse.x, (int) mouse.y);
         menu.setPos(pos.x - 3, pos.y - 3);
         return true;
+    }
+
+    /** usesTargeting controls vanilla auto-aim, not whether the action opens a cell selector. */
+    public static boolean opensItemAim(Item item, String action) {
+        return Item.AC_THROW.equals(action) || Wand.AC_ZAP.equals(action) && (item instanceof Wand || item instanceof MagesStaff);
     }
 
     public static boolean useItem(Item item, Hero hero, String action) {

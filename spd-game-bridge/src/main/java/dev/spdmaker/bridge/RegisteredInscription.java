@@ -57,7 +57,17 @@ public final class RegisteredInscription {
         Item item = original.duplicate();
         item.setCurrent(hero);
         hero.sprite.operate(hero.pos);
-        if (!Authority.active()) Enchanting.show(hero, item);
+        if (Authority.active()) RoomPrompts.useGeneratedInscription(hero, item, () -> use(item, hero));
+        else {
+            Enchanting.show(hero, item);
+            use(item, hero);
+        }
+        spell.onSpellCast(tome, hero);
+        tracker.detach();
+        return true;
+    }
+
+    private static void use(Item item, Hero hero) {
         if (item instanceof RegisteredScroll) {
             RegisteredScroll scroll = (RegisteredScroll) item;
             scroll.anonymize();
@@ -66,8 +76,5 @@ public final class RegisteredInscription {
         } else {
             ((RegisteredRunestone) item).recall(hero);
         }
-        spell.onSpellCast(tome, hero);
-        tracker.detach();
-        return true;
     }
 }

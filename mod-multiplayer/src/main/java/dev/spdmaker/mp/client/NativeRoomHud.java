@@ -45,7 +45,7 @@ final class NativeRoomHud extends Group {
         insets = scene.getCommonInsets(); // Same lifetime as the native HUD; resizing recreates GameScene.
         access = (NativePlay.SceneAccess) scene;
         camera = PixelScene.uiCamera;
-        add(roomTag = new RoomTag(ROOM_TINT, Icons.INFO, room::openQuickMenu, room::chat));
+        add(roomTag = new RoomTag(ROOM_TINT, Icons.SCROLL_GREY, room::chat, room::openQuickMenu));
         KeyEvent.addKeyListener(key);
         layoutHud();
     }
@@ -138,10 +138,12 @@ final class NativeRoomHud extends Group {
         } else if (submitted) {
             roomTag.status("", Icons.CHECKED, 1);
         } else {
-            roomTag.status(roomTag.countdown(seconds), Icons.INFO, 1);
+            roomTag.status(roomTag.countdown(seconds), Icons.SCROLL_GREY, 1);
         }
 
-        boolean showWait = canWait && roomTag.visible && waitLane.height() >= Tag.SIZE;
+        boolean rosterHandlesWait = roster != null && roster.visible;
+        boolean showWait = canWait && !rosterHandlesWait && snapshot != null && snapshot.combat
+                && roomTag.visible && waitLane.height() >= Tag.SIZE;
         waitProgress = showWait ? Math.min(1, waitProgress + Game.elapsed * 9) : 0;
         if (showWait && waitTag == null) {
             add(waitTag = new RoomTag(WAIT_TINT, Icons.BUSY, () -> room.waitMe(false), () -> room.waitMe(true)));

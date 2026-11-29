@@ -20,9 +20,9 @@ public final class RoomMessagesTest {
         assertEquals("复活 Bob？", RoomMessages.promptTitle("Revive Bob?"));
         assertEquals("复活该队友需要 2 回合。", RoomMessages.promptBody("Reviving this teammate takes 2 turns."));
         assertArrayEquals(new String[]{"复活", "取消"}, RoomMessages.promptOptions(List.of("Revive", "Cancel")));
-        assertEquals("物品赠送", RoomMessages.promptTitle("Item gift"));
         assertEquals("选择要赠送给 Bob 的物品", RoomMessages.promptTitle("Choose an item to give to Bob"));
-        assertEquals("Alice 想要赠送给你 2 × 治疗药水。", RoomMessages.promptBody("Alice offers 2 × 治疗药水."));
+        assertEquals("Alice 将 2 × 治疗药水 赠送给了 Bob。", RoomMessages.notice("Alice gave 2 × 治疗药水 to Bob."));
+        assertEquals("队友的背包空间不足，无法接收此礼物", RoomMessages.notice("That teammate's backpack has no room for this gift"));
         assertArrayEquals(new String[]{"接受", "拒绝"}, RoomMessages.promptOptions(List.of("Accept", "Decline")));
         assertEquals("Bob 被 Alice 复活了。", RoomMessages.notice("Bob was revived by Alice."));
         assertEquals("Alice 请求队伍稍等一下。", RoomMessages.notice("Alice asked the party to wait."));

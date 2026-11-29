@@ -148,7 +148,7 @@ abstract class AuthorityPotionPromptMixin extends Item {
                         return;
                     }
                     potion.execute(hero, choice == 0 ? Potion.AC_DRINK : AC_THROW);
-                });
+                }, choice -> choice == 1);
         ci.cancel();
     }
 
@@ -156,7 +156,7 @@ abstract class AuthorityPotionPromptMixin extends Item {
             cancellable = true)
     private void spdBridge$warnBeforeDrinking(Hero hero, String action, CallbackInfo ci) {
         if (!Authority.active()) return;
-        spdBridge$warn(hero, "harmful", "sure_drink", () -> drink(hero));
+        spdBridge$warn(hero, "harmful", "sure_drink", () -> drink(hero), false);
         ci.cancel();
     }
 
@@ -164,17 +164,17 @@ abstract class AuthorityPotionPromptMixin extends Item {
             cancellable = true)
     private void spdBridge$warnBeforeThrowing(Hero hero, CallbackInfo ci) {
         if (!Authority.active()) return;
-        spdBridge$warn(hero, "beneficial", "sure_throw", () -> super.doThrow(hero));
+        spdBridge$warn(hero, "beneficial", "sure_throw", () -> super.doThrow(hero), true);
         ci.cancel();
     }
 
-    private void spdBridge$warn(Hero hero, String title, String body, Runnable confirm) {
+    private void spdBridge$warn(Hero hero, String title, String body, Runnable confirm, boolean confirmInstant) {
         ItemRoomConfirmations.options(hero, this, Messages.get(Potion.class, title), Messages.get(Potion.class, body),
                 new String[]{Messages.get(Potion.class, "yes"), Messages.get(Potion.class, "no")}, choice -> {
                     if (choice == null || choice != 0) return;
                     if (ItemRoomConfirmations.owned(hero, this) && hero.belongings.backpack.contains(this)) confirm.run();
                     else ItemRoomConfirmations.unavailable();
-                });
+                }, choice -> choice == 1 || (confirmInstant && choice == 0));
     }
 }
 
@@ -200,7 +200,7 @@ abstract class AuthorityMissileBreakPromptMixin extends Weapon {
                     }
                     // Match the stock confirmation: bypass the warning, not the native throw selector.
                     super.doThrow(hero);
-                });
+                }, choice -> choice == 0 || choice == 1);
         ci.cancel();
     }
 }

@@ -158,6 +158,9 @@ abstract class NativeSpriteEffectsMixin extends MovieClip implements RoomEffects
 
     @Override public void spdBridge$roomMotion(RoomEffects.Event cue, float rate, Callback done) {
         if (spdBridge$visualCell != cue.from) place(cue.from);
+        // Starting movement overrides any in-flight gesture animation (e.g. operate after unlocking a door);
+        // clear the tracked gesture so its never-firing completion cannot block spdBridge$roomIdle() later.
+        spdBridge$roomAnimation = null;
         spdBridge$motionRate = rate;
         spdBridge$motionCue = cue;
         spdBridge$motionDone = done;
@@ -210,7 +213,10 @@ abstract class NativeSpriteEffectsMixin extends MovieClip implements RoomEffects
     }
 
     @Override public void spdBridge$roomIdle() {
-        if (spdBridge$motionCue == null && spdBridge$roomAnimation == null) idle();
+        if (spdBridge$motionCue == null && (spdBridge$roomAnimation == null || curAnim != spdBridge$roomAnimation)) {
+            spdBridge$roomAnimation = null;
+            idle();
+        }
     }
 
     @Inject(method = "onComplete(Lcom/watabou/noosa/MovieClip$Animation;)V", at = @At("HEAD"), cancellable = true)

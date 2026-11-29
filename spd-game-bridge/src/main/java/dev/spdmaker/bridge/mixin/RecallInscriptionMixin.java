@@ -1,14 +1,20 @@
 package dev.spdmaker.bridge.mixin;
 
+import com.shatteredpixel.shatteredpixeldungeon.ShatteredPixelDungeon;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Hero;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.spells.RecallInscription;
 import com.shatteredpixel.shatteredpixeldungeon.items.Item;
 import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.HolyTome;
+import com.shatteredpixel.shatteredpixeldungeon.items.scrolls.Scroll;
+import com.shatteredpixel.shatteredpixeldungeon.items.stones.InventoryStone;
 import com.watabou.utils.Bundle;
 import com.watabou.utils.Bundlable;
+import com.watabou.utils.Callback;
 import com.watabou.utils.Reflection;
+import dev.spdmaker.bridge.Authority;
 import dev.spdmaker.bridge.MirrorBundles;
 import dev.spdmaker.bridge.RegisteredInscription;
+import dev.spdmaker.bridge.RoomPrompts;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
@@ -23,6 +29,27 @@ abstract class RecallInscriptionMixin {
     @Inject(method = "onCast", at = @At("HEAD"), cancellable = true)
     private void spdBridge$registeredRecall(HolyTome tome, Hero hero, CallbackInfo ci) {
         if (RegisteredInscription.cast((RecallInscription) (Object) this, tome, hero)) ci.cancel();
+    }
+
+    @Redirect(method = "onCast", at = @At(value = "INVOKE", target =
+            "Lcom/shatteredpixel/shatteredpixeldungeon/items/scrolls/Scroll;doRead()V"))
+    private void spdBridge$readRecalledScroll(Scroll scroll, HolyTome tome, Hero hero) {
+        if (Authority.active()) RoomPrompts.useGeneratedInscription(hero, scroll, scroll::doRead);
+        else scroll.doRead();
+    }
+
+    @Redirect(method = "onCast", at = @At(value = "INVOKE", target =
+            "Lcom/shatteredpixel/shatteredpixeldungeon/items/stones/InventoryStone;directActivate()V"))
+    private void spdBridge$useRecalledStone(InventoryStone stone, HolyTome tome, Hero hero) {
+        if (Authority.active()) RoomPrompts.useGeneratedInscription(hero, stone, stone::directActivate);
+        else stone.directActivate();
+    }
+
+    @Redirect(method = "onCast", at = @At(value = "INVOKE", target =
+            "Lcom/shatteredpixel/shatteredpixeldungeon/ShatteredPixelDungeon;runOnRenderThread(Lcom/watabou/utils/Callback;)V"))
+    private void spdBridge$runRecalledThrowInAuthority(Callback callback, HolyTome tome, Hero hero) {
+        if (Authority.active()) RoomPrompts.throwRecalledStone(hero, callback::call);
+        else ShatteredPixelDungeon.runOnRenderThread(callback);
     }
 
     @Inject(method = "canCast", at = @At("RETURN"), cancellable = true)

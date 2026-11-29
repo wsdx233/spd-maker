@@ -8,6 +8,7 @@ import com.shatteredpixel.shatteredpixeldungeon.messages.Messages;
 import com.shatteredpixel.shatteredpixeldungeon.windows.WndGameInProgress;
 
 import java.util.function.Consumer;
+import java.util.function.IntPredicate;
 
 /** Item choices that must be resumed with the owning hero mounted, never in a server-side window. */
 public final class ItemRoomConfirmations {
@@ -26,6 +27,11 @@ public final class ItemRoomConfirmations {
 
     public static void options(Hero hero, Item source, String title, String body, String[] labels,
                                Consumer<Integer> select) {
+        options(hero, source, title, body, labels, select, null);
+    }
+
+    public static void options(Hero hero, Item source, String title, String body, String[] labels,
+                               Consumer<Integer> select, IntPredicate instantChoice) {
         // Do not let the transport silently truncate a damage warning or mode description.
         if (body.codePointCount(0, body.length()) > PAGE_SIZE) {
             int end = body.offsetByCodePoints(0, PAGE_SIZE);
@@ -41,10 +47,10 @@ public final class ItemRoomConfirmations {
                     new String[]{Messages.get(WndGameInProgress.class, "continue")}, choice -> {
                         if (choice == null) return;
                         if (source == null ? Dungeon.hero == hero && hero.isAlive() : owned(hero, source)) {
-                            options(hero, source, title, rest, labels, select);
+                            options(hero, source, title, rest, labels, select, instantChoice);
                         } else unavailable();
-                    })) return;
-        } else if (RoomPrompts.options(hero, source, title, body, labels, select)) {
+                    }, ignored -> true)) return;
+        } else if (RoomPrompts.options(hero, source, title, body, labels, select, instantChoice)) {
             return;
         }
         unavailable();

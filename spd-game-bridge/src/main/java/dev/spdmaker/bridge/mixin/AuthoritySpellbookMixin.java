@@ -98,7 +98,7 @@ abstract class AuthoritySpellbookMixin extends Artifact {
         try {
             scroll.anonymize();
             scroll.talentChance = 0;
-            RoomPrompts.readSpellbookScroll(hero, scroll, () -> {
+            RoomPrompts.useGeneratedInscription(hero, scroll, () -> {
                 checkForArtifactProc(hero, scroll);
                 scroll.doRead();
                 Talent.onArtifactUsed(hero);

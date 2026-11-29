@@ -66,6 +66,7 @@ import java.util.function.IntConsumer;
 
 /** Displays a server-owned choice with native widgets; all validation and callbacks stay on the server. */
 final class NativePromptView {
+    static final int INVENTORY_PANE = -1;
     private static final long OPENER_LIFETIME = TimeUnit.MILLISECONDS.toNanos(Wire.WAIT_ME_MILLIS + Wire.DECISION_MILLIS);
 
     private static final class SlotRequest {
@@ -75,10 +76,12 @@ final class NativePromptView {
         final int slot, itemId, nonce;
         int sentRound;
         final String action;
+        final Wire.Prompt replaced;
         Wire.Prompt grant;
         int repeatTarget;
 
-        SlotRequest(int slot, int itemId, String action, int nonce) {
+        SlotRequest(int slot, int itemId, String action, int nonce, Wire.Prompt replaced) {
+            this.replaced = replaced;
             this.slot = slot;
             this.itemId = itemId;
             this.action = action;
@@ -249,23 +252,27 @@ final class NativePromptView {
                 else if (!aim(prompt, request) && !GameScene.interfaceBlockingHero() && NativePlay.hasCellSelector(cellSelector)) {
                     GameScene.cancelCellSelector(); // Native behaviour when there is no usable last target.
                 }
+                return;
             }
-            return;
+            // Allow switching directly from an open aiming prompt to another targeting quickslot item.
+            if (prompt.kind != Wire.PromptKind.CELL || !NativePlay.opensItemAim(item, action)) return;
         }
         if (sameSlot && request.grant == null && (request.sentRound == 0 || request.sentRound == view.round || !mirrorCurrent)) {
             queueAutoAim(request);
             return;
         }
         if (nextNonce == Integer.MAX_VALUE) nextNonce = 0;
-        slotRequest = new SlotRequest(slot, id, action, ++nextNonce);
+        slotRequest = new SlotRequest(slot, id, action, ++nextNonce, prompt);
         submit.accept(nextNonce);
     }
 
     /** A buffered opener must still belong to this view when it is actually sent. */
     boolean startQuickslot(int nonce) {
         SlotRequest request = slotRequest;
+        Wire.Prompt current = client.prompt();
         if (request == null || request.nonce != nonce || request.sentRound != 0 || !validSlotRequest(request)
-                || !currentSlot(request) || !client.deciding() || client.prompt() != null) return false;
+                || !currentSlot(request) || !client.deciding()
+                || (current != null && current.kind != Wire.PromptKind.CELL)) return false;
         request.sentRound = client.snapshot().round;
         return true;
     }
@@ -276,9 +283,13 @@ final class NativePromptView {
                 && (request.grant != null || System.nanoTime() - request.opened < OPENER_LIFETIME);
     }
 
+    private Item boundItem(SlotRequest request) {
+        return request.slot == INVENTORY_PANE ? mirroredItem(request.itemId) : Dungeon.quickslot.getItem(request.slot);
+    }
+
     private boolean currentSlot(SlotRequest request) {
         if (Dungeon.hero == null || !Dungeon.hero.isAlive()) return false;
-        Item bound = Dungeon.quickslot.getItem(request.slot);
+        Item bound = boundItem(request);
         return bound != null && bound.quantity() > 0 && request.itemId == mirror.itemId(bound)
                 && (!Dungeon.hero.belongings.lostInventory() || bound.keptThroughLostInventory());
     }
@@ -293,7 +304,7 @@ final class NativePromptView {
         } else if (request.sentRound != 0 && prompt.kind == Wire.PromptKind.CELL && request.nonce == prompt.openerId
                 && (request.grant == null || request.grant == prompt)) {
             request.grant = prompt;
-        } else {
+        } else if (prompt != request.replaced || request.grant != null) {
             clearSlotRequest();
         }
     }
@@ -307,7 +318,7 @@ final class NativePromptView {
         SlotRequest request = slotRequest;
         if (request == null || displayed == null || request.grant != displayed || !canRespond(displayed)
                 || !validSlotRequest(request) || !NativePlay.hasCellSelector(cellSelector) || !currentSlot(request)) return;
-        if (NativePlay.validTarget(QuickSlotButton.lastTarget)) {
+        if (request.slot != INVENTORY_PANE && NativePlay.validTarget(QuickSlotButton.lastTarget)) {
             if (QuickSlotButton.targetingSlot != request.slot) QuickSlotButton.useTargeting(request.slot);
         } else {
             QuickSlotButton.cancel();
@@ -323,8 +334,9 @@ final class NativePromptView {
         Char target = QuickSlotButton.lastTarget;
         if (request.grant != prompt || !canRespond(prompt) || !NativePlay.hasCellSelector(cellSelector) || !Dungeon.hero.ready
                 || GameScene.interfaceBlockingHero() || !NativePlay.validTarget(target) || !currentSlot(request)) return false;
-        int cell = QuickSlotButton.autoAim(target, Dungeon.quickslot.getItem(request.slot));
-        GameScene.handleCell(cell == -1 ? target.pos : cell);
+        int cell = QuickSlotButton.autoAim(target, boundItem(request));
+        if (cell < 0) return false; // No reachable line to this actor; never fire a speculative shot.
+        GameScene.handleCell(cell);
         return true;
     }
 
@@ -334,7 +346,7 @@ final class NativePromptView {
         if (cell != null && request != null && request.grant == prompt && currentSlot(request)) {
             Char target = Actor.findChar(cell);
             if (!NativePlay.validTarget(target)) {
-                target = Actor.findChar(Dungeon.quickslot.getItem(request.slot).targetingPos(Dungeon.hero, cell));
+                target = Actor.findChar(boundItem(request).targetingPos(Dungeon.hero, cell));
             }
             NativePlay.rememberTarget(target);
         }

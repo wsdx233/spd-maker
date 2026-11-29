@@ -5,9 +5,12 @@ import com.shatteredpixel.shatteredpixeldungeon.Assets;
 import com.shatteredpixel.shatteredpixeldungeon.Chrome;
 import com.shatteredpixel.shatteredpixeldungeon.Dungeon;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.HeroClass;
+import com.shatteredpixel.shatteredpixeldungeon.items.Heap;
+import com.shatteredpixel.shatteredpixeldungeon.levels.Terrain;
 import com.shatteredpixel.shatteredpixeldungeon.scenes.PixelScene;
 import com.shatteredpixel.shatteredpixeldungeon.sprites.HeroSprite;
 import com.shatteredpixel.shatteredpixeldungeon.sprites.ItemSprite;
+import com.shatteredpixel.shatteredpixeldungeon.sprites.ItemSpriteSheet;
 import com.shatteredpixel.shatteredpixeldungeon.tiles.DungeonTilemap;
 import com.shatteredpixel.shatteredpixeldungeon.ui.BuffIcon;
 import com.shatteredpixel.shatteredpixeldungeon.ui.BuffIndicator;
@@ -129,6 +132,10 @@ final class NativePartyOverlay {
         private final NativeRoom room;
         private final RoomClient client;
         private final Card header;
+        private final Card settingsBtn;
+        private final Card waitBtn;
+        private final Image settingsIcon = Icons.PREFS.get();
+        private final Image waitIcon = Icons.BUSY.get();
         private final Image chevron = Icons.CHEVRON.get();
         private final RenderedTextBlock title = PixelScene.renderTextBlock(6);
         private final Row[] rows = new Row[Wire.MAX_PLAYERS - 1];
@@ -151,6 +158,36 @@ final class NativePartyOverlay {
             chevron.origin.set(chevron.width() / 2, chevron.height() / 2);
             header.add(chevron);
             header.add(title);
+
+            add(settingsBtn = new Card() {
+                @Override protected void onClick() { super.onClick(); room.openQuickMenu(); }
+                @Override protected String hoverText() { return text("room_settings_hint"); }
+            });
+            float prefsScale = Math.min(1f, 10f / Math.max(1f, Math.max(settingsIcon.width, settingsIcon.height)));
+            settingsIcon.scale.set(prefsScale);
+            settingsBtn.add(settingsIcon);
+
+            add(waitBtn = new Card() {
+                @Override protected void onClick() {
+                    if (room.canWait()) {
+                        super.onClick();
+                        room.waitMe(false);
+                    }
+                }
+                @Override protected boolean onLongClick() {
+                    if (room.canWait()) {
+                        super.onClick();
+                        room.waitMe(true);
+                        return true;
+                    }
+                    return false;
+                }
+                @Override protected String hoverText() { return text("wait_hint"); }
+            });
+            float waitScale = Math.min(1f, 10f / Math.max(1f, Math.max(waitIcon.width, waitIcon.height)));
+            waitIcon.scale.set(waitScale);
+            waitBtn.add(waitIcon);
+
             for (int i = 0; i < rows.length; i++) add(rows[i] = new Row());
             toastsLayer.camera = PixelScene.uiCamera;
             add(toastsLayer);
@@ -224,10 +261,25 @@ final class NativePartyOverlay {
                     || lane.top != placed.top || lane.right != placed.right || lane.bottom != placed.bottom) {
                 placed.set(lane.left, lane.top, lane.right, lane.bottom);
                 float x = lane.left, y = lane.top;
-                header.place(x, y, Math.min(lane.width(), Math.max(46, title.width() + 17)), HudRails.HEADER);
+                float btnSize = HudRails.HEADER;
+                float btnGap = 2f;
+                float maxHeaderW = Math.max(38f, lane.width() - 2f * (btnSize + btnGap));
+                float headerW = Math.min(maxHeaderW, Math.max(46f, title.width() + 17f));
+                header.place(x, y, headerW, HudRails.HEADER);
                 title.setPos(x + 13, y + 3);
                 chevron.x = x + 4;
                 chevron.y = y + Math.round((HudRails.HEADER - chevron.height()) / 2);
+
+                float sx = x + headerW + btnGap;
+                settingsBtn.place(sx, y, btnSize, btnSize);
+                settingsIcon.x = PixelScene.align(sx + (btnSize - settingsIcon.width()) / 2f);
+                settingsIcon.y = PixelScene.align(y + (btnSize - settingsIcon.height()) / 2f);
+
+                float wx = sx + btnSize + btnGap;
+                waitBtn.place(wx, y, btnSize, btnSize);
+                waitIcon.x = PixelScene.align(wx + (btnSize - waitIcon.width()) / 2f);
+                waitIcon.y = PixelScene.align(y + (btnSize - waitIcon.height()) / 2f);
+
                 expand = Math.max(0, Math.min(1, expand + (room.rosterCollapsed ? -1 : 1) * Game.elapsed * 10));
                 chevron.angle = 180 * expand;
                 int fit = HudRails.rows(lane.height(), teammateCount);
@@ -240,6 +292,17 @@ final class NativePartyOverlay {
                         row.opacity(expand);
                     }
                 }
+            }
+            boolean canWait = room.canWait();
+            boolean waiting = self != null && (self.waitRounds > 0 || self.decision == Wire.Decision.WAIT_ME);
+            waitBtn.patch.alpha(canWait ? 0.92f : 0.45f);
+            waitIcon.alpha(canWait ? 1f : 0.45f);
+            if (waiting) {
+                waitBtn.patch.hardlight(0xEBC674);
+                waitIcon.hardlight(0xFFE588);
+            } else {
+                waitBtn.patch.resetColor();
+                waitIcon.resetColor();
             }
             for (int i = 0; i < teammateCount; i++) {
                 if (rows[i].visible) rows[i].tickAnim(expand);
@@ -649,10 +712,9 @@ final class NativePartyOverlay {
             }
 
             static CardToast attack(Row row, int playerColor) {
-                Image icon = Icons.TARGET.get();
-                float scale = 11f / Math.max(1f, Math.max(icon.width(), icon.height()));
+                ItemSprite icon = new ItemSprite(ItemSpriteSheet.SHORTSWORD, null);
+                float scale = Math.min(1f, 12f / Math.max(1f, Math.max(icon.width(), icon.height())));
                 icon.scale.set(scale);
-                icon.hardlight(0xFFD670);
                 return new CardToast(row, KIND_ATTACK, playerColor, icon, 16f, 16f, 0.12f, 0.22f, 0.18f);
             }
 
@@ -738,10 +800,16 @@ final class NativePartyOverlay {
 
     static final class MapMarks extends Group {
         private static final int TILE = DungeonTilemap.SIZE;
-        private static final int BADGE_SLOTS = Wire.IntentKind.values().length + Wire.Activity.values().length + 2;
         private static final int BADGE_CHOOSING = Wire.IntentKind.values().length;
         private static final int BADGE_WAITING = BADGE_CHOOSING + 1;
-        private static final int BADGE_ACTIVITY_BASE = BADGE_WAITING + 1;
+        private static final int BADGE_PICKUP = BADGE_WAITING + 1;
+        private static final int BADGE_UNLOCK = BADGE_PICKUP + 1;
+        private static final int BADGE_ALCHEMY = BADGE_UNLOCK + 1;
+        private static final int BADGE_REVIVE = BADGE_ALCHEMY + 1;
+        private static final int BADGE_CHEST = BADGE_REVIVE + 1;
+        private static final int BADGE_BUY = BADGE_CHEST + 1;
+        private static final int BADGE_ACTIVITY_BASE = BADGE_BUY + 1;
+        private static final int BADGE_SLOTS = BADGE_ACTIVITY_BASE + Wire.Activity.values().length;
 
         private final RoomClient client;
         private final NativeRoom room;
@@ -762,6 +830,7 @@ final class NativePartyOverlay {
         private final ColorBlock rejected = new ColorBlock(TILE, TILE, 0xFFD62E36);
         private float rejectedAt = Float.NEGATIVE_INFINITY;
         private final Image[][] icons = new Image[Wire.MAX_PLAYERS][BADGE_SLOTS];
+        private final int[] intentSlots = new int[Wire.MAX_PLAYERS];
         private final Image[] marks = new Image[Wire.MAX_PLAYERS];
         private int used;
         private Wire.Snapshot last;
@@ -928,7 +997,10 @@ final class NativePartyOverlay {
                 }
                 return;
             }
-            int semanticColor = intentTint(intent.kind, rgb);
+            if (view != last) intentSlots[member.color] = intentSlotKey(view, intent);
+            int slotKey = intentSlots[member.color];
+            Icons badgeIcon = intentBadgeIcon(slotKey, intent.kind);
+            int semanticColor = intentBadgeTint(slotKey, intent.kind, rgb);
             if (intent.cell < 0 || intent.cell == member.cell) {
                 int anchor = intent.cell >= 0 ? intent.cell : member.cell;
                 if (anchor >= 0 && anchor < view.visible.length && view.visible[anchor] != 0) {
@@ -937,7 +1009,7 @@ final class NativePartyOverlay {
                         rect(x(anchor, view) - TILE / 2f + 1, y(anchor, view) - TILE / 2f + 1,
                                 TILE - 2, TILE - 2, semanticColor, 0.10f + 0.14f * pulse);
                     }
-                    drawFloatingBadge(view, member, anchor, intent.kind.ordinal(), icon(intent.kind), semanticColor, t);
+                    drawFloatingBadge(view, member, anchor, slotKey, badgeIcon, semanticColor, t);
                 }
                 return;
             }
@@ -952,7 +1024,7 @@ final class NativePartyOverlay {
                 drawAimingDots(x(member.cell, view), y(member.cell, view),
                         x(intent.cell, view), y(intent.cell, view), semanticColor, t);
             }
-            drawFloatingBadge(view, member, intent.cell, intent.kind.ordinal(), icon(intent.kind), semanticColor, t);
+            drawFloatingBadge(view, member, intent.cell, slotKey, badgeIcon, semanticColor, t);
         }
 
         /** Animated pulsing corner brackets with dark outline backing. */
@@ -1025,16 +1097,64 @@ final class NativePartyOverlay {
             rect(bx, by, 11f, 10f, 0x181E2B, 0.88f);
             rect(bx, by + 10f, 11f, 1.2f, playerColor, 0.96f);
 
+            int itemSpriteId = badgeItemSprite(slotKey);
             Image icon = icons[member.color][slotKey];
             if (icon == null) {
-                icon = icons[member.color][slotKey] = source.get();
-                icon.scale.set(7.5f / Math.max(1f, Math.max(icon.width(), icon.height())));
+                icon = icons[member.color][slotKey] = itemSpriteId >= 0
+                        ? new ItemSprite(itemSpriteId, null)
+                        : source.get();
+                float targetSize = itemSpriteId >= 0 ? 8.5f : 7.5f;
+                icon.scale.set(targetSize / Math.max(1f, Math.max(icon.width(), icon.height())));
                 symbols.add(icon);
             }
-            icon.hardlight(tint);
+            if (itemSpriteId < 0) icon.hardlight(tint);
             icon.x = bx + (11f - icon.width()) / 2f;
             icon.y = by + (10f - icon.height()) / 2f;
             icon.visible = true;
+        }
+
+        private static int badgeItemSprite(int slotKey) {
+            if (slotKey == Wire.IntentKind.ATTACK.ordinal()) return ItemSpriteSheet.SHORTSWORD;
+            if (slotKey == Wire.IntentKind.ITEM.ordinal()) return ItemSpriteSheet.POTION_AZURE;
+            if (slotKey == BADGE_PICKUP) return ItemSpriteSheet.BACKPACK;
+            if (slotKey == BADGE_CHEST) return ItemSpriteSheet.CHEST;
+            if (slotKey == BADGE_UNLOCK) return ItemSpriteSheet.IRON_KEY;
+            return -1;
+        }
+
+        private static int intentSlotKey(Wire.Snapshot view, Wire.Intent intent) {
+            if (intent.kind != Wire.IntentKind.INTERACT || intent.cell < 0 || intent.cell >= view.tiles.length) {
+                return intent.kind.ordinal();
+            }
+            // Use the same per-viewer snapshot as the intent, not a possibly older animated mirror.
+            for (Wire.Entity entity : view.entities) {
+                if (entity.cell != intent.cell) continue;
+                if (entity.kind == Wire.Kind.TOMB) return BADGE_REVIVE;
+                if (entity.kind == Wire.Kind.HEAP) {
+                    if (Heap.Type.HEAP.name().equals(entity.visual)) return BADGE_PICKUP;
+                    if (Heap.Type.FOR_SALE.name().equals(entity.visual)) return BADGE_BUY;
+                    return BADGE_CHEST;
+                }
+            }
+            int terrain = view.tiles[intent.cell] & 255;
+            if (terrain == Terrain.LOCKED_DOOR || terrain == Terrain.HERO_LKD_DR
+                    || terrain == Terrain.CRYSTAL_DOOR || terrain == Terrain.LOCKED_EXIT) return BADGE_UNLOCK;
+            if (terrain == Terrain.ALCHEMY) return BADGE_ALCHEMY;
+            return intent.kind.ordinal();
+        }
+
+        private static Icons intentBadgeIcon(int slotKey, Wire.IntentKind kind) {
+            if (slotKey == BADGE_REVIVE) return Icons.PLUS;
+            if (slotKey == BADGE_BUY) return Icons.COIN_SML;
+            if (slotKey == BADGE_ALCHEMY) return Icons.ALCHEMY;
+            return icon(kind);
+        }
+
+        private static int intentBadgeTint(int slotKey, Wire.IntentKind kind, int fallback) {
+            if (slotKey == BADGE_REVIVE) return 0x8AF29B;
+            if (slotKey == BADGE_ALCHEMY) return 0x6CE8D6;
+            if (slotKey == BADGE_PICKUP || slotKey == BADGE_UNLOCK) return 0xFFE07A;
+            return intentTint(kind, fallback);
         }
 
         private static Icons icon(Wire.IntentKind kind) {
@@ -1042,12 +1162,13 @@ final class NativePartyOverlay {
                 case MOVE: return Icons.RIGHTARROW;
                 case ATTACK: return Icons.TARGET;
                 case ITEM: return Icons.BACKPACK_LRG;
+                case INTERACT: return Icons.PREFS;
                 case SEARCH: return Icons.MAGNIFY;
                 case WAIT: return Icons.BUSY;
                 case REST: return Icons.SLEEP;
                 case STAIRS: return Icons.STAIRS;
                 case SKILL: return Icons.TALENT;
-                default: return Icons.CHECKED;
+                default: return Icons.PREFS;
             }
         }
 
@@ -1055,6 +1176,7 @@ final class NativePartyOverlay {
             switch (kind) {
                 case ATTACK: return 0xFF6B6B;
                 case ITEM: return 0x72E0FF;
+                case INTERACT: return 0xFFD27D;
                 case SKILL: return 0xE29CFF;
                 case STAIRS: return 0xFFE07A;
                 case SEARCH: return 0x9AF2B2;

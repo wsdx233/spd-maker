@@ -445,14 +445,14 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
             return;
         }
         if (world.isInstantAction(player.id, action)) {
-            boolean hadPrompt = world.promptId(player.id) != 0;
-            window.actions.remove(player.id);
-            stopAutomaticAction(player);
+            int previousPrompt = world.promptId(player.id);
             String error = world.executeInstantAction(player.id, action, now);
             if (error != null) {
                 send(player.connection, new Wire.Error(error));
+                if (previousPrompt != world.promptId(player.id)) worldChanged();
             } else {
-                if (hadPrompt && world.promptId(player.id) == 0 && window.combat
+                window.actions.remove(player.id); // Replace a queued vote only after the selector action succeeds.
+                if (previousPrompt != 0 && world.promptId(player.id) == 0 && window.combat
                         && expired(window, player, now) && window.promptGraceUsed.add(player.id)) {
                     window.admitted.put(player.id, now);
                 }
@@ -515,7 +515,12 @@ public final class RoomServer implements AutoCloseable, NettyTransport.Listener 
     }
 
     private long deadline(Window window, Player player) {
-        if (world.promptId(player.id) != 0) return world.promptOpenedAt(player.id) + WAIT_ME_TIME;
+        if (world.promptId(player.id) != 0) {
+            if (window.combat || window.collectiveTravel || isWaiting(window, player)) {
+                return world.promptOpenedAt(player.id) + WAIT_ME_TIME;
+            }
+            return Long.MAX_VALUE;
+        }
         if (!window.clockStarted || !window.combat && !window.collectiveTravel && !isWaiting(window, player)) {
             return Long.MAX_VALUE;
         }

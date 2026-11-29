@@ -78,6 +78,7 @@ final class NativeRoom implements NativePlay.Controller {
     private boolean guestCommitted;
     private final IntFunction<Char> visibleActor = id -> presenting == null ? objects.actor(id) : presenting.actor(id);
     private Runnable bufferedInput;
+    private Wire.Prompt bufferedPrompt;
     private int submittedRevision;
     private long submittedAt;
     private MirrorState alchemyApplied;
@@ -301,9 +302,9 @@ final class NativeRoom implements NativePlay.Controller {
 
     private void dispatchBuffered() {
         if (bufferedInput == null) return;
-        if (client.prompt() != null) {
+        if (client.prompt() != bufferedPrompt) {
             bufferedInput = null;
-        } else if (canSubmit()) {
+        } else if (canSubmit(bufferedPrompt != null)) {
             Runnable pending = bufferedInput;
             bufferedInput = null;
             dispatch(pending);
@@ -456,8 +457,10 @@ final class NativeRoom implements NativePlay.Controller {
             int unread = (int) Math.min(messages.size(), sequence - loggedSequence);
             for (int i = messages.size() - unread; i < messages.size(); i++) {
                 Wire.Message message = messages.get(i);
+                GLog.newLine();
                 GLog.i("%s: %s", RoomMessages.sender(message.playerId, message.name),
                         RoomMessages.messageText(message.playerId, message.text));
+                GLog.newLine();
             }
             loggedSequence = sequence;
         }
@@ -755,11 +758,13 @@ final class NativeRoom implements NativePlay.Controller {
 
     void gift(int id) { if (canGift(id)) client.action(Wire.Command.OFFER_GIFT, id); }
 
-    private boolean canSubmit() {
+    private boolean canSubmit(boolean allowCellPrompt) {
         Wire.Snapshot view = client.snapshot();
+        Wire.Prompt current = client.prompt();
         return !leaving && !Game.switchingScene() && view != null && applied != null && applied == client.mirror()
                 && appliedRun == client.run() && view.depth == applied.depth && view.branch == applied.branch
-                && presenting == null && !effects.heroMoving() && !client.presentationPending() && client.deciding() && client.prompt() == null
+                && presenting == null && !effects.heroMoving() && !client.presentationPending() && client.deciding()
+                && (current == null || (allowCellPrompt && current.kind == Wire.PromptKind.CELL))
                 && (submittedRevision != view.revision || System.nanoTime() - submittedAt >= 200_000_000L);
     }
 
@@ -770,8 +775,15 @@ final class NativeRoom implements NativePlay.Controller {
     }
 
     private void buffer(Runnable command) {
-        if (!client.joined() || !client.playing() || leaving || client.prompt() != null) return;
-        if (canSubmit()) {
+        buffer(command, false);
+    }
+
+    private void buffer(Runnable command, boolean opensAim) {
+        Wire.Prompt current = client.prompt();
+        if (!client.joined() || !client.playing() || leaving
+                || current != null && (!opensAim || current.kind != Wire.PromptKind.CELL)) return;
+        bufferedPrompt = current;
+        if (canSubmit(opensAim)) {
             bufferedInput = null;
             dispatch(command);
         } else bufferedInput = command;
@@ -782,17 +794,24 @@ final class NativeRoom implements NativePlay.Controller {
     @Override public void talent(String name) { buffer(() -> client.talent(name)); }
     @Override public void activateSkill(int buffId) { buffer(() -> client.activateSkill(buffId)); }
     @Override public void item(Item item, String action) {
+        if (Game.scene() instanceof NativePlay.SceneAccess && ((NativePlay.SceneAccess) Game.scene()).inventoryVisible()
+                && item.usesTargeting && NativePlay.opensItemAim(item, action) && action.equals(item.defaultAction())) {
+            quickslot(NativePromptView.INVENTORY_PANE, item, action);
+            return;
+        }
         int id = objects.itemId(item);
-        if (id > 0) buffer(() -> { if (objects.hasItem(id)) client.itemAction(id, action); });
+        if (id > 0) buffer(() -> { if (objects.hasItem(id)) client.itemAction(id, action); }, NativePlay.opensItemAim(item, action));
     }
 
     @Override public void quickslot(int slot, Item item, String action) {
         int id = objects.itemId(item);
         if (id <= 0) return;
-        prompts.quickslot(slot, item, action, nonce -> buffer(() -> {
-            if (objects.hasItem(id) && objects.itemId(Dungeon.quickslot.getItem(slot)) == id
-                    && prompts.startQuickslot(nonce)) client.itemAction(id, action, nonce);
-        }));
+        prompts.quickslot(slot, item, action, nonce -> {
+            Runnable send = () -> {
+                if (objects.hasItem(id) && prompts.startQuickslot(nonce)) client.itemAction(id, action, nonce);
+            };
+            buffer(send, NativePlay.opensItemAim(item, action));
+        });
     }
 
     @Override public void bindQuickslot(int slot, Item item) {
@@ -937,7 +956,7 @@ final class NativeRoom implements NativePlay.Controller {
 
     boolean canWait() {
         Wire.Snapshot view = client.snapshot();
-        return client.deciding() && client.prompt() == null && view != null && view.combat
+        return client.deciding() && client.prompt() == null && view != null
                 && view.round != 0 && sameFloorTeammate(view, client.playerId());
     }
 

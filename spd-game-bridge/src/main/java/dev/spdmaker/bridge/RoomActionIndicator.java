@@ -141,7 +141,7 @@ public final class RoomActionIndicator {
                             else unavailable();
                         }
                     });
-                })) unavailable();
+                }, choice -> choice >= 0 && choice < abilities.size() && abilities.get(choice).targetingPrompt() != null)) unavailable();
     }
 
     public static void selectCombo(Combo combo, ComboSelection selection, Combo.ComboMove move,

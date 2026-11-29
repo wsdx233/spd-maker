@@ -7,6 +7,7 @@ import com.shatteredpixel.shatteredpixeldungeon.GamesInProgress;
 import com.shatteredpixel.shatteredpixeldungeon.QuickSlot;
 import com.shatteredpixel.shatteredpixeldungeon.actors.Actor;
 import com.shatteredpixel.shatteredpixeldungeon.actors.Char;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Amok;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.AscensionChallenge;
 import com.shatteredpixel.shatteredpixeldungeon.actors.blobs.Blob;
 import com.shatteredpixel.shatteredpixeldungeon.actors.blobs.SmokeScreen;
@@ -14,6 +15,7 @@ import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Awareness;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Blindness;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Buff;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Cripple;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Dread;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Frost;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Light;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.MagicImmune;
@@ -22,6 +24,7 @@ import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.MindVision;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Paralysis;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.RevealedArea;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Shadows;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Terror;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.TimeStasis;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Hero;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.HeroAction;
@@ -55,6 +58,7 @@ import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.Artifact;
 import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.DriedRose;
 import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.EtherealChains;
 import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.HolyTome;
+import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.LloydsBeacon;
 import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.MasterThievesArmband;
 import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.TalismanOfForesight;
 import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.TimekeepersHourglass;
@@ -132,6 +136,7 @@ import dev.spdmaker.bridge.RoomActionIndicator;
 import dev.spdmaker.bridge.RoomAscension;
 import dev.spdmaker.bridge.RoomAlchemy;
 import dev.spdmaker.bridge.RoomEffects;
+import dev.spdmaker.bridge.NativePlay;
 import dev.spdmaker.bridge.RoomPrompts;
 import dev.spdmaker.bridge.RoomVault;
 import dev.spdmaker.bridge.RoomVisuals;
@@ -222,7 +227,6 @@ public final class DungeonWorld implements AutoCloseable {
         int[] mirrorItemIds = new int[0];
         int[] itemIdScratch = new int[32];
         PendingPrompt prompt;
-        Gift offeredGift;
         long giftGeneration;
         AutoAction automatic;
         Wire.Action queuedStep;
@@ -350,23 +354,6 @@ public final class DungeonWorld implements AutoCloseable {
             this.floor = floor;
             this.action = action;
             this.stillValid = stillValid;
-        }
-    }
-
-    private static final class Gift {
-        final Player sender, recipient;
-        final LevelWorldContext floor;
-        final Item item;
-        final int quantity;
-        final long generation;
-
-        Gift(Player sender, Player recipient, Item item, int quantity) {
-            this.sender = sender;
-            this.recipient = recipient;
-            this.floor = sender.floor;
-            this.item = item;
-            this.quantity = quantity;
-            this.generation = ++sender.giftGeneration;
         }
     }
 
@@ -986,11 +973,12 @@ public final class DungeonWorld implements AutoCloseable {
                     if (!matchesPrompt(player, action)) return false;
                     RoomPrompts.Request request = player.prompt.action;
                     if (action.target == 0) return request.cancelsWithoutTurn();
+                    if (request.isInstantChoice(action.target)) return true;
+                    if (request.isNoOpZap(player.hero, action.target - 1)) return true;
                     if (request.kind == RoomPrompts.Kind.UPGRADE && action.target == 2) return true;
                     if (request.kind == RoomPrompts.Kind.GIFT_QUANTITY) return true;
                     if (request.kind == RoomPrompts.Kind.ITEM && request.title != null
                             && request.title.startsWith("Choose an item to give to ")) return true;
-                    if (request.kind == RoomPrompts.Kind.OPTIONS && "Item gift".equals(request.title)) return true;
                     return request.kind == RoomPrompts.Kind.ITEM && request.upgradesWithConfirm();
                 case OFFER_GIFT:
                     return promptId(seat) == 0 && player.hero.paralysed <= 0;
@@ -1001,8 +989,10 @@ public final class DungeonWorld implements AutoCloseable {
                     Grave grave = graveAt(player, action.target);
                     return grave != null && atGrave(player, grave);
                 case ITEM_ACTION:
-                    if (promptId(seat) != 0 || player.hero.paralysed > 0) return false;
+                    if (player.hero.paralysed > 0) return false;
                     Item owned = item(player, action.target);
+                    if (promptId(seat) != 0 && !(player.prompt.action.replaceableAim()
+                            && NativePlay.opensItemAim(owned, action.token))) return false;
                     return owned != null && isInstantItemAction(player.hero, owned, offeredAction(player, action, owned));
                 case ACTIVATE_SKILL:
                     if (promptId(seat) != 0 || player.hero.paralysed > 0) return false;
@@ -1023,8 +1013,14 @@ public final class DungeonWorld implements AutoCloseable {
              Authority.Scope transit = authority.transitWith(this::requestTransit);
              Authority.Scope escape = RoomVault.captureEscape(this::requestVaultEscape)) {
             stopAutomaticAction(player);
-            semanticTurn(player, action, null, now);
-            publishGifts();
+            // authorityBegin mounts the acting hero's time. A selector change isn't a
+            // scheduler step: another seat may currently be ahead of (or behind) it.
+            float floorTime = Actor.now();
+            try {
+                semanticTurn(player, action, null, now);
+            } finally {
+                scheduler.authoritySetNow(floorTime);
+            }
             refreshVisionIfNeeded(player.floor, true);
             updateNotices();
             return rejectedActions.remove(seat);
@@ -1033,9 +1029,11 @@ public final class DungeonWorld implements AutoCloseable {
 
     private static boolean isInstantItemAction(Hero hero, Item item, String token) {
         if (token == null) return false;
-        if (Item.AC_THROW.equals(token)) return true;
-        if (Wand.AC_ZAP.equals(token) && (item instanceof Wand || item instanceof MagesStaff)) return true;
+        if (NativePlay.opensItemAim(item, token)) return true;
+        if (MagesStaff.AC_IMBUE.equals(token) && item instanceof MagesStaff) return true;
+        if (LloydsBeacon.AC_ZAP.equals(token) && item instanceof LloydsBeacon) return true;
         if (SpiritBow.AC_SHOOT.equals(token) && item instanceof SpiritBow) return true;
+        if (Potion.AC_CHOOSE.equals(token) && item instanceof Potion) return true;
         if (Scroll.AC_READ.equals(token)
                 && (item instanceof InventoryScroll || item instanceof ScrollOfEnchantment || item instanceof ScrollOfSirensSong)
                 && ((Scroll) item).isKnown()) return true;
@@ -1137,7 +1135,6 @@ public final class DungeonWorld implements AutoCloseable {
     void forgetGiftOffers(int seat) {
         Player player = players.get(seat);
         if (player != null) {
-            player.offeredGift = null;
             player.giftGeneration++;
         }
     }
@@ -1472,7 +1469,9 @@ public final class DungeonWorld implements AutoCloseable {
             if (target != 0 && hero.paralysed > 0) return "You are paralysed";
             return validatePromptResponse(player, target);
         }
-        if (promptId(player.seat.id) != 0 && action.command != Wire.Command.WAIT && action.command != Wire.Command.CANCEL) return "Answer or cancel the current prompt";
+        if (promptId(player.seat.id) != 0 && action.command != Wire.Command.WAIT && action.command != Wire.Command.CANCEL
+                && !(action.command == Wire.Command.ITEM_ACTION && player.prompt.action.replaceableAim()
+                && NativePlay.opensItemAim(item(player, target), action.token))) return "Answer or cancel the current prompt";
         if (hero.paralysed > 0 && action.command != Wire.Command.WAIT && action.command != Wire.Command.CANCEL) return "You are paralysed";
         if (hero.rooted && (action.command == Wire.Command.REVIVE || action.command == Wire.Command.FOLLOW
                 || action.command == Wire.Command.SWAP
@@ -1606,96 +1605,67 @@ public final class DungeonWorld implements AutoCloseable {
                                     Authority.requirePresentation("That teammate can no longer receive the gift");
                                     return;
                                 }
-                                sender.offeredGift = new Gift(sender, recipient, item, amount);
+                                deliverGift(sender, recipient, item, amount);
                             });
                 } else {
-                    sender.offeredGift = new Gift(sender, recipient, item, 1);
+                    deliverGift(sender, recipient, item, 1);
                 }
             }
         });
     }
 
-    private boolean giftValid(Gift gift) {
-        return gift.sender.floor == gift.floor && gift.sender.giftGeneration == gift.generation
-                && canOfferGift(gift.sender, gift.recipient)
-                && gift.quantity >= 1 && gift.item.quantity() >= gift.quantity
-                && giftable(gift.sender, gift.item);
-    }
-
-    private void publishGifts() {
-        for (Player sender : floorMembers()) {
-            Gift gift = sender.offeredGift;
-            if (gift == null) continue;
-            sender.offeredGift = null;
-            Player recipient = gift.recipient;
-            if (!giftValid(gift) || promptId(recipient.seat.id) != 0) {
-                rejectedActions.put(sender.seat.id, "That teammate is no longer available to receive the gift");
-                continue;
+    private void deliverGift(Player sender, Player recipient, Item item, int amount) {
+        String itemName = wireName(item.name());
+        try (Authority.Scope receiverScope = authority.route(recipient)) {
+            if (!canCollect(recipient.hero.belongings.backpack, item)) {
+                rejectedActions.put(sender.seat.id, "That teammate's backpack has no room for this gift");
+                return;
             }
-            stopAutomaticAction(recipient);
-            String body;
-            try (Authority.Scope member = authority.route(sender)) {
-                body = sender.seat.name + " offers " + gift.quantity + " × " + wireName(gift.item.name()) + ".";
+            Item transferred;
+            try (Authority.Scope senderScope = authority.route(sender)) {
+                if (amount < item.quantity()) {
+                    transferred = item.split(amount);
+                    if (transferred == null) {
+                        rejectedActions.put(sender.seat.id, "This item could not be transferred");
+                        return;
+                    }
+                    if (transferred instanceof MissileWeapon) {
+                        MissileWeapon splitMissile = (MissileWeapon) transferred;
+                        splitMissile.parent = null;
+                        splitMissile.extraThrownLeft = false;
+                        ((MissileWeapon) item).extraThrownLeft = false;
+                    }
+                    Item.updateQuickslot();
+                } else if (item.isEquipped(sender.hero)) {
+                    if (!(item instanceof EquipableItem)) {
+                        rejectedActions.put(sender.seat.id, "This item could not be transferred");
+                        return;
+                    }
+                    float senderTime = access(sender.hero).authorityTime();
+                    boolean unequipped = ((EquipableItem) item).doUnequip(sender.hero, false, false);
+                    float spent = access(sender.hero).authorityTime() - senderTime;
+                    if (Math.abs(spent) > 1e-6f) access(sender.hero).authorityShiftTime(-spent);
+                    if (!unequipped) {
+                        rejectedActions.put(sender.seat.id, "This item could not be transferred");
+                        return;
+                    }
+                    sender.ids.remove(item);
+                    transferred = item;
+                } else {
+                    item.detachAll(sender.hero.belongings.backpack);
+                    sender.ids.remove(item);
+                    transferred = item;
+                }
             }
-            RoomPrompts.Request request = RoomPrompts.optionRequest(recipient.hero, null, "Item gift", body,
-                    new String[]{"Accept", "Decline"}, choice -> {
-                        if (choice != null && choice == 0) acceptGift(gift);
-                    });
-            recipient.prompt = new PendingPrompt(++nextPrompt, gift.floor, request, () -> giftValid(gift));
-        }
-    }
-
-    private void acceptGift(Gift gift) {
-        if (!giftValid(gift)) return;
-        Player sender = gift.sender;
-        Item item = gift.item;
-        int amount = gift.quantity;
-        if (!canCollect(gift.recipient.hero.belongings.backpack, item)) {
-            Authority.requirePresentation("Your backpack has no room for this gift");
-            return;
-        }
-        Item transferred;
-        try (Authority.Scope member = authority.route(sender)) {
-            if (item.isEquipped(sender.hero)) {
-                if (!(item instanceof EquipableItem)) {
-                    Authority.requirePresentation("This item could not be transferred");
-                    return;
+            if (!transferred.collect()) {
+                try (Authority.Scope senderScope = authority.route(sender)) {
+                    if (!transferred.collect()) Dungeon.level.drop(transferred, sender.hero.pos).sprite.drop(sender.hero.pos);
                 }
-                float senderTime = access(sender.hero).authorityTime();
-                boolean unequipped = ((EquipableItem) item).doUnequip(sender.hero, false, false);
-                float spent = access(sender.hero).authorityTime() - senderTime;
-                if (Math.abs(spent) > 1e-6f) access(sender.hero).authorityShiftTime(-spent);
-                if (!unequipped) {
-                    Authority.requirePresentation("This item could not be transferred");
-                    return;
-                }
-                sender.ids.remove(item);
-                transferred = item;
-            } else if (amount < item.quantity()) {
-                transferred = item.split(amount);
-                if (transferred == null) {
-                    Authority.requirePresentation("This item could not be transferred");
-                    return;
-                }
-                if (transferred instanceof MissileWeapon) {
-                    MissileWeapon splitMissile = (MissileWeapon) transferred;
-                    splitMissile.parent = null;
-                    splitMissile.extraThrownLeft = false;
-                    ((MissileWeapon) item).extraThrownLeft = false;
-                }
-                Item.updateQuickslot();
-            } else {
-                item.detachAll(sender.hero.belongings.backpack);
-                sender.ids.remove(item);
-                transferred = item;
+                rejectedActions.put(sender.seat.id, "This item could not be transferred");
+                return;
             }
         }
-        if (!transferred.collect()) {
-            try (Authority.Scope member = authority.route(sender)) {
-                if (!transferred.collect()) Dungeon.level.drop(transferred, sender.hero.pos).sprite.drop(sender.hero.pos);
-            }
-            Authority.requirePresentation("This item could not be transferred");
-        }
+        notices.add(sender.seat.name + " gave " + amount + " × " + itemName + " to " + recipient.seat.name + ".");
     }
 
     private static boolean canCollect(Bag bag, Item item) {
@@ -2041,7 +2011,6 @@ public final class DungeonWorld implements AutoCloseable {
                     revive(player, automatic.grave);
                 }
             }
-            publishGifts();
             updateNotices();
             return true;
         } finally {
@@ -2055,13 +2024,15 @@ public final class DungeonWorld implements AutoCloseable {
         final int buffs;
         final Set<Player> contact;
         final Set<Player> engaged;
+        final Player chaseTarget;
 
-        MobPreState(int hp, int pos, int buffs, Set<Player> contact, Set<Player> engaged) {
+        MobPreState(int hp, int pos, int buffs, Set<Player> contact, Set<Player> engaged, Player chaseTarget) {
             this.hp = hp;
             this.pos = pos;
             this.buffs = buffs;
             this.contact = contact;
             this.engaged = engaged;
+            this.chaseTarget = chaseTarget;
         }
     }
 
@@ -2104,8 +2075,9 @@ public final class DungeonWorld implements AutoCloseable {
             if (!isHostileActive(mob)) continue;
             Set<Player> preContact = contactingPlayers(mob);
             Set<Player> preEngaged = engagedPlayers(mob);
-            if (!preContact.isEmpty() || !preEngaged.isEmpty()) {
-                preMobStates.put(mob, new MobPreState(mob.HP, mob.pos, mob.buffs().size(), preContact, preEngaged));
+            Player preChase = chaseTarget(mob);
+            if (!preContact.isEmpty() || !preEngaged.isEmpty() || preChase != null) {
+                preMobStates.put(mob, new MobPreState(mob.HP, mob.pos, mob.buffs().size(), preContact, preEngaged, preChase));
             }
         }
 
@@ -2231,7 +2203,54 @@ public final class DungeonWorld implements AutoCloseable {
                     for (Player h : harmers) if (h.alive()) candidates.add(h);
                 }
             } else {
-                // Approach/movement mode: nobody is in contact, so use 1/n over players engaged with THIS enemy.
+                Player postChase = chaseTarget(mob);
+                MobPreState preState = preMobStates.get(mob);
+                Player preChase = preState == null ? null : preState.chaseTarget;
+                if (postChase != null || preChase != null) {
+                    // Chase balance rule: when a hunting enemy is chasing a player, that player advances
+                    // the enemy 1:1 (no free 1/n kiting speed boost even if teammates are idle in the bubble).
+                    // Non-chased teammates strolling nearby do not advance the chasing enemy unless they attack it.
+                    float chasedDelta = 0f;
+                    for (Player a : acted) {
+                        if (a == postChase || a == preChase) {
+                            chasedDelta = Math.max(chasedDelta, spentTimes.get(a));
+                        }
+                    }
+                    if (chasedDelta > 0f) {
+                        float delta = Math.min(maxSpent, chasedDelta);
+                        mobDeltas.put(mob, delta);
+                        anyEngagedMobTriggered = true;
+                        if (delta > maxTriggeredMobDelta) maxTriggeredMobDelta = delta;
+                        continue;
+                    }
+                    if (harmers == null || harmers.isEmpty()) {
+                        mobDeltas.put(mob, 0f);
+                        continue;
+                    }
+                    candidates.addAll(engagedPlayers);
+                    for (Player h : harmers) if (h.alive()) candidates.add(h);
+                    Set<Player> harmContributors = new HashSet<>();
+                    for (Player a : acted) if (harmers.contains(a)) harmContributors.add(a);
+                    if (harmContributors.isEmpty()) {
+                        mobDeltas.put(mob, 0f);
+                        continue;
+                    }
+                    Set<Player> active = activeScope(candidates, harmContributors, turn.now);
+                    int k = Math.max(1, active.size());
+                    float delta = computeScopeDelta(harmContributors, k, spentTimes, preCredits, maxSpent);
+                    mobDeltas.put(mob, delta);
+                    anyEngagedMobTriggered = true;
+                    if (delta > maxTriggeredMobDelta) maxTriggeredMobDelta = delta;
+                    if (k >= 2) {
+                        for (Player actor : harmContributors) {
+                            int prev = actorMaxSharedN.getOrDefault(actor, 1);
+                            if (k > prev) actorMaxSharedN.put(actor, k);
+                            actorSharedPeers.computeIfAbsent(actor, ignored -> new HashSet<>()).addAll(active);
+                        }
+                    }
+                    continue;
+                }
+                // Non-chasing approach/movement mode: use 1/n over players engaged with THIS enemy.
                 candidates.addAll(engagedPlayers);
                 if (harmers != null) {
                     for (Player h : harmers) if (h.alive()) candidates.add(h);
@@ -2569,6 +2588,23 @@ public final class DungeonWorld implements AutoCloseable {
         return result;
     }
 
+    /** Returns the living online hero this hunting mob is actively chasing, or null when not chasing a hero. */
+    private Player chaseTarget(Mob mob) {
+        if (!isHostileActive(mob) || mob.state != mob.HUNTING) return null;
+        if (mob.buff(Amok.class) != null || mob.buff(Terror.class) != null || mob.buff(Dread.class) != null) return null;
+        Hero nearest = Authority.nearest(mob, true);
+        if (nearest != null) {
+            Player target = player(nearest);
+            if (target != null && target.alive() && online.test(target.seat.id)) return target;
+        }
+        Char enemy = ((Authority.MobAccess) mob).authorityEnemy();
+        if (enemy instanceof Hero && enemy.isAlive()) {
+            Player target = player((Hero) enemy);
+            if (target != null && target.alive() && online.test(target.seat.id)) return target;
+        }
+        return null;
+    }
+
     private Set<Player> engagedPlayers(Mob mob) {
         Set<Player> result = new HashSet<>();
         for (Player member : floorMembers()) {
@@ -2770,7 +2806,10 @@ public final class DungeonWorld implements AutoCloseable {
                     case ITEM_ACTION:
                         String token = offeredAction(player, action, owned);
                         if (token == null) rejectedActions.put(player.seat.id, "That item no longer offers this action");
-                        else ((Authority.ItemAccess) owned).authorityExecute(hero, token);
+                        else {
+                            player.prompt = null; // An allowed replacement invalidates the previous selector ID.
+                            ((Authority.ItemAccess) owned).authorityExecute(hero, token);
+                        }
                         break;
                     case OFFER_GIFT:
                         selectGift(player, players.get(action.target));
@@ -3754,7 +3793,6 @@ public final class DungeonWorld implements AutoCloseable {
         stopAutomaticAction(player);
         player.queuedStep = null;
         player.prompt = null;
-        player.offeredGift = null;
         player.giftGeneration++;
         LevelWorldContext floor = player.floor;
         floor.members.remove(player);
@@ -4421,7 +4459,7 @@ public final class DungeonWorld implements AutoCloseable {
                 return new Wire.Intent(Wire.IntentKind.INTERACT,
                         known(viewer, destination) ? destination : -1, "", 0, List.of());
             }
-            if (owner.prompt != null) {
+            if (owner.prompt != null && owner.prompt.action.kind != RoomPrompts.Kind.CELL) {
                 return new Wire.Intent(Wire.IntentKind.INTERACT, known(viewer, owner.hero.pos) ? owner.hero.pos : -1,
                         "", 0, List.of());
             }
@@ -4449,6 +4487,7 @@ public final class DungeonWorld implements AutoCloseable {
                         || level.heaps.get(destination) != null
                         && !level.heaps.get(destination).hidden || level.getTransition(destination) != null
                         || level.map[destination] == Terrain.ALCHEMY || level.map[destination] == Terrain.LOCKED_DOOR
+                        || level.map[destination] == Terrain.HERO_LKD_DR
                         || level.map[destination] == Terrain.CRYSTAL_DOOR || level.map[destination] == Terrain.LOCKED_EXIT)) {
                     kind = Wire.IntentKind.INTERACT;
                 } else {

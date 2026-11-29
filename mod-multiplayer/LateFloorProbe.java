@@ -618,21 +618,15 @@ public final class LateFloorProbe implements ModInitializer {
                 Wire.Prompt bag = world.prompt(HERO);
                 int id = donor.ids.get(stack);
                 check(bag.kind == Wire.PromptKind.ITEM && bag.itemIds.contains(id)
-                        && !bag.itemIds.contains(donor.ids.get(amulet))
-                        && !bag.itemIds.contains(donor.ids.get(donor.hero.belongings.weapon)), "eligible gift IDs incorrect");
+                        && bag.itemIds.contains(donor.ids.get(amulet))
+                        && bag.itemIds.contains(donor.ids.get(donor.hero.belongings.weapon)), "eligible gift IDs incorrect");
                 send(response(bag, id));
-                Wire.Prompt gift = world.prompt(2);
-                check(gift.body.contains("2 ×") && donor.hero.belongings.contains(stack), "offer moved the stack before acceptance");
-                Wire.Action accept = option(gift, "Accept");
-                check(world.validate(HERO, accept) != null, "donor answered the recipient's prompt");
-                send(2, option(gift, "Decline"));
-                check(donor.hero.belongings.contains(stack) && ownedStack.quantity() == 1, "declined gift changed inventory");
-
-                send(offer);
-                send(response(world.prompt(HERO), id));
-                accept = option(world.prompt(2), "Accept");
-                world.forgetGiftOffers(HERO); // RoomServer calls this before a seat can resume.
-                check("That prompt has expired".equals(world.validate(2, accept)), "sender reconnect revived a gift");
+                Wire.Prompt qty = world.prompt(HERO);
+                check(qty.kind == Wire.PromptKind.GIFT_QUANTITY, "missing sender quantity prompt");
+                Wire.Action give = response(qty, 2);
+                world.forgetGiftOffers(2); // Replacing the recipient invalidates the sender's selection.
+                expectExpired(give);
+                check(stack.quantity() == 2 && ownedStack.quantity() == 1, "expired gift changed inventories");
 
                 Item armor = mounted(() -> {
                     Item value = new LeatherArmor();
@@ -644,21 +638,23 @@ public final class LateFloorProbe implements ModInitializer {
                     return value;
                 });
                 send(offer);
-                send(response(world.prompt(HERO), donor.ids.get(armor)));
-                world.resolve(floor(), Map.of(2, option(world.prompt(2), "Accept")), false);
-                check("Your backpack has no room for this gift".equals(world.takeActionError(2))
-                        && donor.hero.belongings.contains(armor), "full pack lost an item");
+                Wire.Action pickArmor = response(world.prompt(HERO), donor.ids.get(armor));
+                check("That teammate's backpack has no room for this gift".equals(
+                                world.executeInstantAction(HERO, pickArmor, System.nanoTime()))
+                        && donor.hero.belongings.contains(armor) && !receiver.hero.belongings.contains(armor),
+                        "full pack did not reject the transfer for the donor");
 
                 send(offer);
                 send(response(world.prompt(HERO), id));
-                accept = option(world.prompt(2), "Accept");
-                send(2, accept);
+                give = response(world.prompt(HERO), 2);
+                send(give);
+                check(world.prompt(2).kind == Wire.PromptKind.NONE, "unexpected recipient prompt");
                 check(!donor.hero.belongings.contains(stack) && ownedStack.quantity() == 3
                         && donor.quickslot.getItem(5) == null && receiver.quickslot.getItem(5) == ownedStack,
                         "gift did not merge into the recipient's stack and clear the donor binding");
-                check("That prompt has expired".equals(world.validate(2, accept)), "accepted gift could be replayed");
+                expectExpired(give);
             }
-            System.out.println("PASS party gift: private offer, decline, expiry, full backpack, merge and quickslot isolation");
+            System.out.println("PASS party gift: direct delivery, quantity, expiry, full backpack, merge and quickslot isolation");
         }
 
         void runRegisteredContent() throws Exception {
@@ -2782,7 +2778,10 @@ public final class LateFloorProbe implements ModInitializer {
         private void chooseSpell(int seat, int tome, String spellName) {
             send(seat, action(Wire.Command.ITEM_ACTION, tome, HolyTome.AC_CAST));
             Wire.Prompt menu = world.prompt(seat);
-            int choice = menu.options.indexOf(Messages.titleCase(spellName));
+            int choice = -1;
+            for (int i = 0; i < menu.options.size(); i++) {
+                if (menu.options.get(i).startsWith(Messages.titleCase(spellName) + " (")) { choice = i; break; }
+            }
             check(menu.kind == Wire.PromptKind.OPTIONS && choice >= 0, "missing castable spell: " + spellName);
             send(seat, action(Wire.Command.PROMPT_RESPONSE, choice + 1, Integer.toString(menu.id)));
         }

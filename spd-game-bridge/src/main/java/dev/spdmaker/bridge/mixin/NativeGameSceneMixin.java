@@ -151,6 +151,8 @@ abstract class NativeGameSceneMixin implements NativePlay.SceneAccess, HudRender
         }
     }
 
+    @Override public boolean inventoryVisible() { return inventory != null && inventory.visible; }
+
     @Override public com.shatteredpixel.shatteredpixeldungeon.ui.Window topWindow() {
         List<Gizmo> children = ((MenuAccess.Children) this).spdBridge$members();
         for (int i = children.size() - 1; i >= 0; i--) {

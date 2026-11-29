@@ -90,6 +90,7 @@ public final class PartyDisplayAndRulesRoomTest {
             verifyPerEnemyContactBubbleIsolation();
             verifyFullItemGiftAndSplitQuantity();
             verifyArrowGeometryAndRevivalRules();
+            RoomSearchInput.verify();
         } finally {
             Game.instance = null;
         }
@@ -107,6 +108,7 @@ public final class PartyDisplayAndRulesRoomTest {
             host.start();
             tickUntil(server, List.of(host, guest),
                     () -> fHost.mirror() != null && fGuest.mirror() != null && fHost.deciding() && fGuest.deciding());
+            RoomIntentBadges.verify(host);
 
             // 1) Activity sync: guest opens bag -> host sees Wire.Activity.BAG
             guest.setActivity(Wire.Activity.BAG);
@@ -363,15 +365,24 @@ public final class PartyDisplayAndRulesRoomTest {
 
             // Find an open horizontal line of 5 passable cells: [m1, h1, gap, h2, m2]
             int m1Cell = -1, h1Cell = -1, h2Cell = -1, m2Cell = -1;
+            Rat m1 = new Rat(), m2 = new Rat();
+            Field actorsF = floor.getClass().getDeclaredField("actors");
+            actorsF.setAccessible(true);
+            Authority.ActorState clock = (Authority.ActorState) actorsF.get(floor);
             int w = level.width();
             try (Authority.Scope s1 = auth.enter();
                  Authority.Scope s2 = (Authority.Scope) mountM.invoke(world, floor)) {
+                // Only the two staged enemies should contribute to the measured budgets.
+                for (var nativeMob : List.copyOf(level.mobs)) {
+                    Actor.remove(nativeMob);
+                    level.mobs.remove(nativeMob);
+                }
                 for (int c = w + 2; c < level.length() - w - 5; c++) {
                     int row = c / w;
                     if ((c + 4) / w != row) continue;
                     boolean ok = true;
                     for (int k = 0; k < 5; k++) {
-                        if (!level.passable[c + k] || level.pit[c + k] || level.solid[c + k]
+                        if (!level.passable[c + k] || level.pit[c + k] || level.solid[c + k] || level.losBlocking[c + k]
                                 || Actor.findChar(c + k) != null) {
                             ok = false;
                             break;
@@ -391,68 +402,97 @@ public final class PartyDisplayAndRulesRoomTest {
                 h1.pos = h1Cell;
                 h2.pos = h2Cell;
 
-                Rat m1 = new Rat();
                 m1.HT = m1.HP = 500;
                 m1.pos = m1Cell;
-                m1.state = m1.HUNTING;
+                m1.aggro(h1);
                 level.mobs.add(m1);
                 Authority.bind(m1);
                 Actor.add(m1);
                 refreshM.invoke(world, floor);
+            }
 
-                // 1) Stroller (h2, dist 3 from m1, sees m1, NOT contacting m1) takes 5 actions.
-                //    Fighter (h1, adjacent/contacting m1) must NOT be attacked by m1 while h2 strolls!
-                float m1TimeBefore = ((Authority.ActorAccess) m1).authorityTime();
-                float nowBefore = Actor.now();
-                float m1RemBefore = m1TimeBefore - nowBefore;
-                assertEquals(200, h1.HP);
+            // 1) Stroller (h2, dist 3 from m1, sees m1, NOT contacting m1) takes 5 actions.
+            //    Fighter (h1, adjacent/contacting m1) must NOT be attacked by m1 while h2 strolls!
+            float m1TimeBefore = ((Authority.ActorAccess) m1).authorityTime();
+            float nowBefore = clock.now;
+            float m1RemBefore = m1TimeBefore - nowBefore;
+            assertEquals(200, h1.HP);
 
-                for (int step = 1; step <= 5; step++) {
-                    resolveM.invoke(world, floor, Map.of(
-                            2, new Wire.Action(step, depth, branch, Wire.Command.WAIT, 0)), false);
-                }
-                float m1RemAfter = ((Authority.ActorAccess) m1).authorityTime() - Actor.now();
-                assertEquals("m1 must stay frozen while non-contacting teammate strolls", m1RemBefore, m1RemAfter, 0.01f);
-                assertEquals("Fighter must take 0 damage from strolling teammate's actions", 200, h1.HP);
-
-                // 2) Fighter (h1, the ONLY player contacting m1) acts once -> m1 advances 1.0 turn (not 1/2)!
-                float tBefore = Actor.now();
+            for (int step = 1; step <= 5; step++) {
                 resolveM.invoke(world, floor, Map.of(
-                        1, new Wire.Action(6, depth, branch, Wire.Command.WAIT, 0)), false);
-                assertEquals("Solo contacting player must advance enemy by 1.0 turn", 1.0f, Actor.now() - tBefore, 0.01f);
+                        2, new Wire.Action(step, depth, branch, Wire.Command.WAIT, 0)), false);
+            }
+            float m1RemAfter = ((Authority.ActorAccess) m1).authorityTime() - clock.now;
+            assertEquals("m1 must stay frozen while non-contacting teammate strolls", m1RemBefore, m1RemAfter, 0.01f);
+            assertEquals("Fighter must take 0 damage from strolling teammate's actions", 200, h1.HP);
 
-                // 3) Add a second rat m2 adjacent to h2 (within 4 tiles of h1).
-                //    When h2 acts against m2, m1 (contacting h1) stays frozen and m2 advances 1.0 turn!
-                Rat m2 = new Rat();
+            // 2) Fighter (h1, the ONLY player contacting m1) acts once -> m1 advances 1.0 turn (not 1/2)!
+            float tBefore = clock.now;
+            resolveM.invoke(world, floor, Map.of(
+                    1, new Wire.Action(6, depth, branch, Wire.Command.WAIT, 0)), false);
+            assertEquals("Solo contacting player must advance enemy by 1.0 turn", 1.0f, clock.now - tBefore, 0.01f);
+
+            // 3) Add a second rat m2 adjacent to h2 (within 4 tiles of h1).
+            //    When h2 acts against m2, m1 (contacting h1) stays frozen and m2 advances 1.0 turn!
+            try (Authority.Scope s1 = auth.enter();
+                 Authority.Scope s2 = (Authority.Scope) mountM.invoke(world, floor)) {
                 m2.HT = m2.HP = 500;
                 m2.pos = m2Cell;
-                m2.state = m2.HUNTING;
+                m2.aggro(h2);
                 level.mobs.add(m2);
                 Authority.bind(m2);
                 Actor.add(m2);
                 refreshM.invoke(world, floor);
+            }
 
-                float m1Rem2Before = ((Authority.ActorAccess) m1).authorityTime() - Actor.now();
-                float tBefore2 = Actor.now();
-                resolveM.invoke(world, floor, Map.of(
-                        2, new Wire.Action(7, depth, branch, Wire.Command.WAIT, 0)), false);
-                assertEquals("h2 fighting m2 must advance world by 1.0 for m2", 1.0f, Actor.now() - tBefore2, 0.01f);
-                float m1Rem2After = ((Authority.ActorAccess) m1).authorityTime() - Actor.now();
-                assertEquals("m1 contacting h1 must stay frozen while h2 fights m2 nearby", m1Rem2Before, m1Rem2After, 0.01f);
+            float m1Rem2Before = ((Authority.ActorAccess) m1).authorityTime() - clock.now;
+            float tBefore2 = clock.now;
+            resolveM.invoke(world, floor, Map.of(
+                    2, new Wire.Action(7, depth, branch, Wire.Command.WAIT, 0)), false);
+            assertEquals("h2 fighting m2 must advance world by 1.0 for m2", 1.0f, clock.now - tBefore2, 0.01f);
+            float m1Rem2After = ((Authority.ActorAccess) m1).authorityTime() - clock.now;
+            assertEquals("m1 contacting h1 must stay frozen while h2 fights m2 nearby", m1Rem2Before, m1Rem2After, 0.01f);
 
-                // 4) Move both heroes away from m1 (remove m2) so NOBODY contacts m1, but both see m1 -> 1/2 approach!
+            // 4) Move both heroes away from m1 (remove m2) so NOBODY contacts m1, but both see m1:
+            //    4a) While m1 is HUNTING (chasing h1), h1 acting must advance m1 1:1 (1.0 turn, no free kiting!),
+            //        and non-chased h2 strolling must NOT advance m1!
+            try (Authority.Scope s1 = auth.enter();
+                 Authority.Scope s2 = (Authority.Scope) mountM.invoke(world, floor)) {
                 Actor.remove(m2);
                 level.mobs.remove(m2);
-                h1.pos = h1Cell + 1; // dist 2 from m1
-                h2.pos = h2Cell;     // dist 3 from m1
+                h1.pos = h1Cell + 1; // dist 2 from m1 (closer -> chase target)
+                h2.pos = h2Cell;     // dist 3 from m1 (teammate AFK in bubble)
                 refreshM.invoke(world, floor);
-
-                float tApproachBefore = Actor.now();
-                resolveM.invoke(world, floor, Map.of(
-                        1, new Wire.Action(8, depth, branch, Wire.Command.WAIT, 0)), false);
-                assertEquals("When nobody contacts m1, approaching m1 must use 1/2 turn division",
-                        0.5f, Actor.now() - tApproachBefore, 0.01f);
             }
+
+            float m1ChaseRemBefore = ((Authority.ActorAccess) m1).authorityTime() - clock.now;
+            resolveM.invoke(world, floor, Map.of(
+                    2, new Wire.Action(8, depth, branch, Wire.Command.WAIT, 0)), false);
+            assertEquals("Non-chased strolling teammate must not advance hunting mob",
+                    m1ChaseRemBefore, ((Authority.ActorAccess) m1).authorityTime() - clock.now, 0.01f);
+
+            int m1PosBeforeChase = m1.pos;
+            float tChaseBefore = clock.now;
+            resolveM.invoke(world, floor, Map.of(
+                    1, new Wire.Action(9, depth, branch, Wire.Command.WAIT, 0)), false);
+            assertEquals("Chased player acting must advance chasing mob 1:1 (no free 1/n speed boost)",
+                    1.0f, clock.now - tChaseBefore, 0.01f);
+            assertNotEquals("Chasing mob must move 1 tile when chased player spends 1 turn", m1PosBeforeChase, m1.pos);
+
+            //    4b) When m1 is WANDERING (not chasing a player) and nobody contacts m1, both see m1 -> 1/2!
+            try (Authority.Scope s1 = auth.enter();
+                 Authority.Scope s2 = (Authority.Scope) mountM.invoke(world, floor)) {
+                m1.pos = m1Cell;
+                m1.clearEnemy();
+                m1.state = m1.WANDERING;
+                refreshM.invoke(world, floor);
+            }
+
+            float tApproachBefore = clock.now;
+            resolveM.invoke(world, floor, Map.of(
+                    1, new Wire.Action(10, depth, branch, Wire.Command.WAIT, 0)), false);
+            assertEquals("When nobody contacts a non-chasing mob, it uses 1/2 turn division",
+                    0.5f, clock.now - tApproachBefore, 0.01f);
         }
     }
 
@@ -497,6 +537,7 @@ public final class PartyDisplayAndRulesRoomTest {
             pots.quantity(3);
             HornOfPlenty horn = new HornOfPlenty();
             Bomb bomb = new Bomb();
+            bomb.quantity(3);
             Shortsword equippedSword = new Shortsword();
 
             try (Authority.Scope s1 = auth.enter();
@@ -522,7 +563,7 @@ public final class PartyDisplayAndRulesRoomTest {
                 refreshM.invoke(world, floor);
             }
 
-            // 1) Offer gift -> pick 3x PotionOfStrength (unique!) -> GIFT_QUANTITY prompt -> split 1 -> receiver accepts.
+            // 1) Offer gift -> pick 3x PotionOfStrength (unique!) -> GIFT_QUANTITY prompt -> split 2 -> direct delivery.
             Wire.Action offer = new Wire.Action(1, depth, branch, Wire.Command.OFFER_GIFT, 2);
             assertTrue((boolean) isInstantM.invoke(world, 1, offer));
             assertNull(execInstantM.invoke(world, 1, offer, System.nanoTime()));
@@ -550,23 +591,19 @@ public final class PartyDisplayAndRulesRoomTest {
             assertEquals("Stack > 1 must open GIFT_QUANTITY prompt", Wire.PromptKind.GIFT_QUANTITY, qtyPrompt.kind);
             assertEquals(potsId, qtyPrompt.sourceId);
 
-            // Choose quantity 1 out of 3 -> receiver immediately gets Accept/Decline prompt for 1 × Potion of Strength
-            Wire.Action pickOne = new Wire.Action(1, depth, branch, Wire.Command.PROMPT_RESPONSE, 1, Integer.toString(qtyPrompt.id));
-            assertTrue((boolean) isInstantM.invoke(world, 1, pickOne));
-            assertNull(execInstantM.invoke(world, 1, pickOne, System.nanoTime()));
-            Wire.Prompt recvPrompt = (Wire.Prompt) promptM.invoke(world, 2);
-            assertEquals(Wire.PromptKind.OPTIONS, recvPrompt.kind);
-            assertTrue("Recipient prompt must show offered quantity 1", recvPrompt.body.contains(" 1 × "));
+            // Transfer a non-default quantity without any recipient action.
+            Wire.Action pickTwo = new Wire.Action(1, depth, branch, Wire.Command.PROMPT_RESPONSE, 2, Integer.toString(qtyPrompt.id));
+            assertTrue((boolean) isInstantM.invoke(world, 1, pickTwo));
+            assertNull(execInstantM.invoke(world, 1, pickTwo, System.nanoTime()));
+            assertEquals(Wire.PromptKind.NONE, ((Wire.Prompt) promptM.invoke(world, 2)).kind);
 
-            // Receiver accepts (option 1 = Accept)
-            Wire.Action accept = new Wire.Action(1, depth, branch, Wire.Command.PROMPT_RESPONSE, 1, Integer.toString(recvPrompt.id));
-            assertTrue((boolean) isInstantM.invoke(world, 2, accept));
-            assertNull(execInstantM.invoke(world, 2, accept, System.nanoTime()));
-
-            assertEquals("Giver must keep 2 PotionOfStrength", 2, pots.quantity());
+            assertEquals("Giver must keep 1 PotionOfStrength", 1, pots.quantity());
             PotionOfStrength receivedPots = h2.belongings.getItem(PotionOfStrength.class);
             assertNotNull("Receiver must receive PotionOfStrength", receivedPots);
-            assertEquals("Receiver must have exactly 1 PotionOfStrength", 1, receivedPots.quantity());
+            assertEquals("Receiver must have exactly 2 PotionOfStrength", 2, receivedPots.quantity());
+            assertEquals("That prompt has expired", execInstantM.invoke(world, 1, pickTwo, System.nanoTime()));
+            assertEquals(1, pots.quantity());
+            assertEquals(2, receivedPots.quantity());
 
             // 2) Gift equipped uncursed weapon directly (quantity == 1, skips GIFT_QUANTITY)
             assertNull(execInstantM.invoke(world, 1, offer, System.nanoTime()));
@@ -574,12 +611,33 @@ public final class PartyDisplayAndRulesRoomTest {
             swordId = p1Ids.get(equippedSword);
             Wire.Action pickSword = new Wire.Action(1, depth, branch, Wire.Command.PROMPT_RESPONSE, swordId, Integer.toString(itemPrompt.id));
             assertNull(execInstantM.invoke(world, 1, pickSword, System.nanoTime()));
-            recvPrompt = (Wire.Prompt) promptM.invoke(world, 2);
-            assertEquals("Single item skips quantity prompt and sends gift directly", Wire.PromptKind.OPTIONS, recvPrompt.kind);
-            assertNull(execInstantM.invoke(world, 2,
-                    new Wire.Action(1, depth, branch, Wire.Command.PROMPT_RESPONSE, 1, Integer.toString(recvPrompt.id)), System.nanoTime()));
+            assertEquals(Wire.PromptKind.NONE, ((Wire.Prompt) promptM.invoke(world, 2)).kind);
             assertNull("Giver weapon slot must be cleared", h1.belongings.weapon);
             assertTrue("Receiver backpack must contain transferred sword", h2.belongings.contains(equippedSword));
+
+            try (Authority.Scope root = auth.enter(); Authority.Scope mounted = (Authority.Scope) mountM.invoke(world, floor);
+                 Authority.Scope receiver = auth.route((Authority.Member) p2)) {
+                var pack = h2.belongings.backpack;
+                while (pack.items.size() < pack.capacity()) pack.items.add(new Shortsword());
+            }
+            assertNull(execInstantM.invoke(world, 1, offer, System.nanoTime()));
+            itemPrompt = (Wire.Prompt) promptM.invoke(world, 1);
+            Wire.Action pickHorn = new Wire.Action(1, depth, branch, Wire.Command.PROMPT_RESPONSE, hornId, Integer.toString(itemPrompt.id));
+            assertEquals("That teammate's backpack has no room for this gift", execInstantM.invoke(world, 1, pickHorn, System.nanoTime()));
+            assertTrue(h1.belongings.contains(horn));
+            assertFalse(h2.belongings.contains(horn));
+            assertNull(execInstantM.invoke(world, 1, offer, System.nanoTime()));
+            itemPrompt = (Wire.Prompt) promptM.invoke(world, 1);
+            assertNull(execInstantM.invoke(world, 1, new Wire.Action(1, depth, branch, Wire.Command.PROMPT_RESPONSE,
+                    bombId, Integer.toString(itemPrompt.id)), System.nanoTime()));
+            qtyPrompt = (Wire.Prompt) promptM.invoke(world, 1);
+            assertEquals(Wire.PromptKind.GIFT_QUANTITY, qtyPrompt.kind);
+            assertEquals("That teammate's backpack has no room for this gift", execInstantM.invoke(world, 1,
+                    new Wire.Action(1, depth, branch, Wire.Command.PROMPT_RESPONSE, 2, Integer.toString(qtyPrompt.id)), System.nanoTime()));
+            assertTrue(h1.belongings.contains(bomb));
+            assertEquals(3, bomb.quantity());
+            assertNull(h2.belongings.getItem(Bomb.class));
+            assertEquals(Wire.PromptKind.NONE, ((Wire.Prompt) promptM.invoke(world, 2)).kind);
         }
     }
 

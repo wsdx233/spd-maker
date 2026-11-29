@@ -4,7 +4,10 @@ import com.shatteredpixel.shatteredpixeldungeon.Assets;
 import com.shatteredpixel.shatteredpixeldungeon.Dungeon;
 import com.shatteredpixel.shatteredpixeldungeon.Statistics;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Buff;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.MagicImmune;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Hero;
+import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Talent;
+import com.shatteredpixel.shatteredpixeldungeon.actors.hero.abilities.mage.WildMagic;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Mob;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.npcs.NPC;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.npcs.Shopkeeper;
@@ -22,6 +25,8 @@ import com.shatteredpixel.shatteredpixeldungeon.items.potions.exotic.ExoticPotio
 import com.shatteredpixel.shatteredpixeldungeon.items.potions.exotic.PotionOfDivineInspiration;
 import com.shatteredpixel.shatteredpixeldungeon.items.potions.exotic.PotionOfDragonsBreath;
 import com.shatteredpixel.shatteredpixeldungeon.items.potions.exotic.PotionOfMastery;
+import com.shatteredpixel.shatteredpixeldungeon.items.wands.Wand;
+import com.shatteredpixel.shatteredpixeldungeon.items.weapon.melee.MagesStaff;
 import com.shatteredpixel.shatteredpixeldungeon.items.weapon.missiles.MissileWeapon;
 import com.shatteredpixel.shatteredpixeldungeon.items.scrolls.exotic.ScrollOfEnchantment;
 import com.shatteredpixel.shatteredpixeldungeon.items.scrolls.exotic.ScrollOfMetamorphosis;
@@ -44,6 +49,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.IntPredicate;
 
 /** An authority-only continuation. No client-provided class or callback is ever instantiated. */
 public final class RoomPrompts {
@@ -55,16 +61,16 @@ public final class RoomPrompts {
     }
 
     private static Consumer<Request> sink;
-    private static SpellbookScroll spellbookScroll;
+    private static GeneratedInscription activeInscription;
 
-    private static final class SpellbookScroll {
+    private static final class GeneratedInscription {
         final Hero owner;
-        final Scroll scroll;
+        final Item item;
         final Level level;
 
-        SpellbookScroll(Hero owner, Scroll scroll) {
+        GeneratedInscription(Hero owner, Item item) {
             this.owner = owner;
-            this.scroll = scroll;
+            this.item = item;
             this.level = Dungeon.level;
         }
 
@@ -86,27 +92,38 @@ public final class RoomPrompts {
 
     public static boolean capturingSpellbookRead() { return capturing(); }
 
-    /** Run a generated scroll without inheriting or leaking another action's vanilla item state. */
-    public static void readSpellbookScroll(Hero hero, Scroll scroll, Runnable read) {
-        SpellbookScroll previousScroll = spellbookScroll;
+    /** A recalled inscription or spellbook roll is an exact transient item, never a backpack stack. */
+    public static void useGeneratedInscription(Hero hero, Item source, Runnable use) {
+        GeneratedInscription previous = activeInscription;
         Object user = get(Fields.USER), item = get(Fields.ITEM);
-        Field identification = identificationField(scroll);
+        Field identification = identificationField(source);
         Object previousIdentification = identification == null ? null : get(identification);
         try {
-            spellbookScroll = new SpellbookScroll(hero, scroll);
+            activeInscription = new GeneratedInscription(hero, source);
             set(Fields.USER, hero);
-            set(Fields.ITEM, scroll);
-            read.run();
+            set(Fields.ITEM, source);
+            use.run();
         } finally {
             if (identification != null) set(identification, previousIdentification);
             set(Fields.ITEM, item);
             set(Fields.USER, user);
-            spellbookScroll = previousScroll;
+            activeInscription = previous;
         }
+    }
+
+    /** Vanilla Recall schedules an anonymous callback after setting its newly created stone current. */
+    public static void throwRecalledStone(Hero hero, Runnable use) {
+        useGeneratedInscription(hero, (Item) get(Fields.ITEM), use);
+    }
+
+    public static boolean usingGeneratedInscription(Hero hero, Item source) {
+        return activeInscription != null && activeInscription.item == source && activeInscription.validFor(hero);
     }
 
     private static final class Fields {
         static final Field USER = field(Item.class, "curUser");
+        static final Field THROWER = field(Item.class, "thrower"), ZAPPER = field(Wand.class, "zapper");
+        static final Field STAFF_WAND = field(MagesStaff.class, "wand");
         static final Field ITEM = field(Item.class, "curItem");
         static final Field[] IDENTIFICATION = java.util.stream.Stream.of(InventoryScroll.class,
                 ScrollOfEnchantment.class, ScrollOfMetamorphosis.class, ScrollOfSirensSong.class,
@@ -163,7 +180,7 @@ public final class RoomPrompts {
         private final Hero owner;
         private final Item source;
         private final boolean identified;
-        private final SpellbookScroll generatedScroll;
+        private final GeneratedInscription generated;
         private final int progressionChoices;
         private final BooleanSupplier progressionValid;
         private final int stockCell, tradeChoices;
@@ -173,6 +190,7 @@ public final class RoomPrompts {
         private final RewardOffer reward;
         public final List<String> enchantmentInfo;
         public final Discoveries discoveries;
+        private final IntPredicate instantChoice;
 
         private Request(Kind kind, String title, String body, String[] options,
                         CellSelector.Listener cell, WndBag.ItemSelector item, Consumer<Integer> option) {
@@ -214,6 +232,17 @@ public final class RoomPrompts {
                         Hero owner, Item source, boolean identified, int progressionChoices, BooleanSupplier progressionValid,
                         int stockCell, int tradeChoices, boolean alchemy, RoomAlchemy.Workbench workbench,
                         Item targetItem, RewardOffer reward, List<String> enchantmentInfo, Discoveries discoveries) {
+            this(kind, title, body, options, cell, item, option, owner, source, identified,
+                    progressionChoices, progressionValid, stockCell, tradeChoices, alchemy, workbench,
+                    targetItem, reward, enchantmentInfo, discoveries, null);
+        }
+
+        private Request(Kind kind, String title, String body, String[] options,
+                        CellSelector.Listener cell, WndBag.ItemSelector item, Consumer<Integer> option,
+                        Hero owner, Item source, boolean identified, int progressionChoices, BooleanSupplier progressionValid,
+                        int stockCell, int tradeChoices, boolean alchemy, RoomAlchemy.Workbench workbench,
+                        Item targetItem, RewardOffer reward, List<String> enchantmentInfo, Discoveries discoveries,
+                        IntPredicate instantChoice) {
             this.kind = kind;
             this.title = title;
             this.body = body;
@@ -223,10 +252,9 @@ public final class RoomPrompts {
             this.option = option;
             this.owner = owner;
             this.source = source;
-            this.generatedScroll = spellbookScroll != null && spellbookScroll.owner == owner
-                    && spellbookScroll.scroll == source ? spellbookScroll : null;
-            // A generated inventory or targeting scroll has no stack to detach.
-            this.identified = identified || generatedScroll != null;
+            this.generated = activeInscription != null && activeInscription.owner == owner
+                    && activeInscription.item == source ? activeInscription : null;
+            this.identified = identified || generated != null;
             this.progressionChoices = progressionChoices;
             this.progressionValid = progressionValid;
             this.stockCell = stockCell;
@@ -237,20 +265,34 @@ public final class RoomPrompts {
             this.reward = reward;
             this.enchantmentInfo = enchantmentInfo;
             this.discoveries = discoveries;
+            this.instantChoice = instantChoice;
         }
 
         public boolean validFor(Hero hero) {
-            if (generatedScroll != null) return generatedScroll.validFor(hero);
+            // Room polling can check a nested upgrade/augment prompt without mounting the seat.
+            // The callback additionally checks the mounted hero and floor in respond().
+            if (generated != null && (generated.owner != hero || !hero.isAlive())) return false;
             if (kind == Kind.REWARD) return Authority.active() && Dungeon.hero == hero && Dungeon.level == reward.level
                     && rewardInReach(hero) && (source == null || source.quantity() > 0 && hero.belongings.contains(source))
                     && reward.valid.getAsBoolean();
             if (kind == Kind.UPGRADE) return owner == hero && hero.belongings.contains(targetItem)
                     && (identified || hero.belongings.contains(source));
             if (kind == Kind.ENCHANTMENT) return owner == hero && progressionValid.getAsBoolean();
-            if (kind == Kind.AUGMENT) return owner == hero && source.quantity() > 0 && hero.belongings.contains(source)
-                    && hero.belongings.contains(targetItem) && progressionValid.getAsBoolean();
+            if (kind == Kind.AUGMENT) return owner == hero && source.quantity() > 0
+                    && (generated != null || hero.belongings.contains(source)) && hero.belongings.contains(targetItem)
+                    && progressionValid.getAsBoolean();
             if (progressionValid != null) return owner == hero && source != null && source.quantity() > 0
                     && hero.belongings.contains(source) && progressionValid.getAsBoolean();
+            // MagesStaff delegates ZAP to its embedded wand. Restore that wand for the
+            // callback, but verify ownership via the staff rather than the backpack.
+            if (owner == hero && source instanceof Wand && cell == get(Fields.ZAPPER)) {
+                if (hero.belongings.contains(source)) return true;
+                for (Item item : hero.belongings) {
+                    if (item instanceof MagesStaff && hero.belongings.contains(item)
+                            && get(Fields.STAFF_WAND, item) == source) return true;
+                }
+                return false;
+            }
             return owner == null || owner == hero && (source == null || hero.belongings.contains(source) || identified);
         }
 
@@ -292,23 +334,42 @@ public final class RoomPrompts {
 
         public boolean acceptsReward(int target) { return target > 0 && target <= reward.items.size(); }
 
-        /** Cancelling this prompt spends no game time (every normal prompt except cancelling a generated spellbook scroll). */
-        public boolean cancelsWithoutTurn() { return generatedScroll == null; }
+        /** Cancelling an anonymous inventory scroll may still spend reading time, unlike a stone selector. */
+        public boolean cancelsWithoutTurn() { return generated == null || !(source instanceof Scroll); }
 
         /** Selecting an item here only opens the upgrade confirmation dialog without spending a turn. */
         public boolean upgradesWithConfirm() {
             return kind == Kind.ITEM && (source instanceof ScrollOfUpgrade || source instanceof MagicalInfusion);
         }
 
+        /** True when choosing this 1-based option target only opens another selector/menu or spends 0 turns. */
+        public boolean isInstantChoice(int target) {
+            return instantChoice != null && target > 0 && instantChoice.test(target - 1);
+        }
+
+        public boolean replaceableAim() {
+            return kind == Kind.CELL && cancelsWithoutTurn()
+                    && (cell == get(Fields.THROWER) || cell == get(Fields.ZAPPER));
+        }
+
+        /** Only the actual vanilla zapper has these no-op cases. THROW on a wand still casts an item. */
+        public boolean isNoOpZap(Hero hero, int target) {
+            if (kind != Kind.CELL || cell != get(Fields.ZAPPER) || !(source instanceof Wand)) return false;
+            Wand wand = (Wand) source;
+            boolean unusable = wand.curCharges <= 0 || hero.buff(MagicImmune.class) != null;
+            if (target == hero.pos) return unusable || !hero.hasTalent(Talent.SHIELD_BATTERY);
+            return unusable && hero.buff(WildMagic.WildMagicTracker.class) == null;
+        }
+
         /** The caller binds the requesting seat, then resolves exactly once in the actor timeline. */
         public void respond(Integer choice, Item selected) {
-            if (generatedScroll != null && !generatedScroll.validFor(owner)) return;
-            SpellbookScroll previousScroll = spellbookScroll;
+            if (generated != null && !generated.validFor(owner)) return;
+            GeneratedInscription previous = activeInscription;
             Field identification = identificationField(source);
             Object user = get(Fields.USER), current = get(Fields.ITEM);
             Object previousIdentification = identification == null ? null : get(identification);
             try {
-                spellbookScroll = generatedScroll;
+                activeInscription = generated;
                 set(Fields.USER, owner);
                 set(Fields.ITEM, source);
                 if (identification != null) set(identification, identified);
@@ -347,7 +408,7 @@ public final class RoomPrompts {
                         break;
                 }
             } finally {
-                spellbookScroll = previousScroll;
+                activeInscription = previous;
                 set(Fields.USER, user);
                 set(Fields.ITEM, current);
                 if (identification != null) set(identification, previousIdentification);
@@ -376,15 +437,26 @@ public final class RoomPrompts {
 
     public static boolean options(Hero owner, Item source, String title, String body, String[] labels,
                                   Consumer<Integer> select) {
+        return options(owner, source, title, body, labels, select, null);
+    }
+
+    public static boolean options(Hero owner, Item source, String title, String body, String[] labels,
+                                  Consumer<Integer> select, IntPredicate instantChoice) {
         if (!capturing()) return false;
-        sink.accept(optionRequest(owner, source, title, body, labels, select));
+        sink.accept(optionRequest(owner, source, title, body, labels, select, instantChoice));
         return true;
     }
 
     /** Create options for another room seat without re-entering the current seat's capture scope. */
     public static Request optionRequest(Hero owner, Item source, String title, String body, String[] labels,
                                         Consumer<Integer> select) {
-        return new Request(Kind.OPTIONS, title, body, labels, null, null, select, owner, source, false);
+        return optionRequest(owner, source, title, body, labels, select, null);
+    }
+
+    public static Request optionRequest(Hero owner, Item source, String title, String body, String[] labels,
+                                        Consumer<Integer> select, IntPredicate instantChoice) {
+        return new Request(Kind.OPTIONS, title, body, labels, null, null, select, owner, source, false,
+                0, null, -1, 0, false, null, null, null, List.of(), null, instantChoice);
     }
 
     public static boolean ghostOutfit(Hero owner, DriedRose rose, BooleanSupplier valid, Consumer<Integer> selected) {
@@ -747,7 +819,11 @@ public final class RoomPrompts {
     }
 
     private static Object get(Field field) {
-        try { return field.get(null); }
+        return get(field, null);
+    }
+
+    private static Object get(Field field, Object owner) {
+        try { return field.get(owner); }
         catch (IllegalAccessException e) { throw new IllegalStateException(e); }
     }
 

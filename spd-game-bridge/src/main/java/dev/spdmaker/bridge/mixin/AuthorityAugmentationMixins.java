@@ -25,7 +25,8 @@ abstract class AuthorityAugmentationMixin extends InventoryStone {
         ci.cancel();
         StoneOfAugmentation stone = (StoneOfAugmentation) (Object) this;
         Hero hero = curUser;
-        if (!ItemRoomConfirmations.owned(hero, stone) || !ItemRoomConfirmations.owned(hero, target)) {
+        if (!(ItemRoomConfirmations.owned(hero, stone) || RoomPrompts.usingGeneratedInscription(hero, stone))
+                || !ItemRoomConfirmations.owned(hero, target)) {
             ItemRoomConfirmations.unavailable();
             return;
         }

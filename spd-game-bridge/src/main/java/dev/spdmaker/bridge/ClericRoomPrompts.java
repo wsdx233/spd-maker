@@ -3,7 +3,14 @@ package dev.spdmaker.bridge;
 import com.shatteredpixel.shatteredpixeldungeon.Dungeon;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Hero;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Talent;
+import com.shatteredpixel.shatteredpixeldungeon.actors.hero.spells.BodyForm;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.spells.ClericSpell;
+import com.shatteredpixel.shatteredpixeldungeon.actors.hero.spells.HolyWard;
+import com.shatteredpixel.shatteredpixeldungeon.actors.hero.spells.HolyWeapon;
+import com.shatteredpixel.shatteredpixeldungeon.actors.hero.spells.InventoryClericSpell;
+import com.shatteredpixel.shatteredpixeldungeon.actors.hero.spells.MindForm;
+import com.shatteredpixel.shatteredpixeldungeon.actors.hero.spells.SpiritForm;
+import com.shatteredpixel.shatteredpixeldungeon.actors.hero.spells.TargetedClericSpell;
 import com.shatteredpixel.shatteredpixeldungeon.items.Item;
 import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.HolyTome;
 import com.shatteredpixel.shatteredpixeldungeon.messages.Messages;
@@ -20,6 +27,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntConsumer;
+import java.util.function.IntPredicate;
 
 /** The room offers vanilla spells, but never instantiates the cleric's cast window. */
 public final class ClericRoomPrompts {
@@ -38,7 +46,8 @@ public final class ClericRoomPrompts {
         for (int tier = 1; tier <= Talent.MAX_TALENT_TIERS; tier++) {
             for (ClericSpell spell : ClericSpell.getSpellList(hero, tier)) {
                 if (tome.canCast(hero, spell)) {
-                    labels.add(Messages.titleCase(spell.name()));
+                    int cost = Math.max(0, (int) Math.ceil(spell.chargeUse(hero)));
+                    labels.add(Messages.titleCase(spell.name()) + " (" + cost + ")");
                     spells.add(spell);
                 }
             }
@@ -49,14 +58,25 @@ public final class ClericRoomPrompts {
                     ClericSpell spell = spells.get(choice);
                     if (canCast(tome, hero, spell)) spell.onCast(tome, hero);
                     else unavailable();
-                });
+                }, index -> opensPromptOrInstant(spells.get(index)));
+    }
+
+    private static boolean opensPromptOrInstant(ClericSpell spell) {
+        return spell instanceof TargetedClericSpell || spell instanceof InventoryClericSpell
+                || spell instanceof BodyForm || spell instanceof MindForm || spell instanceof SpiritForm
+                || spell == HolyWeapon.INSTANCE || spell == HolyWard.INSTANCE;
     }
 
     static void page(HolyTome tome, Hero hero, String title, String body, List<String> options, int start,
                      BooleanSupplier valid, IntConsumer select) {
+        page(tome, hero, title, body, options, start, valid, select, ignored -> true);
+    }
+
+    static void page(HolyTome tome, Hero hero, String title, String body, List<String> options, int start,
+                     BooleanSupplier valid, IntConsumer select, IntPredicate instantOption) {
         if (options.isEmpty()) {
             if (!RoomPrompts.options(hero, tome, title, body,
-                    new String[]{Messages.get(WndSupportPrompt.class, "close")}, ignored -> { })) unavailable();
+                    new String[]{Messages.get(WndSupportPrompt.class, "close")}, ignored -> { }, ignored -> true)) unavailable();
             return;
         }
 
@@ -72,8 +92,9 @@ public final class ClericRoomPrompts {
             if (!valid.getAsBoolean()) unavailable();
             else if (choice < count) select.accept(start + choice);
             else page(tome, hero, title, body, options,
-                        start + (back && choice == count ? -OPTIONS_PER_PAGE : OPTIONS_PER_PAGE), valid, select);
-        })) unavailable();
+                        start + (back && choice == count ? -OPTIONS_PER_PAGE : OPTIONS_PER_PAGE), valid, select, instantOption);
+        }, choice -> choice >= 0 && choice < labels.length
+                && (choice >= count || instantOption.test(start + choice)))) unavailable();
     }
 
     public static CellSelector.Listener guardCell(HolyTome tome, Hero hero, ClericSpell spell,

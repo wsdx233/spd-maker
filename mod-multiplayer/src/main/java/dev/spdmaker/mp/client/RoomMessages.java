@@ -65,8 +65,7 @@ final class RoomMessages {
         EXACT.put("That trade choice is not available", "err_trade_unavailable");
         EXACT.put("Invalid prompt", "err_invalid_prompt");
         EXACT.put("That teammate can no longer receive the gift", "err_gift_teammate_gone");
-        EXACT.put("That teammate is no longer available to receive the gift", "err_gift_teammate_unavailable");
-        EXACT.put("Your backpack has no room for this gift", "err_gift_no_room");
+        EXACT.put("That teammate's backpack has no room for this gift", "err_gift_teammate_no_room");
         EXACT.put("This item could not be transferred", "err_gift_transfer_failed");
         EXACT.put("Invalid gift quantity", "err_gift_invalid_qty");
         EXACT.put("There is no path to the tombstone", "err_tomb_no_path");
@@ -188,6 +187,18 @@ final class RoomMessages {
             String rescuer = text.substring(revivedIdx + " was revived by ".length(), text.length() - 1);
             return HudText.text("notice_revived", owner, rescuer);
         }
+        int gaveIdx = text.indexOf(" gave ");
+        if (gaveIdx > 0 && text.endsWith(".")) {
+            int crossIdx = text.indexOf(" × ", gaveIdx + " gave ".length());
+            int toIdx = crossIdx > 0 ? text.lastIndexOf(" to ") : -1;
+            if (crossIdx > 0 && toIdx > crossIdx + " × ".length()) {
+                String sender = text.substring(0, gaveIdx);
+                String qty = text.substring(gaveIdx + " gave ".length(), crossIdx);
+                String item = text.substring(crossIdx + " × ".length(), toIdx);
+                String recipient = text.substring(toIdx + " to ".length(), text.length() - 1);
+                return HudText.text("notice_gift_given", sender, qty, item, recipient);
+            }
+        }
         if (text.endsWith(" began the Amulet's Ascension challenge.")) {
             return HudText.text("notice_ascent_start", text.substring(0, text.length() - " began the Amulet's Ascension challenge.".length()));
         }
@@ -230,7 +241,6 @@ final class RoomMessages {
 
     static String promptTitle(String title) {
         if (title == null || title.isEmpty()) return "";
-        if ("Item gift".equals(title)) return HudText.text("prompt_gift_title");
         if (title.startsWith("Choose an item to give to ")) {
             return HudText.text("prompt_gift_pick", title.substring("Choose an item to give to ".length()));
         }
@@ -245,16 +255,6 @@ final class RoomMessages {
         if (body.startsWith("Reviving this teammate takes ") && body.endsWith(" turns.")) {
             String turns = body.substring("Reviving this teammate takes ".length(), body.length() - " turns.".length());
             return HudText.text("prompt_revive_body", turns);
-        }
-        int offersIdx = body.indexOf(" offers ");
-        if (offersIdx > 0 && body.endsWith(".")) {
-            int crossIdx = body.indexOf(" × ", offersIdx + " offers ".length());
-            if (crossIdx > 0) {
-                String sender = body.substring(0, offersIdx);
-                String qty = body.substring(offersIdx + " offers ".length(), crossIdx);
-                String item = body.substring(crossIdx + " × ".length(), body.length() - 1);
-                return HudText.text("prompt_gift_body", sender, qty, item);
-            }
         }
         return body;
     }
