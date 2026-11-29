@@ -482,6 +482,8 @@ Android Debug APK 已通过 AOT Mixin 审计、打包和签名校验。精简无
 `ClericAndAwarenessRoomTest` 另验证生命之井：投入未祝福的重生十字架会祝福它；英雄踩入则回满生命、解除中毒和装备诅咒、恢复饱食。
 `NativeProjectionRoomTest` 通过 TCP 验证传送陷阱清除探索后，遗忘格不再携带旧地形或旧陷阱记录；远端的视野校验仍生效。`MobAbilitiesRoomTest` 覆盖矮人王护盾门槛的队伍缩放，以及封门后同层存活队员各自落在竞技场内的空格。
 
+`ChasmPromptRoomTest` 在双席房间中通过远端 TCP 点击深渊：队友的移动尚未播完时，客机仍能打开确认窗并提交选择。拒绝留在原层，确认按原有组队规则进入下一层；联机协议未改变。
+
 **四客户端无头战役**：`:mod-multiplayer:campaignProbe` 在本地 TCP 上连接四个真实 `RoomClient`（战士、盗贼、法师、牧师），由原版权威端结算。机器人只读取各席收到的地图、实体、背包与提示，通过路径搜索探索、战斗、拾取钥匙和集结上下楼；不会直接改图、强制移动角色、跳过 Boss，或发放钥匙与护符。默认 `supplied` 只在开局发放测试装备、火把与消耗品，不进正式包；用 `--loadout vanilla` 按原版装备开局。
 
 ```sh

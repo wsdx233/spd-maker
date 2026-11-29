@@ -143,8 +143,9 @@ final class NativePromptView {
         Wire.Prompt prompt = client.deciding() ? client.prompt() : null;
         if (prompt != null && prompt.kind.alchemy() != alchemy) prompt = null;
         syncSlotGrant(prompt, mirrorCurrent);
-        if (!mirrorCurrent && prompt != null) {
-            if (displayed != prompt || prompt.kind == Wire.PromptKind.CELL) closeDisplayed();
+        if (prompt != null && !canPresent(prompt)) {
+            if (displayed != prompt || prompt.kind == Wire.PromptKind.CELL
+                    || prompt.kind == Wire.PromptKind.OPTIONS) closeDisplayed();
             return;
         }
         if (displayed == prompt && (cellSelector == null || NativePlay.hasCellSelector(cellSelector))) {
@@ -761,9 +762,17 @@ final class NativePromptView {
         }
     }
 
+    private boolean canPresent(Wire.Prompt prompt) {
+        if (Game.switchingScene()) return false;
+        if (prompt.kind != Wire.PromptKind.OPTIONS) return mirrorCurrent;
+        // Text-only choices need the right floor, not the latest movement or item mirror.
+        Wire.Snapshot view = client.snapshot();
+        return view != null && view.depth == Dungeon.depth && view.branch == Dungeon.branch;
+    }
+
     private boolean canRespond(Wire.Prompt prompt) {
-        return mirrorCurrent && displayed == prompt && client.prompt() == prompt && !answered && client.deciding()
-                && !Game.switchingScene();
+        return displayed == prompt && client.prompt() == prompt && !answered && client.deciding()
+                && canPresent(prompt);
     }
 
     private boolean respond(Wire.Prompt prompt, int target) {

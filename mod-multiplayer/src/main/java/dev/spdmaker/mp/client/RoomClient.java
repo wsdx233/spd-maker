@@ -323,7 +323,10 @@ public final class RoomClient implements AutoCloseable {
                         || defeated() && next.round != 0) throw new IOException("Snapshot does not match room phase");
                 if (!joined || snapshot == null || snapshot.revision < next.revision) {
                     if (!joined) nextPing = now;
-                    if (snapshot == null || snapshot.depth != next.depth || snapshot.branch != next.branch) clearMarks();
+                    if (snapshot == null || snapshot.depth != next.depth || snapshot.branch != next.branch) {
+                        clearMarks();
+                        clearPrompt();
+                    }
                     snapshot = next;
                     snapshotReceived = now;
                 }
