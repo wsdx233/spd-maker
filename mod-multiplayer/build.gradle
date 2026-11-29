@@ -62,3 +62,25 @@ def roomLuaTest = tasks.register('roomLuaTest', Test) {
 dependencies { testRuntimeOnly spongeMixin }
 tasks.named('test', Test) { exclude '**/*RoomTest.class', '**/WalkAndSpeedRegressionTest.class' }
 tasks.named('check') { dependsOn roomLuaTest }
+
+// Interactive QA, not part of check and not shipped with the game or server.
+sourceSets {
+    campaign {
+        compileClasspath += sourceSets.main.output
+        runtimeClasspath += sourceSets.main.output
+    }
+}
+configurations.campaignImplementation.extendsFrom(configurations.implementation, configurations.compileOnly, configurations.headless)
+dependencies {
+    campaignImplementation files(spdGameJar)
+    campaignRuntimeOnly spongeMixin
+}
+tasks.register('campaignProbe', JavaExec) {
+    group = 'verification'
+    description = 'Play seeded four-client campaigns on loopback TCP with headless libGDX'
+    dependsOn roomGame
+    classpath = files(roomGame) + sourceSets.campaign.runtimeClasspath - files(spdGameJar)
+    mainClass = 'dev.spdmaker.mp.client.CampaignProbe'
+    maxHeapSize = '512m'
+    systemProperty 'spd.campaign.output', rootProject.layout.buildDirectory.dir('reports/campaign').get().asFile.absolutePath
+}

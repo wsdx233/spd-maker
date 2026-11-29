@@ -79,6 +79,7 @@ import com.shatteredpixel.shatteredpixeldungeon.sprites.CrystalGuardianSprite;
 import com.shatteredpixel.shatteredpixeldungeon.sprites.CrystalSpireSprite;
 import com.shatteredpixel.shatteredpixeldungeon.sprites.CrystalWispSprite;
 import com.shatteredpixel.shatteredpixeldungeon.tiles.CustomTilemap;
+import com.shatteredpixel.shatteredpixeldungeon.tiles.custom.Carpet;
 import com.shatteredpixel.shatteredpixeldungeon.ui.ActionIndicator;
 import com.shatteredpixel.shatteredpixeldungeon.ui.BossHealthBar;
 import com.shatteredpixel.shatteredpixeldungeon.ui.BuffIndicator;
@@ -2287,12 +2288,13 @@ final class NativeMirror {
                         && (x != 0 || y != 0 || w != map.width || h != map.height || h < 22)) {
                     throw invalid("city boss tile bounds");
                 }
-                if (data.has("overrides_keys") || data.has("overrides_values")) {
-                    JSONArray keys = array(data, "overrides_keys", 0, w * h);
-                    JSONArray values = array(data, "overrides_values", keys.length(), keys.length());
+                if (data.has(Carpet.OVERRIDES_KEYS) || data.has(Carpet.OVERRIDES_VALUES)) {
+                    if (types.get(data) != Carpet.class) throw invalid("custom overrides on non-carpet tilemap");
+                    JSONArray keys = array(data, Carpet.OVERRIDES_KEYS, 0, w * h);
+                    JSONArray values = array(data, Carpet.OVERRIDES_VALUES, keys.length(), keys.length());
                     for (int i = 0; i < keys.length(); i++) {
                         integer(keys.opt(i), 0, w * h - 1, "custom override cell");
-                        integer(values.opt(i), -1, 79, "custom override tile");
+                        integer(values.opt(i), Carpet.SKIP, Carpet.CITY_PEDESTAL_TL, "custom override tile");
                     }
                 }
             });

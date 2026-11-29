@@ -479,6 +479,19 @@ Android Debug APK 已通过 AOT Mixin 审计、打包和签名校验。精简无
 **v21 多人升天与赠送**：第 25 层由护符持有者确认升天；Group 为同行者施加诅咒，Split 仅影响实际开始挑战的英雄。持有护符且正在升天的英雄到达地表后结束房间。玩家可检视同层相邻、彼此可见的在线队友，选择 **Give item**，在背包选择物品，堆叠物品可指定数量；确认后直接转移，无需接收者同意。金库内不能赠送，背包容器及无法卸下的装备也不能赠送；队友断线或离开后无法完成转移。队友背包无法容纳或合并时，向发送者报错，双方物品不变。不支持定价或易货。
 
 **当前联机交互**：双击搜索键执行一次搜索后，地图恢复普通点击。背包或快捷栏发起投掷、法杖瞄准、切换目标物品和取消瞄准均不扣回合；有效出手才结算。轻量回归 `:mod-multiplayer:roomLuaTest` 在 FLOW 和 SYNC 双席房间检查消耗，并覆盖牧师增益、指引之光、回忆符石，以及英雄踩入或物品投入觉察之井的原版效果。
+`ClericAndAwarenessRoomTest` 另验证生命之井：投入未祝福的重生十字架会祝福它；英雄踩入则回满生命、解除中毒和装备诅咒、恢复饱食。
+`NativeProjectionRoomTest` 通过 TCP 验证传送陷阱清除探索后，遗忘格不再携带旧地形或旧陷阱记录；远端的视野校验仍生效。`MobAbilitiesRoomTest` 覆盖矮人王护盾门槛的队伍缩放，以及封门后同层存活队员各自落在竞技场内的空格。
+
+**四客户端无头战役**：`:mod-multiplayer:campaignProbe` 在本地 TCP 上连接四个真实 `RoomClient`（战士、盗贼、法师、牧师），由原版权威端结算。机器人只读取各席收到的地图、实体、背包与提示，通过路径搜索探索、战斗、拾取钥匙和集结上下楼；不会直接改图、强制移动角色、跳过 Boss，或发放钥匙与护符。默认 `supplied` 只在开局发放测试装备、火把与消耗品，不进正式包；用 `--loadout vanilla` 按原版装备开局。
+
+```sh
+./gradlew --offline :mod-multiplayer:campaignProbe \
+  --args='--seeds 2,1 --combat flow --loadout supplied --ending amulet --seconds 120 --max-actions 17500'
+```
+
+产出 `build/reports/campaign/batch-*/summary.jsonl` 和各种子的 `actions.jsonl`，记录楼层、输入、拒绝、倒地与终点。`--combat sync` 切换回合模式；默认 `--ending amulet` 在取得护符后选择普通结局，`--ending surface` 尝试升天结局。默认批量收集各局结果，协议或权威结算错误仍返回非零；加 `--require-win` 可要求每局都触发胜利。测试不验证客户端图形或真机帧率。
+
+上述 FLOW 补给批次中，种子 2 从第 1 层出发，法师在 11,227 条输入后触发护符胜利（`WON_AMULET`）；种子 1 在第 25 层 Bright Fist 阶段触发 `POLICY_STALLED`。两局均未出现协议或权威端异常；此结果不覆盖原版初始装备或升天结局。
 
 **v21 回归命令**（JDK 21、Android SDK 36；Linux/Xvfb、Android API 33 模拟器）：
 

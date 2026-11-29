@@ -207,6 +207,22 @@ public final class DungeonWorld implements AutoCloseable {
             remembered = new byte[level.length()];
             Arrays.fill(remembered, (byte) 255);
         }
+
+        void rememberTerrain(Level level, boolean refreshedSight) {
+            for (int cell = 0; cell < remembered.length; cell++) {
+                if (fov[cell] && (refreshedSight || !visited[cell])) {
+                    visited[cell] = true;
+                    remembered[cell] = (byte) WorldMirror.revealedTerrain(level.map[cell]);
+                } else if (visited[cell] || mapped[cell]) {
+                    if (remembered[cell] == (byte) 255) {
+                        remembered[cell] = (byte) WorldMirror.revealedTerrain(level.map[cell]);
+                    }
+                } else if (remembered[cell] != (byte) 255) {
+                    // Native effects such as WarpingTrap can erase a seat's exploration.
+                    remembered[cell] = (byte) 255;
+                }
+            }
+        }
     }
 
     static final class Player implements Authority.Member {
@@ -4026,14 +4042,7 @@ public final class DungeonWorld implements AutoCloseable {
             for (Heap heap : floor.level.heaps.values()) {
                 if (!heap.seen && floor.sharedVision[heap.pos]) heap.seen = true;
             }
-            for (Player player : floor.members) {
-                Fog fog = player.fog;
-                for (int i = 0; i < fog.remembered.length; i++) {
-                    if (fog.remembered[i] == (byte) 255 && (fog.visited[i] || fog.mapped[i])) {
-                        fog.remembered[i] = (byte) WorldMirror.revealedTerrain(floor.level.map[i]);
-                    }
-                }
-            }
+            for (Player player : floor.members) player.fog.rememberTerrain(floor.level, false);
             return;
         }
         FrameTrace.add(FrameTrace.Value.VISION_REFRESHES, 1);
@@ -4058,12 +4067,7 @@ public final class DungeonWorld implements AutoCloseable {
             try (Authority.Scope member = authority.route(player)) {
                 fog.statics.leaving(level, fog.fov, shared);
                 System.arraycopy(shared, 0, fog.fov, 0, shared.length);
-                for (int i = 0; i < shared.length; i++) {
-                    if (shared[i]) fog.visited[i] = true;
-                    if (shared[i] || (fog.mapped[i] || fog.visited[i]) && fog.remembered[i] == (byte) 255) {
-                        fog.remembered[i] = (byte) WorldMirror.revealedTerrain(level.map[i]);
-                    }
-                }
+                fog.rememberTerrain(level, true);
                 fog.statics.observe(player, level);
             }
         }

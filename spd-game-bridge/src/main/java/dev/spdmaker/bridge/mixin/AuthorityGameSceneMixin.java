@@ -3,6 +3,7 @@ package dev.spdmaker.bridge.mixin;
 import com.shatteredpixel.shatteredpixeldungeon.Dungeon;
 import com.shatteredpixel.shatteredpixeldungeon.actors.Actor;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Mob;
+import com.shatteredpixel.shatteredpixeldungeon.effects.TargetedCell;
 import com.shatteredpixel.shatteredpixeldungeon.items.Heap;
 import com.shatteredpixel.shatteredpixeldungeon.items.Item;
 import com.shatteredpixel.shatteredpixeldungeon.scenes.CellSelector;
@@ -22,11 +23,18 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 @Mixin(value = GameScene.class, remap = false)
 abstract class AuthorityGameSceneMixin {
-    @Inject(method = {"ready", "checkKeyHold", "resetKeyHold", "bossSlain", "addSprite", "updateKeyDisplay",
+    @Inject(method = {"ready", "checkKeyHold", "resetKeyHold", "bossSlain", "updateKeyDisplay",
             "add(Lcom/shatteredpixel/shatteredpixeldungeon/effects/EmoIcon;)V"},
             at = @At("HEAD"), cancellable = true)
     private static void spdBridge$skipSceneViews(CallbackInfo ci) {
         if (Authority.active()) ci.cancel();
+    }
+
+    @Inject(method = "addSprite", at = @At("HEAD"), cancellable = true)
+    private static void spdBridge$bindDetachedMob(Mob mob, CallbackInfo ci) {
+        if (!Authority.active()) return;
+        Authority.bind(mob);
+        ci.cancel();
     }
 
     @Inject(method = "pickUp", at = @At("HEAD"), cancellable = true)
@@ -70,6 +78,20 @@ abstract class AuthorityGameSceneMixin {
     private static void spdBridge$noWindow(CallbackInfo ci) {
         Authority.requirePresentation("This action needs a window that is not available in rooms yet");
         if (Authority.active()) ci.cancel();
+    }
+
+    @Inject(method = "targetedCell(IF)Lcom/shatteredpixel/shatteredpixeldungeon/effects/TargetedCell;",
+            at = @At("HEAD"), cancellable = true)
+    private static void spdBridge$trackTargetedCell(int pos, float delay, CallbackInfoReturnable<TargetedCell> cir) {
+        if (!Authority.active()) return;
+        TargetedCell marker = TargetedCell.cells.get(pos);
+        if (marker == null) {
+            marker = new TargetedCell();
+            marker.pos = pos;
+            TargetedCell.cells.put(pos, marker);
+        }
+        marker.time = Actor.now() + delay;
+        cir.setReturnValue(marker);
     }
 
     @Inject(method = {"emitter", "floorEmitter"}, at = @At("HEAD"), cancellable = true)

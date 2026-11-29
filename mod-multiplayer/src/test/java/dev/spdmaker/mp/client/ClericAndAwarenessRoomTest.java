@@ -12,8 +12,11 @@ import com.shatteredpixel.shatteredpixeldungeon.SPDSettings;
 import com.shatteredpixel.shatteredpixeldungeon.actors.Actor;
 import com.shatteredpixel.shatteredpixeldungeon.actors.blobs.Blob;
 import com.shatteredpixel.shatteredpixeldungeon.actors.blobs.WaterOfAwareness;
+import com.shatteredpixel.shatteredpixeldungeon.actors.blobs.WaterOfHealth;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Awareness;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Buff;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Hunger;
+import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Poison;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Hero;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.HeroClass;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Talent;
@@ -23,10 +26,13 @@ import com.shatteredpixel.shatteredpixeldungeon.actors.hero.spells.HolyWard;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.spells.HolyWeapon;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.spells.RecallInscription;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Rat;
+import com.shatteredpixel.shatteredpixeldungeon.items.Ankh;
 import com.shatteredpixel.shatteredpixeldungeon.items.Item;
 import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.HolyTome;
 import com.shatteredpixel.shatteredpixeldungeon.items.stones.StoneOfAggression;
 import com.shatteredpixel.shatteredpixeldungeon.items.food.Food;
+import com.shatteredpixel.shatteredpixeldungeon.items.weapon.Weapon;
+import com.shatteredpixel.shatteredpixeldungeon.items.weapon.curses.Wayward;
 import com.shatteredpixel.shatteredpixeldungeon.items.weapon.melee.Shortsword;
 import com.shatteredpixel.shatteredpixeldungeon.levels.Level;
 import com.shatteredpixel.shatteredpixeldungeon.levels.Terrain;
@@ -68,7 +74,8 @@ public final class ClericAndAwarenessRoomTest {
     private Shortsword sword;
     private Level floor;
     private int heroWell, itemWell, secret;
-    private boolean prepareRecall;
+    private int healthStep, healthThrow;
+    private boolean prepareRecall, prepareHealth;
 
     @Test public void nativeClericCastsAndBothWellInteractionsSurviveWithoutAScene() throws Throwable {
         Path root = files.newFolder().toPath();
@@ -95,6 +102,10 @@ public final class ClericAndAwarenessRoomTest {
         Multiplayer.register();
         // Only set up state; never call any spell, pressCell, or identification logic from the fixture.
         ModRuntime.load("cleric_well_fixture", ctx -> ctx.on(Events.ItemUsed.class, 0, event -> {
+            if (prepareHealth && Item.AC_THROW.equals(event.action)) {
+                prepareHealth = false;
+                prepareHealthWells();
+            }
             if (!HolyTome.AC_CAST.equals(event.action)) return;
             assertTrue(Authority.active());
             if (caster == null) prepareFloor();
@@ -179,6 +190,33 @@ public final class ClericAndAwarenessRoomTest {
                 assertTrue(Dungeon.hero.belongings.weapon.isIdentified());
                 assertEquals(Terrain.DOOR, floor.map[secret]);
                 assertEquals(Terrain.EMPTY_WELL, Dungeon.level.map[heroWell]);
+
+                prepareHealth = true;
+                Ankh ankh = Dungeon.hero.belongings.getItem(Ankh.class);
+                assertNotNull(ankh);
+                assertFalse(ankh.isBlessed());
+                assertTrue(NativePlay.useItem(ankh, Dungeon.hero, Item.AC_THROW));
+                awaitPrompt(Wire.PromptKind.CELL);
+                finishResponse(healthThrow + 1);
+                assertTrue(((Ankh) Dungeon.level.heaps.get(healthThrow).peek()).isBlessed());
+                assertEquals(Terrain.EMPTY_WELL, Dungeon.level.map[healthThrow]);
+                assertEquals(Terrain.WELL, Dungeon.level.map[healthStep]);
+                assertNull(floor.blobs.get(WaterOfHealth.class).emitter);
+                assertTrue(Dungeon.hero.HP < Dungeon.hero.HT);
+                assertTrue(Dungeon.hero.belongings.weapon.cursed);
+                assertNotNull(Dungeon.hero.buff(Poison.class));
+                assertTrue(Dungeon.hero.buff(Hunger.class).isStarving());
+
+                Dungeon.hero.handle(healthStep);
+                until("hero steps into life well", () -> client.member().cell == healthStep && client.deciding()
+                        && !client.presentationPending());
+                install();
+                assertEquals(Dungeon.hero.HT, Dungeon.hero.HP);
+                assertNull(Dungeon.hero.buff(Poison.class));
+                assertTrue(Dungeon.hero.buff(Hunger.class).hunger() < Hunger.HUNGRY);
+                assertFalse(Dungeon.hero.belongings.weapon.cursed);
+                assertFalse(((Weapon) Dungeon.hero.belongings.weapon).hasCurseEnchant());
+                assertEquals(Terrain.EMPTY_WELL, Dungeon.level.map[healthStep]);
             } finally { NativePlay.beforeSceneCreate(null); }
         } finally { Game.instance = null; }
     }
@@ -189,6 +227,7 @@ public final class ClericAndAwarenessRoomTest {
         caster.belongings.weapon.levelKnown = false;
         sword = new Shortsword();
         assertTrue(sword.collect(caster.belongings.backpack));
+        assertTrue(new Ankh().collect(caster.belongings.backpack));
         int[] cells = new int[4];
         int n = 0;
         for (int offset : PathFinder.NEIGHBOURS8) {
@@ -218,6 +257,27 @@ public final class ClericAndAwarenessRoomTest {
             Actor.add(well);
             assertNull(well.emitter);
         }
+    }
+
+    private void prepareHealthWells() {
+        for (int offset : PathFinder.NEIGHBOURS8) {
+            int cell = caster.pos + offset;
+            if (!floor.insideMap(cell) || floor.pit[cell] || Actor.findChar(cell) != null
+                    || floor.heaps.get(cell) != null || floor.traps.get(cell) != null || floor.plants.get(cell) != null) continue;
+            Level.set(cell, Terrain.WELL);
+            Actor.add(Blob.seed(cell, 1, WaterOfHealth.class));
+            if (healthStep == 0) healthStep = cell;
+            else {
+                healthThrow = cell;
+                break;
+            }
+        }
+        assertTrue("two free cells near the cleric", healthThrow > 0);
+        caster.HP = caster.HT / 2;
+        caster.buff(Hunger.class).affectHunger(-Hunger.STARVING);
+        Buff.affect(caster, Poison.class).set(20f);
+        caster.belongings.weapon.cursed = true;
+        ((Weapon) caster.belongings.weapon).enchant(new Wayward());
     }
 
     private void throwIntoWell(Item item) throws Exception {

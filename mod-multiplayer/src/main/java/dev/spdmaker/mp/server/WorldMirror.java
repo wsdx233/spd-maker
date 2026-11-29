@@ -2,6 +2,7 @@ package dev.spdmaker.mp.server;
 
 import com.shatteredpixel.shatteredpixeldungeon.Dungeon;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Belongings;
+import com.shatteredpixel.shatteredpixeldungeon.actors.Actor;
 import com.shatteredpixel.shatteredpixeldungeon.actors.blobs.Blob;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.Mob;
 import com.shatteredpixel.shatteredpixeldungeon.actors.mobs.npcs.Ghost;
@@ -97,7 +98,7 @@ final class WorldMirror {
             for (int i = 0; i < oldSight.length; i++) {
                 if (oldSight[i] && (nextSight == null || !nextSight[i])) {
                     MirrorBundles.capture(() -> {
-                        remember(level, oldSight, nextSight);
+                        remember(level, oldSight, nextSight, null);
                         return null;
                     });
                     break;
@@ -112,20 +113,22 @@ final class WorldMirror {
 
         // Update only the selected visible cells, including deletions; keep detached
         // records from all other cells intact. All three stores are sparse on real floors.
-        private void remember(Level level, boolean[] sight, boolean[] exclude) {
+        private void remember(Level level, boolean[] sight, boolean[] exclude, boolean[] visited) {
             java.util.function.IntPredicate selected = cell -> shown(cell, sight) && (exclude == null || !exclude[cell]);
+            // At publication, retain a static record in the fog only while its cell is
+            // still visited, not when native play has forgotten it or only mapped it.
             heapsDirty |= heaps.keySet().removeIf(cell -> {
-                if (!selected.test(cell)) return false;
+                if (!selected.test(cell)) return visited != null && !visited[cell];
                 Heap heap = level.heaps.get(cell);
                 return heap == null || heap.pos != cell;
             });
             featuresDirty |= plants.keySet().removeIf(cell -> {
-                if (!selected.test(cell)) return false;
+                if (!selected.test(cell)) return visited != null && !visited[cell];
                 Plant plant = level.plants.get(cell);
                 return plant == null || plant.pos != cell;
             });
             featuresDirty |= traps.keySet().removeIf(cell -> {
-                if (!selected.test(cell)) return false;
+                if (!selected.test(cell)) return visited != null && !visited[cell];
                 Trap trap = level.traps.get(cell);
                 return trap == null || trap.pos != cell;
             });
@@ -224,7 +227,7 @@ final class WorldMirror {
                 boolean expanded = false;
                 for (int i = 0; i < visible.length; i++) expanded |= newSight[i] = visible[i] && !publishedSight[i];
                 if (expanded) {
-                    if (!rememberedVisible) remember(level, newSight, null);
+                    if (!rememberedVisible) remember(level, newSight, null, null);
                     Bundle step = new Bundle();
                     writeMobs(step, visibleMobs(level, newSight));
                     writeStatics(payload(step), newSight);
@@ -418,11 +421,11 @@ final class WorldMirror {
     private static WorldMirror captureVisible(DungeonWorld.Player player, Iterable<DungeonWorld.Player> members,
                                               byte[] remembered, Statics statics, Metadata metadata, int[] itemIds) {
         Level level = Dungeon.level;
-        statics.remember(level, player.fov(), null);
-        statics.observe(player, level, true);
         boolean[] visible = player.fov();
         boolean[] visited = player.visited();
         boolean[] mapped = player.mapped();
+        statics.remember(level, visible, null, visited);
+        statics.observe(player, level, true);
         byte[] grid = MirrorGrid.create(level.width(), level.height());
         for (int cell = 0; cell < level.length(); cell++) {
             int terrain = visible[cell] ? revealedTerrain(level.map[cell])
@@ -441,7 +444,8 @@ final class WorldMirror {
         entities.put("bossBleeding", bossId != 0 && Authority.bossBleeding());
         List<TargetedCell> targets = new ArrayList<>();
         for (TargetedCell target : TargetedCell.cells.valueList()) {
-            if (shown(target.pos, visible)) targets.add(target);
+            if (target.time < Actor.now()) TargetedCell.cells.remove(target.pos);
+            else if (shown(target.pos, visible)) targets.add(target);
         }
         entities.put("targeted_cells", targets);
         writeBlobs(entities, level, visible);

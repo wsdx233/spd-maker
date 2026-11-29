@@ -80,6 +80,7 @@ public final class RoomClient implements AutoCloseable {
     private boolean ready;
     private boolean joined;
     private boolean stopped;
+    private Throwable protocolFailure;
 
     /** Creating a client opts into this room's temporary presentation asset download. */
     public RoomClient(URI endpoint, String gameVersion, String name, int heroClass) {
@@ -173,6 +174,7 @@ public final class RoomClient implements AutoCloseable {
                 && attempt.decodingMirrorRevision > (mirror == null ? 0 : mirror.revision);
     }
     boolean stopped() { return stopped; }
+    Throwable protocolFailure() { return protocolFailure; }
     long messageSequence() { return messageSequence; }
     public List<Wire.Message> messages() {
         if (messageView == null) messageView = Collections.unmodifiableList(new ArrayList<>(chat));
@@ -248,6 +250,7 @@ public final class RoomClient implements AutoCloseable {
             if (now >= deadline) offline(now, "Room connection timed out");
             else if (joined && now >= nextPing) ping();
         } catch (IOException | RuntimeException e) {
+            protocolFailure = e;
             fail("Invalid room protocol or unsupported presentation pack");
         }
     }

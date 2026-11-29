@@ -725,7 +725,6 @@ public final class RoomEffects {
             if (source != null) {
                 if (concealed(source, viewer) || !moving && !shown(source.pos, viewer.fov())) continue;
                 if (!resident && !(cellPlayback(kind) && deathSeen(viewer, source, level))) continue;
-                if (!source.isAlive() && !terminal(kind) && !cellPlayback(kind)) continue;
             }
             boolean seen = kind == Kind.LOG || kind == Kind.LINE || areaVisible(kind, viewer.fov(), level, from, to);
             if (!moving && !seen) continue;
@@ -797,16 +796,17 @@ public final class RoomEffects {
             } else if (event.kind != Kind.LOG && event.kind != Kind.LINE && !areaVisible(event.kind, fov, level, event.from, event.to)) continue;
             if (pending.source != null && !motion(event.kind)) {
                 if (concealed(pending.source, viewer)) continue;
+                boolean active = registered(pending.source);
                 if (terminal(event.kind)) {
-                    if (pending.source.isAlive() && resident(pending.source, level)) continue;
+                    if (active && resident(pending.source, level)) continue;
                 } else if (cellPlayback(event.kind) || event.kind == Kind.ATTACK
                         || event.kind == Kind.OPERATE || event.kind == Kind.ZAP) {
                     // The actor can die after performing this step. Its captured cells are still visible.
-                    if (pending.source.isAlive() && !eligible(pending.source, viewer, level)) continue;
+                    if (active && !eligible(pending.source, viewer, level)) continue;
                 } else if (!eligible(pending.source, viewer, level)) continue;
             }
             if (pending.target != null && (concealed(pending.target, viewer)
-                    || pending.target.isAlive() && !eligible(pending.target, viewer, level))) continue;
+                    || registered(pending.target) && !eligible(pending.target, viewer, level))) continue;
             int cost = 29 + (event.kind == Kind.SOUND ? 4 : 0) + event.text.length() * (itemCue(event.kind) ? 1 : 3);
             if (event.reveal != null) cost += 12 + event.reveal.id.length();
             if (bytes + cost > MAX_BYTES) continue;
@@ -850,8 +850,11 @@ public final class RoomEffects {
         return actor != viewer.hero() && (actor.invisible > 0 || RoomVisuals.hiddenMimic(actor));
     }
 
+    // Membership is observational. Native isAlive() can spend time or emit another cue (Brute enrage).
+    private static boolean registered(Char actor) { return Actor.findById(actor.id()) == actor; }
+
     private static boolean eligible(Char actor, Authority.Member viewer, Level level) {
-        return resident(actor, level) && (actor == viewer.hero() || actor.isAlive()) && !concealed(actor, viewer)
+        return resident(actor, level) && (actor == viewer.hero() || registered(actor)) && !concealed(actor, viewer)
                 && shown(actor.pos, viewer.fov());
     }
 
