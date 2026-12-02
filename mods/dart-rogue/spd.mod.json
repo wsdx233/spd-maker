@@ -1,0 +1,10 @@
+{
+  "$schema": "../../schemas/spd.mod.schema.json",
+  "id": "dart_rogue",
+  "version": "1.0.0",
+  "name": "Dart Rogue / 飞镖盗贼",
+  "platform": "universal",
+  "environment": "client",
+  "depends": { "spd_lua": "=1.0.0" },
+  "lua_entry": "main.lua"
+}
