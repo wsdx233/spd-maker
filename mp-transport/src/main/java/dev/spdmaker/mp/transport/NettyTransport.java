@@ -7,6 +7,7 @@ import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
@@ -57,7 +58,8 @@ public final class NettyTransport {
     private static final int SOCKET_TIMEOUT_MS = 5_000;
     private static final int HANDSHAKE_TIMEOUT_MS = 10_000;
     private static final int MAX_HTTP_CONTENT = 8 * 1024;
-    private static final int MAX_CLIENTS = 16;
+    private static final int MAX_CONNECTIONS = 48;
+    private static final int HELLO_TIMEOUT_MS = 4_000;
     private static final int MAX_PENDING_WRITES = 16;
 
     private NettyTransport() {}
@@ -72,6 +74,14 @@ public final class NettyTransport {
         void send(byte[] payload);
 
         void close();
+
+        /** A room has decoded the first HELLO. Other transports may not need an admission timer. */
+        default void handshakeComplete() { }
+
+        default boolean supportsStatusProbe() { return false; }
+
+        /** Flush the single stateless response and stop accepting frames. */
+        default void sendAndClose(byte[] payload) { send(payload); close(); }
     }
 
     /**
@@ -107,12 +117,12 @@ public final class NettyTransport {
             // A single loop owns both accepts and child setup, so admission is serialized.
             ChannelFuture bound = new ServerBootstrap().group(endpoint.group)
                     .channel(NioServerSocketChannel.class)
-                    .option(ChannelOption.SO_BACKLOG, MAX_CLIENTS)
+                    .option(ChannelOption.SO_BACKLOG, MAX_CONNECTIONS)
                     .childOption(ChannelOption.TCP_NODELAY, true)
                     .childHandler(new ChannelInitializer<SocketChannel>() {
                         @Override
                         protected void initChannel(SocketChannel ch) {
-                            if (endpoint.children.size() >= MAX_CLIENTS || endpoint.stopping.get()) {
+                            if (endpoint.children.size() >= MAX_CONNECTIONS || endpoint.stopping.get()) {
                                 ch.close();
                                 return;
                             }
@@ -120,7 +130,7 @@ public final class NettyTransport {
                             ChannelPipeline pipeline = ch.pipeline();
                             if (webSocket) initWebSocketServer(pipeline, maxFrame);
                             else initTcp(pipeline, maxFrame);
-                            pipeline.addLast(new PeerHandler(ch, webSocket, maxFrame, listener, null));
+                            pipeline.addLast(new PeerHandler(ch, webSocket, maxFrame, listener, null, true));
                         }
                     }).bind(bind);
             endpoint.channel = bound.channel();
@@ -135,21 +145,24 @@ public final class NettyTransport {
 
     /** Connects (including any WebSocket upgrade) with bounded waits. Call off the render thread and outside callbacks. */
     public static Endpoint connect(URI endpoint, int maxFrame, Listener listener) throws IOException {
+        return connect(endpoint, null, maxFrame, listener);
+    }
+
+    /** A public-list join must use the already validated address, preserving the URI for WebSocket headers. */
+    public static Endpoint connect(URI endpoint, InetSocketAddress pinned, int maxFrame, Listener listener)
+            throws IOException {
         Objects.requireNonNull(endpoint, "endpoint");
         validate(maxFrame, listener);
-        boolean webSocket = "ws".equalsIgnoreCase(endpoint.getScheme());
-        if ((!webSocket && !"tcp".equalsIgnoreCase(endpoint.getScheme())) || endpoint.getHost() == null
-                || endpoint.getPort() < 1 || endpoint.getPort() > 65535 || endpoint.getRawUserInfo() != null
-                || endpoint.getRawQuery() != null || endpoint.getRawFragment() != null
-                || !(webSocket ? WS_PATH : "").equals(endpoint.getRawPath())) {
-            throw new IllegalArgumentException("Expected tcp://host:port or ws://host:port/spd");
+        boolean webSocket = webSocket(endpoint);
+        if (pinned != null && (pinned.isUnresolved() || pinned.getPort() != endpoint.getPort())) {
+            throw new IllegalArgumentException("Invalid pinned destination");
         }
         NioEndpoint client = new NioEndpoint();
         boolean started = false;
         try {
             Promise<Void> upgraded = webSocket ? client.group.next().newPromise() : null;
             // Resolve via Netty so DNS is subject to the caller's startup wait as well.
-            InetSocketAddress remote = InetSocketAddress.createUnresolved(endpoint.getHost(), endpoint.getPort());
+            InetSocketAddress remote = pinned == null ? unresolved(endpoint) : pinned;
             ChannelFuture connected = new Bootstrap().group(client.group).channel(NioSocketChannel.class)
                     .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, SOCKET_TIMEOUT_MS)
                     .option(ChannelOption.TCP_NODELAY, true)
@@ -159,7 +172,7 @@ public final class NettyTransport {
                             ChannelPipeline pipeline = ch.pipeline();
                             if (webSocket) initWebSocketClient(pipeline, endpoint, maxFrame);
                             else initTcp(pipeline, maxFrame);
-                            pipeline.addLast(new PeerHandler(ch, webSocket, maxFrame, listener, upgraded));
+                            pipeline.addLast(new PeerHandler(ch, webSocket, maxFrame, listener, upgraded, false));
                         }
                     }).connect(remote);
             client.channel = connected.channel();
@@ -172,6 +185,97 @@ public final class NettyTransport {
         } finally {
             if (!started) client.close();
         }
+    }
+
+    public static final class ProbeResult {
+        public final byte[] reply;
+        public final long rttMs;
+
+        private ProbeResult(byte[] reply, long rttMs) {
+            this.reply = reply;
+            this.rttMs = rttMs;
+        }
+    }
+
+    /** For explicit, trusted endpoints. Browsers use a scoped Prober with a vetted, resolved address. */
+    public static ProbeResult probe(URI remote, byte[] query, int timeoutMs, int maxReplyBytes) throws IOException {
+        webSocket(remote);
+        try (Prober prober = new Prober()) {
+            return prober.exchange(remote, unresolved(remote), query, timeoutMs, maxReplyBytes);
+        }
+    }
+
+    /** One worker per active browse operation, shared by its bounded set of short connections. */
+    public static final class Prober implements AutoCloseable {
+        private final NioEventLoopGroup group = new NioEventLoopGroup(1);
+        private final ChannelGroup channels = new DefaultChannelGroup(ImmediateEventExecutor.INSTANCE, true);
+
+        public ProbeResult probe(URI remote, InetSocketAddress pinned, byte[] query, int timeoutMs,
+                                 int maxReplyBytes) throws IOException {
+            if (pinned.isUnresolved() || pinned.getPort() != remote.getPort()) {
+                throw new IllegalArgumentException("Probe requires a pinned destination");
+            }
+            return exchange(remote, pinned, query, timeoutMs, maxReplyBytes);
+        }
+
+        private ProbeResult exchange(URI remote, InetSocketAddress target, byte[] query, int timeoutMs,
+                                     int maxReplyBytes) throws IOException {
+            boolean ws = webSocket(remote);
+            if (timeoutMs < 1 || maxReplyBytes < 1 || maxReplyBytes > 1024 || query.length == 0
+                    || query.length > maxReplyBytes) throw new IllegalArgumentException("Invalid probe limits");
+            Promise<ProbeResult> reply = group.next().newPromise();
+            long started = System.nanoTime();
+            ChannelFuture connection = new Bootstrap().group(group).channel(NioSocketChannel.class)
+                    .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, timeoutMs)
+                    .option(ChannelOption.TCP_NODELAY, true)
+                    .handler(new ChannelInitializer<SocketChannel>() {
+                        @Override protected void initChannel(SocketChannel ch) {
+                            if (ws) initWebSocketClient(ch.pipeline(), remote, maxReplyBytes);
+                            else initTcp(ch.pipeline(), maxReplyBytes);
+                            ch.pipeline().addLast(new PeerHandler(ch, ws, maxReplyBytes, new Listener() {
+                                @Override public void opened(Peer peer) { peer.send(query); }
+                                @Override public void received(Peer peer, byte[] payload) {
+                                    reply.trySuccess(new ProbeResult(payload,
+                                            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)));
+                                    peer.close();
+                                }
+                                @Override public void closed(Peer peer) { reply.tryFailure(new ClosedChannelException()); }
+                            }, ws ? ch.eventLoop().newPromise() : null, false));
+                        }
+                    }).connect(target);
+            Channel channel = connection.channel();
+            channels.add(channel);
+            connection.addListener(done -> { if (!done.isSuccess()) reply.tryFailure(done.cause()); });
+            channel.closeFuture().addListener(ignored -> reply.tryFailure(new ClosedChannelException()));
+            try {
+                await(reply, timeoutMs, "status probe");
+                return reply.getNow();
+            } finally {
+                channel.close();
+            }
+        }
+
+        @Override public void close() {
+            channels.close();
+            group.shutdownGracefully(0, SOCKET_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private static boolean webSocket(URI endpoint) {
+        boolean webSocket = "ws".equalsIgnoreCase(endpoint.getScheme());
+        if ((!webSocket && !"tcp".equalsIgnoreCase(endpoint.getScheme())) || endpoint.getHost() == null
+                || endpoint.getPort() < 1 || endpoint.getPort() > 65535 || endpoint.getRawUserInfo() != null
+                || endpoint.getRawQuery() != null || endpoint.getRawFragment() != null
+                || !(webSocket ? WS_PATH : "").equals(endpoint.getRawPath())) {
+            throw new IllegalArgumentException("Expected tcp://host:port or ws://host:port/spd");
+        }
+        return webSocket;
+    }
+
+    private static InetSocketAddress unresolved(URI uri) {
+        String host = uri.getHost();
+        if (host != null && host.startsWith("[")) host = host.substring(1, host.length() - 1);
+        return InetSocketAddress.createUnresolved(host, uri.getPort());
     }
 
     private static void validate(int maxFrame, Listener listener) {
@@ -190,7 +294,11 @@ public final class NettyTransport {
             interrupted.initCause(ex);
             throw interrupted;
         }
-        if (!future.isSuccess()) throw new IOException(action + " failed", future.cause());
+        if (!future.isSuccess()) {
+            Throwable cause = future.cause();
+            String detail = cause == null ? null : cause.getMessage();
+            throw new IOException(detail == null || detail.isEmpty() ? action + " failed" : action + " failed: " + detail, cause);
+        }
     }
 
     private static void initTcp(ChannelPipeline pipeline, int maxFrame) {
@@ -289,17 +397,21 @@ public final class NettyTransport {
         private final int maxFrame;
         private final Listener listener;
         private final Promise<Void> upgraded;
+        private final boolean server;
         private final AtomicInteger pendingWrites = new AtomicInteger();
         private final AtomicBoolean closing = new AtomicBoolean();
         private volatile boolean opened;
         private ScheduledFuture<?> upgradeDeadline;
+        private ScheduledFuture<?> helloDeadline;
 
-        PeerHandler(Channel channel, boolean webSocket, int maxFrame, Listener listener, Promise<Void> upgraded) {
+        PeerHandler(Channel channel, boolean webSocket, int maxFrame, Listener listener, Promise<Void> upgraded,
+                    boolean server) {
             this.channel = channel;
             this.webSocket = webSocket;
             this.maxFrame = maxFrame;
             this.listener = listener;
             this.upgraded = upgraded;
+            this.server = server;
         }
 
         @Override
@@ -327,6 +439,7 @@ public final class NettyTransport {
         private void open() {
             if (opened || closing.get() || !channel.isActive()) return;
             opened = true;
+            if (server) helloDeadline = channel.eventLoop().schedule(this::close, HELLO_TIMEOUT_MS, TimeUnit.MILLISECONDS);
             listener.opened(this);
         }
 
@@ -358,6 +471,7 @@ public final class NettyTransport {
         public void channelInactive(ChannelHandlerContext ctx) {
             closing.set(true);
             cancelUpgradeDeadline();
+            handshakeComplete();
             if (upgraded != null && !upgraded.isDone()) upgraded.tryFailure(new ClosedChannelException());
             if (opened) {
                 opened = false;
@@ -376,6 +490,28 @@ public final class NettyTransport {
             if (upgradeDeadline != null) {
                 upgradeDeadline.cancel(false);
                 upgradeDeadline = null;
+            }
+        }
+
+        @Override public boolean supportsStatusProbe() { return server; }
+
+        @Override public void handshakeComplete() {
+            if (server && !channel.eventLoop().inEventLoop()) {
+                if (!closing.get()) channel.eventLoop().execute(this::handshakeComplete);
+                return;
+            }
+            if (helloDeadline != null) {
+                helloDeadline.cancel(false);
+                helloDeadline = null;
+            }
+        }
+
+        @Override public void sendAndClose(byte[] payload) {
+            if (payload.length == 0 || payload.length > maxFrame) throw new IllegalArgumentException("Invalid payload length");
+            if (opened && closing.compareAndSet(false, true)) {
+                ByteBuf data = Unpooled.wrappedBuffer(payload);
+                channel.writeAndFlush(webSocket ? new BinaryWebSocketFrame(data) : data)
+                        .addListener(ChannelFutureListener.CLOSE);
             }
         }
 

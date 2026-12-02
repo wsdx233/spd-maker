@@ -370,6 +370,25 @@ loader-pc/build/install/spd-server/bin/spd-server \
 
 Windows 对应 `bin/spd-server.bat`。部署时可用 `:loader-pc:serverDistZip` 或 `:loader-pc:serverDistTar` 生成发行包，另提供对应的原版 JAR。服务端 Mod 放在该实例的 `mods/` 下。首个就绪玩家可单人开始，也可等待其他玩家；使用 `--transport ws` 时客户端地址为 `ws://<主机>:8766/spd`。默认仅绑定回环地址；对受信 LAN 才显式指定网卡地址，协议不提供玩家认证或加密。`--seed` 可固定种子，`--port 0` 可以让系统分配端口；启动日志打印实际地址。房间在内存运行，重启进程不会恢复联机存档。
 
+**公共服务器列表**：在联机大厅打开「公共服务器列表」查看缓存和逐步发现的房间。建房时选择「公开」会启用 P2P，并可在高级网络设置中填房间名、监听端口、公网端口和 FRP 地址。TCP/WS 公网端口需要独立转发；自动 UPnP 仅映射 P2P 使用的 UDP。双方均处于严格 NAT 且没有可用 IPv6 时，改用 FRP、公网端口映射或双方配置同一个兼容 SPDR 的自建 UDP 中继（项目只提供中继客户端）。Android 房主应让游戏保持前台。
+
+**独立服公开设置**：以下均为 `spd.server.*` JVM 属性，可通过 `JAVA_TOOL_OPTIONS` 传给 `spd-server`。
+
+- `public=true` 启用上榜；若没有显式 `--bind`，监听所有接口。`name` 设置公开房间名，`p2p=true` 另外开启 UDP/KCP。
+- `publicHost` 接收不带协议、端口的公网 IP 或 FRP 域名，`publicPort` 接收外部映射端口（默认实际监听端口；公共直连列表只接受 1024–65535）。若 `publicHost` 不是确认的本机出口，房主通过 Nostr 上榜，不从本机发布 BT 公告。`btAnnounce=false` 可主动禁用 BT 公告。
+- `nostrRelays`、`btTrackers`、`stunServers` 用逗号分隔覆盖默认池，填 `-` 禁用对应服务。`udpRelay` 是可选的 `host:port`。公开房间不提供玩家身份认证或游戏流量加密；公开 Nostr 信令也不是保密通道。
+
+**FRP VPS 独立 BT 通告**：在映射端口所在的公网 VPS 上，从 `spd-server` 安装目录执行（不需要原版游戏 JAR，也不启动游戏循环）：
+
+```sh
+java -Dspd.server.publicPort=18766 -Dspd.server.transport=tcp \
+  -cp builtin/mod-multiplayer.jar dev.spdmaker.mp.server.AnnounceOnly
+```
+
+如果使用已有的独立服启动流程，也可设 `spd.server.announceOnly=true` 切换为仅 BT 公告。通告的端口和 TCP/WS 类型需与对外的 FRP 转发一致。
+
+**公共发现与 P2P 本地验收**：`mp-protocol`、`mp-transport`、`mod-multiplayer` 共 87 个本地单测通过；PC 安装包及 `build/phase2/spd-kernel-debug.apk` 构建通过。APK 签名及合并后的 `INTERNET`、`ACCESS_NETWORK_STATE` 权限已验证。未运行模拟器；真实公网、跨 NAT、真机横竖屏和后台切换仍需实测。
+
 **v14 本地验收**：PC 客户端、独立服务端和 Android Debug APK 构建通过，Android 构建中的 Mixin 审计通过。双席 TCP 回归通过和平回合、改选、路线预览、分层推进、Wait Me 锁定及重连；无头夹具通过跳崖确认、强制坠落、归返秘卷、暗影斗篷和准备一击，以及投掷、魔杖的效果数据回归。
 
 Linux/Xvfb 桌面客户端和 Android 模拟器实测入房、队伍栏和逐格移动。固定种子夹具将玩家放到楼梯处，两端分别通过原版地图点击下楼：PC 播放原版过场进入第 2 层时 Android 仍在第 1 层；Android 随后也播放过场并在第 2 层会合。以画面和权威快照交叉核对。本次未重跑实体手机局域网或完整图形 Goo 战。

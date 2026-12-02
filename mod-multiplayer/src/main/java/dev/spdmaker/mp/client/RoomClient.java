@@ -5,11 +5,16 @@ import dev.spdmaker.bridge.HeroArchetypes;
 import dev.spdmaker.lua.LuaMods;
 import dev.spdmaker.lua.LuaRoomPacks;
 import dev.spdmaker.mp.RoomRules;
+import dev.spdmaker.mp.discovery.DiscoveryCache;
+import dev.spdmaker.mp.discovery.DiscoveryOptions;
+import dev.spdmaker.mp.discovery.P2pRooms;
 import dev.spdmaker.mp.protocol.Wire;
 import dev.spdmaker.mp.server.LocalMirror;
 import dev.spdmaker.mp.server.RoomServer;
 import dev.spdmaker.mp.transport.NettyTransport;
+import dev.spdmaker.mp.transport.nat.AddressGuard;
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.security.MessageDigest;
 import java.util.ArrayDeque;
@@ -23,10 +28,15 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 /** Render-thread owned client. I/O and validation never run game actions or install mods. */
 public final class RoomClient implements AutoCloseable {
     private static final long RETRY = TimeUnit.SECONDS.toNanos(2);
+    // Candidate gathering, signaling and punching take up to about 13 seconds together.
+    private static final long P2P_CONNECT_TIMEOUT = TimeUnit.SECONDS.toNanos(16);
+    private static final String GATHERING = "Gathering network…";
+    private static final String STRICT_NAT = "NAT traversal failed (strict NAT)";
     private static final long PING_INTERVAL = TimeUnit.SECONDS.toNanos(4);
     private static final long MARK_LIFETIME = TimeUnit.SECONDS.toNanos(3);
     private static final int LOG_LENGTH = 24;
@@ -35,6 +45,8 @@ public final class RoomClient implements AutoCloseable {
 
     private final URI uri;
     private final RoomServer localServer;
+    private final boolean p2p;
+    private final Dialer dialer;
     private final LuaMods.ClientRoom luaRoom;
     private final String version;
     private final String name;
@@ -79,6 +91,7 @@ public final class RoomClient implements AutoCloseable {
     private boolean welcomed;
     private boolean ready;
     private boolean joined;
+    private boolean everJoined;
     private boolean stopped;
     private Throwable protocolFailure;
 
@@ -88,8 +101,44 @@ public final class RoomClient implements AutoCloseable {
     }
 
     RoomClient(URI endpoint, String gameVersion, String name, int heroClass, RoomServer localServer) {
+        this(endpoint, gameVersion, name, heroClass, localServer, null, null, false);
+    }
+
+    RoomClient(URI endpoint, String gameVersion, String name, int heroClass, RoomServer localServer,
+               DiscoveryCache cache, DiscoveryOptions options, boolean publicAddress) {
+        this(endpoint, gameVersion, name, heroClass, localServer, (listener, stage) -> {
+            if (isP2p(endpoint)) {
+                return P2pRooms.connect(endpoint, cache == null ? DiscoveryCache.game() : cache,
+                        options == null ? DiscoveryOptions.defaults() : options, listener, stage);
+            }
+            if (!publicAddress) return NettyTransport.connect(endpoint, Wire.MAX_FRAME, listener);
+            DiscoveryCache trust = cache == null ? DiscoveryCache.game() : cache;
+            String host = endpoint.getHost();
+            if (host == null || trust.blocked(host)) throw new IOException("Public room address is not allowed");
+            for (InetSocketAddress safe : new AddressGuard().resolve(host, endpoint.getPort())) {
+                if (Thread.currentThread().isInterrupted()) throw new IOException("Room connection cancelled");
+                if (!trust.blocked(safe.getAddress().getHostAddress())) {
+                    return NettyTransport.connect(endpoint, safe, Wire.MAX_FRAME, listener);
+                }
+            }
+            throw new IOException("Public room address is not allowed");
+        });
+    }
+
+    @FunctionalInterface
+    interface Dialer {
+        NettyTransport.Endpoint connect(NettyTransport.Listener listener, Consumer<String> stage) throws IOException;
+    }
+
+    private static boolean isP2p(URI endpoint) {
+        return endpoint != null && "p2p".equalsIgnoreCase(endpoint.getScheme());
+    }
+
+    RoomClient(URI endpoint, String gameVersion, String name, int heroClass, RoomServer localServer, Dialer dialer) {
         this.localServer = localServer;
         uri = endpoint;
+        this.dialer = dialer;
+        p2p = localServer == null && isP2p(endpoint);
         version = RoomRules.gameVersion(gameVersion);
         this.name = name.trim();
         this.heroClass = heroClass;
@@ -199,17 +248,25 @@ public final class RoomClient implements AutoCloseable {
             return;
         }
         long now = System.nanoTime();
+        if (disconnectedAt != 0 && now - disconnectedAt >= RoomRules.RECONNECT_NANOS) {
+            fail("The reconnect window has expired");
+            return;
+        }
         if (attempt == null) {
-            if (now - disconnectedAt >= RoomRules.RECONNECT_NANOS) fail("The reconnect window has expired");
-            else if (now >= retryAt) connect(now);
+            if (now >= retryAt) connect(now);
             return;
         }
         try {
+            // Network callbacks publish only to their own attempt. Once room protocol starts,
+            // its status wins even if the dialer reports a late stage.
+            String stage = attempt.stage;
+            if (stage != null && !welcomed && !attempt.seatOffered) status = stage;
             for (int i = 0; attempt != null && i < 24; i++) {
                 Event event = attempt.events.poll();
                 if (event == null) break;
                 if (event.kind == Event.OPEN) {
                     peer = event.peer;
+                    if (p2p) deadline = now + RoomRules.PACK_DEADLINE_NANOS;
                     send(new Wire.Hello(Wire.VERSION, version, name, token, heroClass, archetypeId, luaRoom.requiredMods()));
                 } else if (event.kind == Event.CLOSED) {
                     offline(now, "Disconnected");
@@ -242,8 +299,8 @@ public final class RoomClient implements AutoCloseable {
             }
             if (attempt == null) return;
             if (attempt.failure != null) {
-                if (attempt.failure instanceof IllegalArgumentException) fail("Expected tcp://host:port or ws://host:port/spd");
-                else offline(now, "Cannot reach the room");
+                if (!p2p && attempt.failure instanceof IllegalArgumentException) fail("Expected tcp://host:port or ws://host:port/spd");
+                else offline(now, STRICT_NAT.equals(attempt.stage) ? STRICT_NAT : "Cannot reach the room");
                 return;
             }
             if (download != null && download.validating && download.done) finishDownload();
@@ -272,6 +329,7 @@ public final class RoomClient implements AutoCloseable {
             if (packet instanceof Wire.SeatOffer) {
                 if (!token.isEmpty()) throw new IOException("Unexpected seat offer during resume");
                 seatOffer = ((Wire.SeatOffer) packet).seats;
+                attempt.seatOffered = true;
                 deadline = now + RoomRules.PACK_DEADLINE_NANOS;
                 status = "Choose a vacant hero";
                 return;
@@ -331,6 +389,7 @@ public final class RoomClient implements AutoCloseable {
                     snapshotReceived = now;
                 }
                 joined = true;
+                everJoined = true;
                 disconnectedAt = 0;
             } else if (packet instanceof Wire.Prompt && joined && !inLobby()) {
                 Wire.Prompt next = (Wire.Prompt) packet;
@@ -535,17 +594,15 @@ public final class RoomClient implements AutoCloseable {
     private void connect(long now) {
         Attempt opening = new Attempt(local(), luaRoom.requiredMods());
         attempt = opening;
-        deadline = now + RoomRules.PACK_DEADLINE_NANOS;
-        if (local()) opening.connect(uri, localServer);
-        else {
-            opening.decoder.start();
-            background("spd-room-connect", () -> opening.connect(uri, null));
-        }
+        deadline = now + (p2p ? P2P_CONNECT_TIMEOUT : RoomRules.PACK_DEADLINE_NANOS);
+        if (p2p) status = GATHERING;
+        if (local()) opening.connect((listener, stage) -> localServer.connectLocal(opening));
+        else opening.start(dialer);
     }
 
     private void offline(long now, String cause) {
         resetConnection();
-        if (!token.isEmpty()) {
+        if (everJoined) {
             if (disconnectedAt == 0) disconnectedAt = now;
             status = cause + "; reconnecting";
             retryAt = now + RETRY;
@@ -646,8 +703,11 @@ public final class RoomClient implements AutoCloseable {
         private final Thread decoder;
         private final Map<String, String> requiredMods;
         volatile Exception failure;
+        volatile String stage;
+        boolean seatOffered; // Render thread only.
         volatile int decodingMirrorRevision;
         private volatile boolean cancelled;
+        private Thread connector;
         private NettyTransport.Endpoint endpoint;
 
         Attempt(boolean local, Map<String, String> requiredMods) {
@@ -709,27 +769,42 @@ public final class RoomClient implements AutoCloseable {
             }
         }
 
-        void connect(URI uri, RoomServer localServer) {
+        void start(Dialer dialer) {
+            decoder.start();
+            connector = new Thread(() -> connect(dialer), "spd-room-connect");
+            connector.setDaemon(true);
+            connector.start();
+        }
+
+        void connect(Dialer dialer) {
             try {
-                NettyTransport.Endpoint opened = localServer == null ? NettyTransport.connect(uri, Wire.MAX_FRAME, this)
-                        : localServer.connectLocal(this);
+                NettyTransport.Endpoint opened = dialer.connect(this, text -> stage = text);
                 synchronized (this) {
-                    if (cancelled) opened.close();
-                    else endpoint = opened;
+                    if (!cancelled) {
+                        endpoint = opened;
+                        return;
+                    }
                 }
+                opened.close();
             } catch (IOException | RuntimeException e) {
                 failure = e;
             }
         }
 
-        synchronized void close() {
-            cancelled = true;
+        void close() {
+            NettyTransport.Endpoint opened;
+            synchronized (this) {
+                cancelled = true;
+                opened = endpoint;
+                endpoint = null;
+            }
+            if (connector != null) connector.interrupt();
             if (decoder != null) {
                 decoder.interrupt();
                 raw.clear();
             }
-            if (endpoint != null) endpoint.close();
             events.clear();
+            if (opened != null) opened.close();
         }
 
         @Override public void opened(NettyTransport.Peer peer) { enqueue(peer, Event.OPEN, null); }

@@ -2,5 +2,6 @@ plugins { id 'java-library' }
 apply from: rootProject.file('gradle/pc-java.gradle')
 
 dependencies {
-    implementation 'io.netty:netty-codec-http:4.1.141.Final'
+    api 'io.netty:netty-codec-http:4.1.141.Final'
+    testImplementation 'junit:junit:4.13.2'
 }

@@ -1,6 +1,7 @@
 package dev.spdmaker.mp.protocol;
 
 import java.net.URI;
+import java.util.regex.Pattern;
 import java.util.zip.CRC32;
 
 /** Room addresses and copyable LAN invites. An invite is not a credential. */
@@ -9,16 +10,18 @@ public final class RoomAddress {
     private static final String DIGITS = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
     private static final int CHECK_BITS = 11;
     private static final int CHECK_MASK = (1 << CHECK_BITS) - 1;
+    private static final Pattern P2P_KEY = Pattern.compile("[0-9a-f]{64}");
 
     private RoomAddress() { }
 
+    /** Accepts direct endpoints (IPv6 literals must be bracketed), LAN invites and internal P2P targets. */
     public static URI parse(String address) {
         String text = address.trim();
         if (text.indexOf(':') < 0 && text.regionMatches(true, 0, PREFIX, 0, PREFIX.length())) return decode(text);
         if (text.length() <= 180) {
             try {
                 URI uri = URI.create(text.contains("://") ? text : "tcp://" + text);
-                if (valid(uri)) return uri;
+                if (valid(uri) || p2p(uri)) return uri;
             } catch (IllegalArgumentException ignored) { }
         }
         throw new IllegalArgumentException("Use an SPD invite code, host:port, tcp://host:port or ws://host:port/spd.");
@@ -68,6 +71,12 @@ public final class RoomAddress {
                 && uri.getPort() > 0 && uri.getPort() <= 65535 && uri.getRawUserInfo() == null
                 && uri.getRawQuery() == null && uri.getRawFragment() == null
                 && (websocket(uri) ? "/spd".equals(uri.getRawPath()) : "".equals(uri.getRawPath()));
+    }
+
+    private static boolean p2p(URI uri) {
+        String key = uri.getRawAuthority();
+        return "p2p".equals(uri.getScheme()) && key != null && P2P_KEY.matcher(key).matches()
+                && "".equals(uri.getRawPath()) && uri.getRawQuery() == null && uri.getRawFragment() == null;
     }
 
     private static boolean websocket(URI uri) { return "ws".equals(uri.getScheme()); }

@@ -11,8 +11,11 @@ public final class ServerBootstrap {
     private static final Set<String> OPTIONS = Set.of("--game", "--instance", "--bind", "--port", "--transport", "--seed", "--mode");
     private static final String USAGE = "Usage: spd-server --game FILE --instance DIR"
             + " [--bind ADDRESS] [--port PORT] [--transport tcp|ws] [--seed LONG] [--mode group|split]\n"
-            + "Defaults: 127.0.0.1, port 8766, tcp, random seed, group floors. Port 0 chooses a free port.\n"
-            + "Use non-loopback binding only on a trusted network; rooms are not authenticated or encrypted.";
+            + "Defaults: 127.0.0.1 (all interfaces with -Dspd.server.public=true), port 8766, tcp, random seed, group floors.\n"
+            + "Port 0 chooses a free port. Rooms are not authenticated or encrypted.\n"
+            + "Pass discovery settings as spd.server.* JVM properties (e.g. via JAVA_TOOL_OPTIONS).\n"
+            + "Standalone BitTorrent (from the distribution root, no game JAR needed):\n"
+            + "  java -cp builtin/mod-multiplayer.jar dev.spdmaker.mp.server.AnnounceOnly";
 
     private ServerBootstrap() { }
 
@@ -49,7 +52,7 @@ public final class ServerBootstrap {
         result.put("spd.server", "true");
         result.put("spd.gameJar", path(options, "--game"));
         result.put("spd.gamedir", path(options, "--instance"));
-        result.put("spd.server.bind", options.getOrDefault("--bind", "127.0.0.1"));
+        if (options.containsKey("--bind")) result.put("spd.server.bind", options.get("--bind"));
         String transport = options.getOrDefault("--transport", "tcp");
         if (!transport.equals("tcp") && !transport.equals("ws")) throw new IllegalArgumentException("Expected tcp or ws");
         result.put("spd.server.transport", transport);

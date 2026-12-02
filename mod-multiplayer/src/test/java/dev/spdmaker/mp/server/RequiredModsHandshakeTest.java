@@ -1,6 +1,6 @@
 package dev.spdmaker.mp.server;
 
-import dev.spdmaker.api.ModRuntime;
+import dev.spdmaker.mp.LobbyTestFixture;
 import dev.spdmaker.mp.RoomRules;
 import dev.spdmaker.mp.protocol.Wire;
 import dev.spdmaker.mp.transport.NettyTransport;
@@ -29,7 +29,7 @@ public class RequiredModsHandshakeTest {
     }
 
     @Test public void localHandshakeChecksProtocolAndModsBeforeSeatsAndChecksResumesAgain() throws IOException {
-        ModRuntime.freeze();
+        LobbyTestFixture.prepareRegistry();
         try (RoomServer server = RoomServer.listen(new InetSocketAddress("127.0.0.1", 0), false,
                 GAME_VERSION, Wire.Mode.SPLIT)) {
             List<Wire.Packet> old = attempt(server, 31, "", Map.of());

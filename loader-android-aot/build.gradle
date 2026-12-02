@@ -112,7 +112,8 @@ def runtimeJar = tasks.register('kernelRuntimeJar', Jar) {
     }
     from(zipTree(new File(dist, 'builtin/mod-multiplayer.jar'))) {
         include 'dev/spdmaker/mp/**/*.class', 'dev/spdmaker/mp/**/*.properties', 'io/netty/**/*.class', 'META-INF/LICENSE*', 'META-INF/NOTICE*'
-        exclude 'dev/spdmaker/mp/server/HeadlessRoom*.class'
+        exclude 'dev/spdmaker/mp/server/HeadlessRoom*.class', 'dev/spdmaker/mp/server/HeadlessSettings*.class',
+                'dev/spdmaker/mp/server/AnnounceOnly*.class'
     }
     from(portableLua)
 }

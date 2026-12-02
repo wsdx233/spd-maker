@@ -1,10 +1,18 @@
 package dev.spdmaker.mp.client;
 
 import com.shatteredpixel.shatteredpixeldungeon.messages.Languages;
+import dev.spdmaker.api.Names;
+import dev.spdmaker.mp.discovery.ServerListing;
+import dev.spdmaker.mp.discovery.ServerPublisher;
 import org.junit.After;
 import org.junit.Test;
 
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Locale;
+import java.util.Properties;
 
 import static org.junit.Assert.*;
 
@@ -48,5 +56,35 @@ public final class RoomMessagesTest {
         assertEquals("Reviving this teammate takes 2 turns.", RoomMessages.promptBody("Reviving this teammate takes 2 turns."));
         assertEquals("Bob was revived by Alice.", RoomMessages.notice("Bob was revived by Alice."));
         assertEquals("Only the room leader can start", RoomMessages.notice("Only the room leader can start"));
+    }
+
+    @Test public void messageBundlesUseValidLowercaseContentKeys() throws Exception {
+        Properties en = loadBundle("/dev/spdmaker/mp/messages/room.properties");
+        Properties zh = loadBundle("/dev/spdmaker/mp/messages/room_zh_CN.properties");
+        assertEquals("English and Chinese message keys must match", en.stringPropertyNames(), zh.stringPropertyNames());
+        for (String key : en.stringPropertyNames()) {
+            assertTrue("Invalid ModContext message key: " + key, Names.isContentKey(key));
+        }
+        for (ServerListing.NatHint hint : ServerListing.NatHint.values()) {
+            assertTrue("Missing route key for " + hint, en.containsKey("route_" + hint.name().toLowerCase(Locale.ROOT)));
+        }
+        for (ServerPublisher.State state : ServerPublisher.State.values()) {
+            assertTrue("Missing public status key for " + state, en.containsKey("public_" + state.name().toLowerCase(Locale.ROOT)));
+        }
+        assertTrue(en.containsKey("verify_cached"));
+        assertTrue(en.containsKey("verify_unverified"));
+        assertTrue(en.containsKey("verify_signed"));
+        assertTrue(en.containsKey("verify_verified"));
+    }
+
+    private static Properties loadBundle(String path) throws Exception {
+        Properties props = new Properties();
+        try (InputStream raw = RoomMessagesTest.class.getResourceAsStream(path)) {
+            assertNotNull("Missing message bundle " + path, raw);
+            try (InputStreamReader in = new InputStreamReader(raw, StandardCharsets.UTF_8)) {
+                props.load(in);
+            }
+        }
+        return props;
     }
 }

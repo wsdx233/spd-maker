@@ -42,6 +42,10 @@ import dev.spdmaker.mp.protocol.Wire;
 import dev.spdmaker.mp.server.DungeonWorld;
 import dev.spdmaker.mp.server.MultiplayerSave;
 import dev.spdmaker.mp.server.RoomServer;
+import dev.spdmaker.mp.discovery.DiscoveryCache;
+import dev.spdmaker.mp.discovery.DiscoveryOptions;
+import dev.spdmaker.mp.discovery.PublicRoomOptions;
+import dev.spdmaker.mp.discovery.ServerPublisher;
 
 import java.io.IOException;
 import java.net.Inet4Address;
@@ -76,6 +80,10 @@ public final class RoomScene extends PixelScene {
     private boolean showingLobby, showingCreateTab, sideBySide;
     private Action name, endpoint, paste, hero, scope, transport, mode, combatMode, host, loadSave, join, joinTab, createTab;
     private Action start, invite, chat;
+    private Action browse, advanced;
+    private RenderedTextBlock publicStatus, publicHint;
+    private String lastPublicStatus;
+    private int setupWidth, lobbyWidth;
     private Slot[] slots;
     private RenderedTextBlock setupStatus, status, stats, modeLabel, latest, previous;
     private Wire.Snapshot shown;
@@ -174,6 +182,7 @@ public final class RoomScene extends PixelScene {
             view.destroy();
         }
         showingLobby = lobby;
+        lastPublicStatus = null;
         showingCreateTab = state.createTab;
         shown = null;
         shownPacks = -1;
@@ -188,10 +197,10 @@ public final class RoomScene extends PixelScene {
 
         int cols = width >= 272 ? 4 : 2;
         int slotRows = (Wire.MAX_PLAYERS + cols - 1) / cols;
-        int rosterExtent = LOBBY_HEADER + (SLOT_HEIGHT + GAP) * slotRows;
+        int rosterExtent = LOBBY_HEADER + (lobby && state.publishing ? 26 : 0) + (SLOT_HEIGHT + GAP) * slotRows;
         boolean compact = lobby && rosterExtent + 58 > height;
-        int extent = lobby ? rosterExtent + (compact ? 41 : 58) : (sideBySide ? 130 : 150);
-        Component content = new Component();
+        int extent = lobby ? rosterExtent + (compact ? 41 : 58) : (sideBySide ? 151 : 171);
+        ScrollContent content = new ScrollContent();
         boolean scroll = extent > height;
         int x = scroll ? 0 : left;
         int y = scroll ? 0 : top + Math.min(16, (height - extent) / 4);
@@ -200,7 +209,7 @@ public final class RoomScene extends PixelScene {
         else createSetup(content, x, y, w);
         if (scroll) {
             content.setSize(width, extent);
-            ScrollPane pane = new ScrollPane(content);
+            ScrollPane pane = scrollPane(content);
             view = pane;
             addToFront(view);
             pane.setRect(left, top, width, height);
@@ -211,6 +220,7 @@ public final class RoomScene extends PixelScene {
     }
 
     private void createSetup(Group group, int x, int y, int w) {
+        setupWidth = w;
         card(group, Chrome.Type.TOAST_TR_HEAVY, x, y, w, 36);
         Image identityAvatar = avatar(state.hero, 0);
         identityAvatar.scale.set(2);
@@ -227,6 +237,7 @@ public final class RoomScene extends PixelScene {
         y += 36 + GAP;
         joinTab = createTab = null;
         endpoint = paste = join = scope = transport = mode = combatMode = host = loadSave = null;
+        browse = advanced = null;
         if (sideBySide) {
             int panel = (w - GAP) / 2;
             createJoinCard(group, x, y, panel, true);
@@ -242,13 +253,13 @@ public final class RoomScene extends PixelScene {
             if (state.createTab) createHostCard(group, x, y, w, false);
             else createJoinCard(group, x, y, w, false);
         }
-        y += 73 + GAP;
+        y += 93 + GAP;
         card(group, Chrome.Type.TOAST_TR, x, y, w, 15);
         setupStatus = label(group, 6, WARM, x + 5, y + 4);
     }
 
     private void createJoinCard(Group group, int x, int y, int w, boolean heading) {
-        card(group, Chrome.Type.TOAST_TR, x, y, w, 73);
+        card(group, Chrome.Type.TOAST_TR, x, y, w, 93);
         if (heading) line(group, t("join_room"), 8, GOLD, x + 5, y + 5, w - 10);
         else line(group, t("address"), 7, GOLD, x + 5, y + 6, w - 10);
         line(group, t(heading ? "address" : "join_hint"), 6, MUTED, x + 5, y + 17, w - 10);
@@ -259,10 +270,11 @@ public final class RoomScene extends PixelScene {
         join = button(group, t("join_room"), Icons.RIGHTARROW, t("join_tip"), this::confirmJoin,
                 x + 4, y + 50, w - 8, 19);
         join.accent(true);
+        browse = button(group, t("server_list"), null, null, this::openBrowser, x + 4, y + 72, w - 8, BUTTON);
     }
 
     private void createHostCard(Group group, int x, int y, int w, boolean heading) {
-        card(group, Chrome.Type.TOAST_TR, x, y, w, 73);
+        card(group, Chrome.Type.TOAST_TR, x, y, w, 93);
         line(group, t(heading ? "create_room" : "host_options"), 8, GOLD, x + 5, y + 5, w - 10);
         line(group, t("host_hint"), 6, MUTED, x + 5, y + 17, w - 10);
         int half = (w - 11) / 2;
@@ -279,9 +291,12 @@ public final class RoomScene extends PixelScene {
         host.accent(true);
         loadSave = button(group, t("mp_saves"), Icons.DATA, t("mp_saves_tip"), this::openLoadSaves,
                 x + 7 + half, y + 56, w - half - 11, 15);
+        advanced = button(group, t("network_settings"), null, null, () -> networkSettings(true),
+                x + 4, y + 73, w - 8, BUTTON);
     }
 
     private void createRoom(Group group, int x, int y, int w, int cols, boolean compact) {
+        lobbyWidth = w;
         card(group, Chrome.Type.TOAST_TR_HEAVY, x, y, w, LOBBY_HEADER - GAP);
         int badgeW = 34;
         status = label(group, 7, GOLD, x + 5, y + 4);
@@ -291,6 +306,12 @@ public final class RoomScene extends PixelScene {
         line(group, endpoint, 6, MUTED, x + 5, y + 14, w - 10);
         stats = label(group, 6, INK, x + 5, y + 23);
         y += LOBBY_HEADER;
+        if (state.publishing) {
+            card(group, Chrome.Type.TOAST_TR, x, y, w, 23);
+            publicStatus = label(group, 6, GOLD, x + 5, y + 4);
+            publicHint = label(group, 6, MUTED, x + 5, y + 13);
+            y += 26;
+        }
 
         slots = new Slot[Wire.MAX_PLAYERS];
         for (int i = 0; i < slots.length; i++) {
@@ -449,7 +470,10 @@ public final class RoomScene extends PixelScene {
 
     private void selectMode() {
         show(new Options(t("floor_rules"), t("floor_hint"),
-                index -> state.mode = index == 1 ? Wire.Mode.SPLIT : Wire.Mode.GROUP,
+                index -> {
+                    state.mode = index == 1 ? Wire.Mode.SPLIT : Wire.Mode.GROUP;
+                    state.network.put("split", index == 1);
+                },
                 t("group_floors"), t("split_floors")));
     }
 
@@ -460,8 +484,117 @@ public final class RoomScene extends PixelScene {
     }
 
     private void selectScope() {
-        show(new Options(t("visibility"), t("visibility_hint"), index -> state.lan = index == 1,
-                t("local_only"), t("allow_lan")));
+        show(new Options(t("visibility"), t("public_visibility_hint"), index -> {
+            state.lan = index == 1;
+            state.network.listed = index == 2;
+            state.network.put("listed", state.network.listed);
+        }, t("local_only"), t("allow_lan"), t("public_listed")));
+    }
+
+    private void openBrowser() {
+        if (state.closed || state.binding || state.client != null || state.browser != null) return;
+        try {
+            DiscoveryOptions options = state.network.discovery();
+            DiscoveryCache cache = DiscoveryCache.game();
+            state.browser = new PublicRoomBrowser(cache, options, room -> {
+                URI address = room.endpoint();
+                if (address == null) return;
+                String prompt = t("connect_to", address.toASCIIString()) + "\n\n" + t("join_warning");
+                URI fallback = room.p2pEndpoint();
+                if (fallback != null && !fallback.equals(address)) {
+                    show(new Options(t("confirm_join"), prompt, choice -> {
+                        if (choice < 2) state.connect(choice == 0 ? address : fallback, cache, options, true);
+                    }, t("join_direct"), t("join_p2p"), t("cancel")));
+                } else {
+                    show(new Options(t("confirm_join"), prompt, choice -> {
+                        if (choice == 0) state.connect(address, cache, options, true);
+                    }, t("allow_join"), t("cancel")));
+                }
+            }, () -> networkSettings(false), () -> state.browser = null);
+            show(state.browser);
+            state.browser.start();
+        } catch (RuntimeException e) {
+            show(new Options(t("server_list"), t("network_invalid"), choice -> { }, t("close")));
+        }
+    }
+
+    private void networkSettings(boolean hosting) {
+        RoomPrefs.Network prefs = state.network;
+        List<String> labels = new java.util.ArrayList<>();
+        List<Runnable> actions = new java.util.ArrayList<>();
+        if (hosting) {
+            setting(labels, actions, hosting, "room_name", prefs.name, 96, value -> {
+                if (!value.isEmpty() && !RoomRules.name(value)) throw new IllegalArgumentException();
+                prefs.name = value;
+            });
+            setting(labels, actions, hosting, "local_port", prefs.localPort == 0 ? "" : Integer.toString(prefs.localPort), 5,
+                    value -> prefs.localPort = port(value));
+            setting(labels, actions, hosting, "public_port", prefs.publicPort == 0 ? "" : Integer.toString(prefs.publicPort), 5,
+                    value -> {
+                        int port = port(value);
+                        if (port != 0 && port < 1024) throw new IllegalArgumentException();
+                        prefs.publicPort = port;
+                    });
+            setting(labels, actions, hosting, "public_host", prefs.host, 253, value -> {
+                new PublicRoomOptions(state.name, value, 0, prefs.p2p, prefs.bt, prefs.discovery());
+                prefs.host = value;
+            });
+            labels.add(t(prefs.p2p ? "p2p_enabled" : "p2p_disabled"));
+            actions.add(() -> {
+                prefs.p2p = !prefs.p2p;
+                prefs.put("p2p", prefs.p2p);
+                networkSettings(true);
+            });
+            labels.add(t(prefs.bt ? "bt_enabled" : "bt_disabled"));
+            actions.add(() -> {
+                prefs.bt = !prefs.bt;
+                prefs.put("bt", prefs.bt);
+                networkSettings(true);
+            });
+        }
+        setting(labels, actions, hosting, "relays", prefs.relays, 1024, value -> {
+            DiscoveryOptions.parse(value, prefs.trackers, prefs.stun, prefs.udpRelay);
+            prefs.relays = value;
+        });
+        setting(labels, actions, hosting, "trackers", prefs.trackers, 1024, value -> {
+            DiscoveryOptions.parse(prefs.relays, value, prefs.stun, prefs.udpRelay);
+            prefs.trackers = value;
+        });
+        setting(labels, actions, hosting, "stun", prefs.stun, 1024, value -> {
+            DiscoveryOptions.parse(prefs.relays, prefs.trackers, value, prefs.udpRelay);
+            prefs.stun = value;
+        });
+        setting(labels, actions, hosting, "udp_relay", prefs.udpRelay, 253, value -> {
+            DiscoveryOptions.parse(prefs.relays, prefs.trackers, prefs.stun, value);
+            prefs.udpRelay = value;
+        });
+        if (!hosting) {
+            labels.add(t("server_list"));
+            actions.add(this::openBrowser);
+        }
+        show(new RoomUi.Settings(t("network_settings"), labels.toArray(new String[0]), actions.toArray(new Runnable[0])));
+    }
+
+    private void setting(List<String> labels, List<Runnable> actions, boolean hosting, String key,
+                         String value, int limit, Consumer<String> change) {
+        labels.add(t(key));
+        actions.add(() -> input(t(key), t(key + "_hint"), value, limit, t("save"), edited -> {
+            try {
+                change.accept(edited);
+                if ("local_port".equals(key) || "public_port".equals(key)) state.network.put(key, port(edited));
+                else state.network.put("room_name".equals(key) ? "name" : key, edited);
+                networkSettings(hosting);
+            } catch (IllegalArgumentException e) {
+                show(new Options(t(key), t("network_invalid"), index -> networkSettings(hosting), t("close")));
+            }
+        }));
+    }
+
+    private static int port(String value) {
+        if (!value.isEmpty() && !value.matches("[0-9]{1,5}")) throw new IllegalArgumentException();
+        int port = value.isEmpty() ? 0 : Integer.parseInt(value);
+        if (port < 0 || port > 65535) throw new IllegalArgumentException();
+        return port;
     }
 
     private void confirmJoin() {
@@ -487,6 +620,11 @@ public final class RoomScene extends PixelScene {
     }
 
     private void host() {
+        if (state.network.listed) {
+            show(new Options(t("confirm_host"), t("public_host_warning"),
+                    index -> { if (index == 0) state.host(); }, t("public_listed"), t("cancel")));
+            return;
+        }
         if (state.lan) {
             show(new Options(t("confirm_host"), t("host_warning"),
                     index -> { if (index == 0) state.host(); }, t("host_lan"), t("cancel")));
@@ -503,6 +641,11 @@ public final class RoomScene extends PixelScene {
     }
 
     private void hostFromSave(MultiplayerSave.Summary summary) {
+        if (state.network.listed) {
+            show(new Options(t("confirm_host"), t("public_host_warning"),
+                    index -> { if (index == 0) state.hostFromSave(summary); }, t("public_listed"), t("cancel")));
+            return;
+        }
         if (state.lan) {
             show(new Options(t("confirm_host"), t("host_warning"),
                     index -> { if (index == 0) state.hostFromSave(summary); }, t("host_lan"), t("cancel")));
@@ -646,8 +789,21 @@ public final class RoomScene extends PixelScene {
         RoomClient client = state.client;
         if (client == null || !client.joined()) return;
         String code = currentInviteCode();
+        String identity = state.server == null ? null : state.server.publicIdentity();
+        if (identity != null) {
+            if (code.isEmpty()) {
+                shareP2p(identity);
+            } else {
+                show(new Options(t("share"), t("share_code_hint"), choice -> {
+                    if (choice == 0) Gdx.app.getClipboard().setContents(code);
+                    if (choice == 1) shareP2p(identity);
+                }, t("copy_code"), t("p2p_invite"), t("close")));
+            }
+            return;
+        }
         if (state.server != null && code.isEmpty()) {
-            show(new Options(t("share"), t(state.lan ? "share_no_address" : "share_local"), index -> { }, t("close")));
+            show(new Options(t("share"), t(state.lan || state.publishing ? "share_no_address" : "share_local"),
+                    index -> { }, t("close")));
             return;
         }
         boolean isCode = !code.isEmpty();
@@ -656,6 +812,13 @@ public final class RoomScene extends PixelScene {
                 + t(isCode ? "share_code_hint" : "share_address_hint"), index -> {
             if (index == 0) Gdx.app.getClipboard().setContents(value);
         }, t(isCode ? "copy_code" : "copy_address"), t("close")));
+    }
+
+    private void shareP2p(String identity) {
+        String value = "p2p://" + identity;
+        show(new Options(t("p2p_invite"), value + "\n\n" + t("p2p_invite_hint"), index -> {
+            if (index == 0) Gdx.app.getClipboard().setContents(value);
+        }, t("copy_address"), t("close")));
     }
 
     private void openChat() {
@@ -705,12 +868,14 @@ public final class RoomScene extends PixelScene {
             endpoint.enabled(enabled);
             paste.enabled(enabled);
             join.enabled(enabled);
+            browse.enabled(enabled);
         }
         if (host != null) {
-            int options = (state.lan ? 1 : 0) | (state.websocket ? 2 : 0) | (state.mode == Wire.Mode.SPLIT ? 4 : 0)
+            int options = (state.network.listed ? 16 : 0) | (state.lan ? 1 : 0)
+                    | (state.websocket ? 2 : 0) | (state.mode == Wire.Mode.SPLIT ? 4 : 0)
                     | (state.combatMode == DungeonWorld.CombatMode.SYNC ? 8 : 0);
             if (!setupRefreshed || options != shownHostOptions) {
-                scope.text(t(state.lan ? "lan" : "local_only"));
+                scope.text(t(state.network.listed ? "public_listed" : state.lan ? "lan" : "local_only"));
                 transport.text(state.websocket ? "WebSocket" : "TCP");
                 mode.text(t(state.mode == Wire.Mode.SPLIT ? "split" : "group"));
                 combatMode.text(t(state.combatMode == DungeonWorld.CombatMode.SYNC ? "combat_sync" : "combat_flow"));
@@ -721,13 +886,14 @@ public final class RoomScene extends PixelScene {
             mode.enabled(enabled);
             combatMode.enabled(enabled);
             host.enabled(enabled);
+            advanced.enabled(enabled);
             if (loadSave != null) loadSave.enabled(enabled);
         }
         if (!setupRefreshed || shownFeedback != state.infoArgs) {
             shownFeedback = state.infoArgs;
             String message = state.info == null ? t("setup_ready") : t(state.info, state.infoArgs);
             setupStatus.hardlight(state.info == null || "address_pasted".equals(state.info) ? COOL : WARM);
-            fit(setupStatus, message, width - 13);
+            fit(setupStatus, message, setupWidth - 13);
         }
         setupRefreshed = true;
     }
@@ -750,6 +916,19 @@ public final class RoomScene extends PixelScene {
         invite.enabled(ready);
         chat.enabled(ready);
 
+        if (state.publishing && state.server != null) {
+            ServerPublisher.State publication = state.server.publicStatus();
+            boolean masked = state.server.publicBtSkipped();
+            String publicationKey = masked && publication == ServerPublisher.State.FRP
+                    ? "public_frp_mask" : "public_" + publication.name().toLowerCase(Locale.ROOT);
+            if (!publicationKey.equals(lastPublicStatus)) {
+                lastPublicStatus = publicationKey;
+                fit(publicStatus, t(publicationKey), lobbyWidth - 10);
+                String hint = Gdx.app.getType() == Application.ApplicationType.Android ? "public_foreground"
+                        : masked ? "public_bt_skipped" : "";
+                fit(publicHint, hint.isEmpty() ? "" : t(hint), lobbyWidth - 10);
+            }
+        }
         String failure = state.server == null ? null : state.server.failure();
         String currentStatus = failure != null ? failure : client.status();
         if (!Objects.equals(lastStatus, currentStatus)) {
@@ -914,6 +1093,12 @@ public final class RoomScene extends PixelScene {
         }
         switch (status) {
             case "Connecting": return t("connecting");
+            case "Gathering network…": return t("p2p_gathering");
+            case "Signaling host…": return t("p2p_signaling");
+            case "Punching NAT…": return t("p2p_punching");
+            case "Connected via IPv6": return t("p2p_connected_ipv6");
+            case "Connected via P2P": return t("p2p_connected");
+            case "NAT traversal failed (strict NAT)": return t("p2p_strict");
             case "Lobby": return t("lobby");
             case "Playing": return t("preparing");
             case "Defeated": return HudText.text("defeat_title");
@@ -953,6 +1138,7 @@ public final class RoomScene extends PixelScene {
     }
 
     @Override public void destroy() {
+        state.closeBrowser();
         KeyEvent.removeKeyListener(escape);
         super.destroy();
     }
@@ -985,6 +1171,9 @@ public final class RoomScene extends PixelScene {
         private RoomServer server;
         private RoomClient client;
         private boolean closed, binding;
+        private final RoomPrefs.Network network = new RoomPrefs.Network();
+        private PublicRoomBrowser browser;
+        private boolean publishing;
         private String name, endpoint = "127.0.0.1:" + PORT, info, hostAddress = "";
         private Object[] infoArgs;
         private String inviteCode = "";
@@ -997,6 +1186,7 @@ public final class RoomScene extends PixelScene {
             this.app = app;
             name = RoomPrefs.loadOrCreateName(t("default_player"));
             hero = RoomPrefs.loadHero();
+            if (network.split) mode = Wire.Mode.SPLIT;
             app.addLifecycleListener(this);
         }
 
@@ -1025,10 +1215,19 @@ public final class RoomScene extends PixelScene {
         }
 
         void connect(URI address) {
+            connect(address, null, null, false);
+        }
+
+        void connect(URI address, DiscoveryCache cache, DiscoveryOptions options, boolean publicAddress) {
             if (closed || binding || client != null) return;
+            closeBrowser();
             try {
                 Authority.prepareLobby();
-                client = new RoomClient(address, Game.version, name, hero, server);
+                if ("p2p".equalsIgnoreCase(address.getScheme()) && cache == null) {
+                    cache = DiscoveryCache.game();
+                    options = network.discovery();
+                }
+                client = new RoomClient(address, Game.version, name, hero, server, cache, options, publicAddress);
             } catch (RuntimeException e) {
                 feedback("connect_failed", localizedStatus(Objects.toString(e.getMessage(), e.getClass().getSimpleName())));
                 if (server != null) { server.close(); server = null; }
@@ -1082,9 +1281,20 @@ public final class RoomScene extends PixelScene {
 
         private void hostInternal(MultiplayerSave.Summary saveSummary) {
             if (closed || binding || client != null) return;
+            final PublicRoomOptions publication;
+            final DiscoveryCache cache;
+            try {
+                publication = network.listed ? network.publication(name) : null;
+                cache = publication == null ? null : DiscoveryCache.game();
+            } catch (RuntimeException e) {
+                feedback("network_invalid");
+                return;
+            }
             binding = true;
-            feedback(saveSummary == null ? "opening_port" : "loading_save", saveSummary == null ? PORT : display(saveSummary.name, 20));
-            final boolean useWs = websocket, useLan = lan;
+            final int listenPort = network.localPort == 0 ? PORT : network.localPort;
+            feedback(saveSummary == null ? "opening_port" : "loading_save",
+                    saveSummary == null ? listenPort : display(saveSummary.name, 20));
+            final boolean useWs = websocket, useLan = lan || publication != null;
             final Wire.Mode floorMode = saveSummary == null ? mode : saveSummary.mode;
             final DungeonWorld.CombatMode rhythm = saveSummary == null ? combatMode : saveSummary.combatMode;
             final String version = Game.version;
@@ -1092,9 +1302,10 @@ public final class RoomScene extends PixelScene {
                 String lanAddress = useLan ? firstLanAddress() : null;
                 try {
                     MultiplayerSave.Loaded loaded = saveSummary == null ? null : MultiplayerSave.load(saveSummary.id);
-                    RoomServer bound = RoomServer.listen(new InetSocketAddress(useLan ? "0.0.0.0" : "127.0.0.1", PORT),
+                    RoomServer bound = RoomServer.listen(
+                            useLan ? new InetSocketAddress(listenPort) : new InetSocketAddress("127.0.0.1", listenPort),
                             useWs, version, floorMode, rhythm);
-                    app.postRunnable(() -> finishHost(bound, useWs, useLan, lanAddress, loaded));
+                    app.postRunnable(() -> finishHost(bound, useWs, useLan, lanAddress, loaded, cache, publication));
                 } catch (IOException | RuntimeException e) {
                     app.postRunnable(() -> {
                         if (closed) return;
@@ -1109,7 +1320,7 @@ public final class RoomScene extends PixelScene {
         }
 
         private void finishHost(RoomServer bound, boolean useWs, boolean useLan, String lanAddress,
-                                MultiplayerSave.Loaded loaded) {
+                                MultiplayerSave.Loaded loaded, DiscoveryCache cache, PublicRoomOptions publication) {
             if (closed) { bound.close(); return; }
             binding = false;
             if (loaded != null) {
@@ -1130,6 +1341,8 @@ public final class RoomScene extends PixelScene {
                     + ":" + port + suffix;
             inviteCode = lanAddress == null ? "" : RoomAddress.invite(URI.create(hostAddress));
             connect(URI.create(protocol + "127.0.0.1:" + port + suffix));
+            publishing = server == bound && client != null && publication != null;
+            if (publishing) bound.publish(cache, publication, useWs);
         }
 
         private static String firstLanAddress() {
@@ -1160,6 +1373,7 @@ public final class RoomScene extends PixelScene {
         private void close() {
             if (closed) return;
             closed = true;
+            closeBrowser();
             app.removeLifecycleListener(this);
             try {
                 if (client != null) client.close();
@@ -1170,7 +1384,11 @@ public final class RoomScene extends PixelScene {
             }
         }
 
-        @Override public void pause() { }
+        void closeBrowser() {
+            if (browser != null) browser.hide();
+        }
+
+        @Override public void pause() { closeBrowser(); }
         @Override public void resume() { }
         @Override public void dispose() { if (session == this) closeSession(); }
     }

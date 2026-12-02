@@ -44,6 +44,9 @@ public final class Wire {
     private static final Pattern LUA_ID = Pattern.compile("[a-z][a-z0-9_-]*");
     private static final Pattern LUA_DIGEST = Pattern.compile("[0-9a-f]{64}");
     public static final int MAX_FRAME = 128 * 1024;
+    public static final int MAX_STATUS_FRAME = 1024;
+    private static final int MAX_STATUS_GAME_VERSION = 32;
+    private static final int MAX_STATUS_ROOM_NAME = 64;
     public static final int CHUNK_SIZE = 32 * 1024;
     public static final int MAX_PACK = 64 * 1024 * 1024;
     public static final int MAX_PLAYERS = 4;
@@ -120,6 +123,8 @@ public final class Wire {
     private static final int SET_ACTIVITY = 27;
     private static final int INSPECT_MEMBER = 28;
     private static final int MEMBER_PROFILE = 29;
+    private static final int STATUS_QUERY = 30;
+    private static final int STATUS_REPLY = 31;
     private static final int MIN_VACANT_SEAT_BYTES = 11;
     // Type, version, identity strings, class, archetype, manifest count and entries.
     private static final int MAX_HELLO_FRAME = 1 + 5 + (2 + MAX_ID) + (1 + MAX_NAME)
@@ -127,6 +132,11 @@ public final class Wire {
 
     public static boolean isBoundedHelloFrame(byte[] frame) {
         return frame.length > 0 && frame.length <= MAX_HELLO_FRAME && frame[0] == HELLO;
+    }
+
+    /** Identifies a query by type only; decode still validates its entire payload. */
+    public static boolean isStatusQueryFrame(byte[] frame) {
+        return frame.length > 0 && frame[0] == STATUS_QUERY;
     }
 
     private Wire() {
@@ -218,6 +228,61 @@ public final class Wire {
             this.archetypeId = archetypeId;
             this.requiredMods = immutableMods(requiredMods);
         }
+    }
+
+    public static final class StatusQuery implements Packet {
+        public final long nonce;
+        public final int clientProtocolVersion;
+
+        public StatusQuery(long nonce, int clientProtocolVersion) {
+            this.nonce = nonce;
+            this.clientProtocolVersion = clientProtocolVersion;
+        }
+    }
+
+    public static final class StatusReply implements Packet {
+        public final long nonce;
+        public final int protocolVersion;
+        public final String gameVersion;
+        public final String roomName;
+        public final Mode mode;
+        /** SYNC = 0, FLOW = 1. */
+        public final int combatMode;
+        public final Phase phase;
+        public final int playerCount, maxPlayers, requiredModCount;
+        public final boolean p2pAvailable;
+
+        public StatusReply(long nonce, int protocolVersion, String gameVersion, String roomName, Mode mode,
+                           int combatMode, Phase phase, int playerCount, int maxPlayers, int requiredModCount,
+                           boolean p2pAvailable) {
+            this.nonce = nonce;
+            this.protocolVersion = protocolVersion;
+            this.gameVersion = statusText(gameVersion, MAX_STATUS_GAME_VERSION);
+            this.roomName = statusText(roomName, MAX_STATUS_ROOM_NAME);
+            this.mode = mode;
+            this.combatMode = combatMode;
+            this.phase = phase;
+            this.playerCount = playerCount;
+            this.maxPlayers = maxPlayers;
+            this.requiredModCount = requiredModCount;
+            this.p2pAvailable = p2pAvailable;
+        }
+    }
+
+    /** Truncate at a code point boundary using the wire's UTF-8 byte budget. */
+    private static String statusText(String text, int maxBytes) {
+        if (text == null) return "";
+        StringBuilder cleaned = new StringBuilder(Math.min(text.length(), maxBytes));
+        for (int i = 0, bytes = 0; i < text.length() && bytes < maxBytes;) {
+            int cp = text.codePointAt(i);
+            i += Character.charCount(cp);
+            if (Character.isISOControl(cp) || Character.getType(cp) == Character.FORMAT
+                    || cp >= Character.MIN_SURROGATE && cp <= Character.MAX_SURROGATE) continue;
+            bytes += cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+            if (bytes > maxBytes) break;
+            cleaned.appendCodePoint(cp);
+        }
+        return cleaned.toString();
     }
 
     public static final class Welcome implements Packet {
@@ -1242,6 +1307,14 @@ public final class Wire {
         } else if (packet instanceof MemberProfile) {
             w.octet(MEMBER_PROFILE);
             writeMemberProfile(w, (MemberProfile) packet);
+        } else if (packet instanceof StatusQuery) {
+            StatusQuery p = (StatusQuery) packet;
+            w.octet(STATUS_QUERY);
+            w.signedLong(p.nonce);
+            w.uint(p.clientProtocolVersion, 1, Integer.MAX_VALUE, "client protocol version");
+        } else if (packet instanceof StatusReply) {
+            StatusReply p = (StatusReply) packet;
+            writeStatusReply(w, p, p.nonce);
         } else if (packet instanceof Error) {
             w.octet(ERROR);
             w.string(((Error) packet).reason, MAX_REASON, "error reason");
@@ -1249,6 +1322,31 @@ public final class Wire {
             throw new IOException("Missing or unsupported packet");
         }
         return w.out.toByteArray();
+    }
+
+    /** Encode an immutable room snapshot while echoing a request's nonce. */
+    public static byte[] encodeStatusReply(StatusReply status, long nonce) throws IOException {
+        Writer w = new Writer();
+        writeStatusReply(w, status, nonce);
+        return w.out.toByteArray();
+    }
+
+    private static void writeStatusReply(Writer w, StatusReply p, long nonce) throws IOException {
+        require(p.mode != null && p.phase != null, "Missing status mode or phase");
+        w.octet(STATUS_REPLY);
+        w.signedLong(nonce);
+        w.uint(p.protocolVersion, 1, Integer.MAX_VALUE, "protocol version");
+        w.string(p.gameVersion, MAX_STATUS_GAME_VERSION, "game version");
+        w.string(p.roomName, MAX_STATUS_ROOM_NAME, "room name");
+        w.octet(p.mode.ordinal());
+        w.uint(p.combatMode, 0, 1, "combat mode");
+        w.octet(p.phase.ordinal());
+        range(p.maxPlayers, 1, MAX_PLAYERS, "maximum players");
+        w.uint(p.playerCount, 0, p.maxPlayers, "player count");
+        w.uint(p.maxPlayers, "maximum players");
+        w.uint(p.requiredModCount, 0, MAX_REQUIRED_MODS, "required mod count");
+        w.octet(p.p2pAvailable ? 1 : 0);
+        require(w.out.size() <= MAX_STATUS_FRAME, "Status frame too large");
     }
 
     private static void validateActionPayload(Action action) throws IOException {
@@ -1289,6 +1387,28 @@ public final class Wire {
         Packet packet;
         int type = r.uint("packet type");
         switch (type) {
+            case STATUS_QUERY:
+                packet = new StatusQuery(r.signedLong(), r.uint(1, Integer.MAX_VALUE, "client protocol version"));
+                break;
+            case STATUS_REPLY: {
+                require(frame.length <= MAX_STATUS_FRAME, "Status frame too large");
+                long nonce = r.signedLong();
+                int version = r.uint(1, Integer.MAX_VALUE, "protocol version");
+                String gameVersion = r.string(MAX_STATUS_GAME_VERSION, "game version");
+                String roomName = r.string(MAX_STATUS_ROOM_NAME, "room name");
+                Mode mode = Mode.CODES[r.uint(0, Mode.CODES.length - 1, "room mode")];
+                int combatMode = r.uint(0, 1, "combat mode");
+                Phase phase = Phase.CODES[r.uint(0, Phase.CODES.length - 1, "room phase")];
+                int playerCount = r.uint(0, MAX_PLAYERS, "player count");
+                int maxPlayers = r.uint(1, MAX_PLAYERS, "maximum players");
+                require(playerCount <= maxPlayers, "Player count exceeds room capacity");
+                int mods = r.uint(0, MAX_REQUIRED_MODS, "required mod count");
+                StatusReply reply = new StatusReply(nonce, version, gameVersion, roomName, mode, combatMode, phase,
+                        playerCount, maxPlayers, mods, r.bool());
+                require(roomName.equals(reply.roomName) && gameVersion.equals(reply.gameVersion), "Invalid status text");
+                packet = reply;
+                break;
+            }
             case HELLO: {
                 int version = r.uint(1, Integer.MAX_VALUE, "protocol version");
                 String gameVersion = r.string(MAX_ID, "game version"), name = r.string(MAX_NAME, "name");

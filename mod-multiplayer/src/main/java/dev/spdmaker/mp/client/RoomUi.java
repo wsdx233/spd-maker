@@ -1,6 +1,7 @@
 package dev.spdmaker.mp.client;
 
 import com.badlogic.gdx.Gdx;
+import com.shatteredpixel.shatteredpixeldungeon.Assets;
 import com.shatteredpixel.shatteredpixeldungeon.Chrome;
 import com.shatteredpixel.shatteredpixeldungeon.SPDAction;
 import com.shatteredpixel.shatteredpixeldungeon.messages.Messages;
@@ -15,9 +16,11 @@ import com.watabou.input.KeyBindings;
 import com.watabou.input.PointerEvent;
 import com.watabou.noosa.Camera;
 import com.watabou.noosa.Game;
+import com.watabou.noosa.Gizmo;
 import com.watabou.noosa.Group;
 import com.watabou.noosa.NinePatch;
 import com.watabou.noosa.TextInput;
+import com.watabou.noosa.audio.Sample;
 import com.watabou.noosa.ui.Component;
 import com.watabou.utils.DeviceCompat;
 import com.watabou.utils.RectF;
@@ -157,8 +160,54 @@ final class RoomUi {
             PointerEvent.clearKeyboardThisPress = false;
         }
 
+        void insideScroll() {
+            if (hotArea != null) hotArea.active = false;
+        }
+
+        boolean handleScrollClick(float x, float y) {
+            if (!active || !visible || x < left() || x > right() || y < top() || y > bottom()) return false;
+            Sample.INSTANCE.play(Assets.Sounds.CLICK);
+            onClick();
+            return true;
+        }
+
         @Override protected void onClick() { click.run(); }
         @Override protected String hoverText() { return tip == null ? fullText : tip; }
+    }
+
+    static class ScrollContent extends Component {
+        void clearItems() {
+            for (Gizmo item : members) if (item != null) item.destroy();
+            clear();
+        }
+
+        void deactivateHotAreas() {
+            for (Gizmo member : members) {
+                if (member instanceof Action) ((Action) member).insideScroll();
+                else if (member instanceof ScrollContent) ((ScrollContent) member).deactivateHotAreas();
+            }
+        }
+
+        boolean dispatchClick(float x, float y) {
+            for (int i = members.size() - 1; i >= 0; i--) {
+                Gizmo member = members.get(i);
+                if (member instanceof Action) {
+                    if (((Action) member).handleScrollClick(x, y)) return true;
+                } else if (member instanceof ScrollContent && member.visible) {
+                    if (((ScrollContent) member).dispatchClick(x, y)) return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    static ScrollPane scrollPane(ScrollContent body) {
+        body.deactivateHotAreas();
+        return new ScrollPane(body) {
+            @Override public void onClick(float x, float y) {
+                body.dispatchClick(x, y);
+            }
+        };
     }
 
     static int modalWidth() {
@@ -179,6 +228,25 @@ final class RoomUi {
                 return true;
             }
             return super.onSignal(key);
+        }
+    }
+
+    static final class Settings extends Modal {
+        Settings(String title, String[] labels, Runnable[] actions) {
+            int w = modalWidth(), row = BUTTON + 2;
+            int h = Math.max(row, Math.min(labels.length * row, modalHeight() - 35));
+            line(this, title, 9, GOLD, 0, 1, w);
+            ScrollContent content = new ScrollContent();
+            content.setSize(w, labels.length * row);
+            for (int i = 0; i < labels.length; i++) {
+                Runnable action = actions[i];
+                button(content, labels[i], null, null, () -> { hide(); action.run(); }, 0, i * row, w - 4, BUTTON);
+            }
+            ScrollPane pane = scrollPane(content);
+            add(pane);
+            button(this, t("close"), null, null, this::hide, 0, 17 + h, w, BUTTON);
+            resize(w, 17 + h + BUTTON);
+            pane.setRect(0, 15, w, h);
         }
     }
 

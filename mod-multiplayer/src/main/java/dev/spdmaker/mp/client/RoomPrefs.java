@@ -4,12 +4,14 @@ import com.badlogic.gdx.Gdx;
 import com.watabou.utils.GameSettings;
 import dev.spdmaker.bridge.HeroArchetypes;
 import dev.spdmaker.mp.RoomRules;
+import dev.spdmaker.mp.discovery.DiscoveryOptions;
+import dev.spdmaker.mp.discovery.PublicRoomOptions;
 import dev.spdmaker.mp.protocol.Wire;
 
 import java.util.Locale;
 import java.util.concurrent.ThreadLocalRandom;
 
-/** Persisted local multiplayer identity (player name and selected hero class). */
+/** Local identity and opt-in network configuration; discovery keys never belong here. */
 final class RoomPrefs {
     private static final String KEY_NAME = "mp_player_name";
     private static final String KEY_HERO = "mp_hero_class";
@@ -69,5 +71,53 @@ final class RoomPrefs {
             GameSettings.put(KEY_HERO, heroClass);
             GameSettings.put(KEY_ARCHETYPE, heroClass == Wire.MODDED_HERO ? HeroArchetypes.configuredId() : "");
         } catch (RuntimeException ignored) { }
+    }
+
+    static final class Network {
+        private static final String PREFIX = "mp_network_";
+        boolean listed = flag("listed", false);
+        boolean p2p = flag("p2p", true);
+        boolean bt = flag("bt", true);
+        boolean split = flag("split", false);
+        int localPort = number("local_port", 0);
+        int publicPort = number("public_port", 0);
+        String name = setting("name", 96);
+        String host = setting("public_host", 253);
+        String relays = setting("relays", 1024);
+        String trackers = setting("trackers", 1024);
+        String stun = setting("stun", 1024);
+        String udpRelay = setting("udp_relay", 253);
+
+        DiscoveryOptions discovery() {
+            return DiscoveryOptions.parse(relays, trackers, stun, udpRelay);
+        }
+
+        PublicRoomOptions publication(String fallbackName) {
+            return new PublicRoomOptions(name.isEmpty() ? fallbackName : name, host, publicPort, p2p, bt, discovery());
+        }
+
+        void put(String key, String value) {
+            if (Gdx.app != null) GameSettings.put(PREFIX + key, value);
+        }
+
+        void put(String key, int value) {
+            if (Gdx.app != null) GameSettings.put(PREFIX + key, value);
+        }
+
+        void put(String key, boolean value) {
+            if (Gdx.app != null) GameSettings.put(PREFIX + key, value);
+        }
+
+        private static boolean flag(String key, boolean fallback) {
+            return Gdx.app == null ? fallback : GameSettings.getBoolean(PREFIX + key, fallback);
+        }
+
+        private static int number(String key, int fallback) {
+            return Gdx.app == null ? fallback : GameSettings.getInt(PREFIX + key, fallback, 0, 65535);
+        }
+
+        private static String setting(String key, int maxLength) {
+            return Gdx.app == null ? "" : GameSettings.getString(PREFIX + key, "", maxLength);
+        }
     }
 }
