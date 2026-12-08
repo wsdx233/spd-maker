@@ -75,7 +75,7 @@ public final class CampaignProbe {
     }
 
     private static boolean runBatch(Options options, Path run) throws Exception {
-        Game.version = "4.0.2";
+        Game.version = "4.0.3";
         Game.versionCode = 922;
         GameSettings.set(new HeadlessPreferences(new FileHandle(run.resolve("preferences").toFile())));
         Game game = new Game(null, null) {{ requestedReset = false; }};

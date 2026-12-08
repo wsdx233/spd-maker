@@ -92,7 +92,7 @@ public final class ClericAndAwarenessRoomTest {
     }
 
     private void runRoom(Path root) throws Exception {
-        Game.version = "4.0.2";
+        Game.version = "4.0.3";
         Game.versionCode = 922;
         GameSettings.set(new HeadlessPreferences(new FileHandle(root.resolve("prefs").toFile())));
         FileUtils.setDefaultFileProperties(FileType.Absolute, Files.createDirectory(root.resolve("saves")) + "/");

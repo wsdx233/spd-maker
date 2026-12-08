@@ -7,7 +7,7 @@
   "mixins": ["spd_bridge.mixins.json"],
   "depends": {
     "fabricloader": ">=0.18.4",
-    "spd": "=4.0.2",
+    "spd": "=4.0.3",
     "spd_lua": "=1.0.0",
     "java": ">=11"
   }

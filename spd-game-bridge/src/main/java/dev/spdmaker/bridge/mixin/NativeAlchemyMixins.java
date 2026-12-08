@@ -212,7 +212,7 @@ abstract class NativeAlchemyInputClickMixin {
     }
 }
 
-@Mixin(targets = "com.shatteredpixel.shatteredpixeldungeon.scenes.AlchemyScene$2", remap = false)
+@Mixin(targets = "com.shatteredpixel.shatteredpixeldungeon.scenes.AlchemyScene$1", remap = false)
 abstract class NativeAlchemyExitMixin {
     @Inject(method = "onClick", at = @At("HEAD"), cancellable = true)
     private void spdBridge$exit(CallbackInfo ci) {
@@ -222,7 +222,7 @@ abstract class NativeAlchemyExitMixin {
     }
 }
 
-@Mixin(targets = "com.shatteredpixel.shatteredpixeldungeon.scenes.AlchemyScene$3", remap = false)
+@Mixin(targets = "com.shatteredpixel.shatteredpixeldungeon.scenes.AlchemyScene$2", remap = false)
 abstract class NativeAlchemyInventoryMixin {
     @Inject(method = "onClick", at = @At("HEAD"), cancellable = true)
     private void spdBridge$pick(CallbackInfo ci) {
@@ -232,7 +232,7 @@ abstract class NativeAlchemyInventoryMixin {
     }
 }
 
-@Mixin(targets = "com.shatteredpixel.shatteredpixeldungeon.scenes.AlchemyScene$4", remap = false)
+@Mixin(targets = "com.shatteredpixel.shatteredpixeldungeon.scenes.AlchemyScene$3", remap = false)
 abstract class NativeAlchemyClearMixin {
     @Inject(method = "onClick", at = @At("HEAD"), cancellable = true)
     private void spdBridge$clear(CallbackInfo ci) {
@@ -242,7 +242,7 @@ abstract class NativeAlchemyClearMixin {
     }
 }
 
-@Mixin(targets = "com.shatteredpixel.shatteredpixeldungeon.scenes.AlchemyScene$5", remap = false)
+@Mixin(targets = "com.shatteredpixel.shatteredpixeldungeon.scenes.AlchemyScene$4", remap = false)
 abstract class NativeAlchemyRepeatMixin {
     @Inject(method = "onClick", at = @At("HEAD"), cancellable = true)
     private void spdBridge$repeat(CallbackInfo ci) {
@@ -252,7 +252,7 @@ abstract class NativeAlchemyRepeatMixin {
     }
 }
 
-@Mixin(targets = "com.shatteredpixel.shatteredpixeldungeon.scenes.AlchemyScene$6", remap = false)
+@Mixin(targets = "com.shatteredpixel.shatteredpixeldungeon.scenes.AlchemyScene$5", remap = false)
 abstract class NativeAlchemyEnergyMixin {
     @Inject(method = "onClick", at = @At("HEAD"), cancellable = true)
     private void spdBridge$energize(CallbackInfo ci) {

@@ -215,7 +215,7 @@ mod tests {
     fn pc_pack_round_trip_and_consent() {
         let dir = tempfile::tempdir().unwrap();
         let source = Store::open(dir.path().join("source")).unwrap();
-        let instance = source.create(Instance { id: "demo".into(), name: "Demo".into(), version: "4.0.2".into(), mode: Mode::Modded }).unwrap();
+        let instance = source.create(Instance { id: "demo".into(), name: "Demo".into(), version: "4.0.3".into(), mode: Mode::Modded }).unwrap();
         let (_, game) = source.get(&instance.id).unwrap();
         let lua = game.join("mods/lua_demo");
         fs::create_dir(&lua).unwrap();

@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: 00-Evan/shattered-pixel-dungeon
-          ref: refs/tags/v4.0.2
+          ref: refs/tags/v4.0.3
           path: shattered-pixel-dungeon
           persist-credentials: false
       - uses: actions/setup-java@v4
@@ -26,7 +26,7 @@ jobs:
           java-version: '17'
       - uses: android-actions/setup-android@v3
       - name: Install Android SDK packages
-        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+        run: sdkmanager 'platforms;android-37.0' 'build-tools;37.0.0'
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -51,15 +51,15 @@ jobs:
       - name: Verify packaged artifacts
         run: |
           python tools/verify_vanilla.py
-          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging build/vanilla/spd-4.0.2-debug.apk > "$RUNNER_TEMP/spd-badging"
+          "$ANDROID_HOME/build-tools/37.0.0/aapt" dump badging build/vanilla/spd-4.0.3-debug.apk > "$RUNNER_TEMP/spd-badging"
           grep -Fx 'application-debuggable' "$RUNNER_TEMP/spd-badging"
-          grep -E "^package: name='com\.shatteredpixel\.shatteredpixeldungeon\.indev' versionCode='922' versionName='4\.0\.2-INDEV'" "$RUNNER_TEMP/spd-badging"
+          grep -E "^package: name='com\.shatteredpixel\.shatteredpixeldungeon\.indev' versionCode='932' versionName='4\.0\.3-INDEV'" "$RUNNER_TEMP/spd-badging"
       - uses: actions/upload-artifact@v4
         with:
-          name: vanilla-spd-4.0.2
+          name: vanilla-spd-4.0.3
           path: |
-            build/vanilla/spd-4.0.2.jar
-            build/vanilla/spd-4.0.2-debug.apk
+            build/vanilla/spd-4.0.3.jar
+            build/vanilla/spd-4.0.3-debug.apk
           if-no-files-found: error
       - name: Audit Mixin targets on the built vanilla JAR
         run: bash tools/mixin-audit.sh

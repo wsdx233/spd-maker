@@ -3,7 +3,7 @@
 # Covers fixed-seed floor generation, combat scaling and isolated n=3 reward rolls.
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-game=${1:-"$root/build/vanilla/spd-4.0.2.jar"}
+game=${1:-"$root/build/vanilla/spd-4.0.3.jar"}
 server=${2:-"$root/loader-pc/build/install/spd-server"}
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT

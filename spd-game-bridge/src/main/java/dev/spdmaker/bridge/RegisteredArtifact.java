@@ -11,7 +11,6 @@ import dev.spdmaker.api.ModState;
 import dev.spdmaker.api.item.ArtifactSpec;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.MagicImmune;
 import com.shatteredpixel.shatteredpixeldungeon.actors.buffs.Regeneration;
-import com.shatteredpixel.shatteredpixeldungeon.items.rings.RingOfEnergy;
 import dev.spdmaker.api.ModRuntime;
 import java.util.ArrayList;
 
@@ -156,7 +155,7 @@ public class RegisteredArtifact extends Artifact implements ContentBundles.Conte
     @Override public void charge(Hero hero, float amount) {
         if (spec() == null || cursed || hero == null || !isEquipped(hero) || hero.buff(MagicImmune.class) != null
                 || !(amount > 0) || charge >= chargeCap) return;
-        double total = partialCharge + amount * (double) RingOfEnergy.artifactChargeMultiplier(hero);
+        double total = partialCharge + amount * (double) Artifact.rechargeSpeedMultiplier(hero);
         int gained = (int) Math.min(chargeCap - charge, total);
         charge += gained;
         partialCharge = charge == chargeCap ? 0 : (float) (total - gained);

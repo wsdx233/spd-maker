@@ -100,7 +100,7 @@ public final class ShadowKnifeTest {
             headless.publish();
             render.idle = false;
 
-            Game.version = "4.0.2"; // Document's catalog defaults are selected at class initialization.
+            Game.version = "4.0.3"; // Document's catalog defaults are selected at class initialization.
             // ItemSpriteSheet.Icons decodes a PNG, but does not need an OpenGL context.
             GdxNativesLoader.load();
             Gdx.files = new Lwjgl3Files();

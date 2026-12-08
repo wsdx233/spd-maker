@@ -504,5 +504,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", default=8766, type=int)
-    parser.add_argument("--game-version", default="4.0.2")
+    parser.add_argument("--game-version", default="4.0.3")
     smoke(parser.parse_args())

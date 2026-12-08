@@ -5,7 +5,7 @@ import type { Instance, Mode } from './commands';
 import { IdentityFields, readIdentity } from './identity';
 import { useRequest } from './useRequest';
 
-const AUDITED_VERSION = '4.0.2';
+const AUDITED_VERSION = '4.0.3';
 const LAST_PAGE = 1000;
 
 function formatSize(bytes: number) {

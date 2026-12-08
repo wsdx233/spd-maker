@@ -5,18 +5,18 @@ from zipfile import ZipFile
 
 out = Path('build/vanilla')
 launcher = 'com.shatteredpixel.shatteredpixeldungeon.desktop.DesktopLauncher'
-with ZipFile(out / 'spd-4.0.2.jar') as jar:
+with ZipFile(out / 'spd-4.0.3.jar') as jar:
     manifest = jar.read('META-INF/MANIFEST.MF').decode().replace('\r\n', '\n')
     main_section = manifest.replace('\n ', '').split('\n\n', 1)[0].splitlines()
-    for attribute in (f'Main-Class: {launcher}', 'Specification-Version: 4.0.2',
-                      'Implementation-Version: 922'):
+    for attribute in (f'Main-Class: {launcher}', 'Specification-Version: 4.0.3',
+                      'Implementation-Version: 932'):
         if attribute not in main_section:
             raise SystemExit(f'Missing JAR manifest attribute: {attribute}')
     with jar.open(launcher.replace('.', '/') + '.class') as entry:
         if entry.read(4) != b'\xca\xfe\xba\xbe':
             raise SystemExit('Invalid SPD launcher class')
 
-with ZipFile(out / 'spd-4.0.2-debug.apk') as apk:
+with ZipFile(out / 'spd-4.0.3-debug.apk') as apk:
     with apk.open('classes.dex') as dex:
         if dex.read(4) != b'dex\n':
             raise SystemExit('Invalid APK classes.dex')

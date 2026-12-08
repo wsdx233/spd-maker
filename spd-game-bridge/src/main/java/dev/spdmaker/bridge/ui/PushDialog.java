@@ -241,7 +241,14 @@ final class PushDialog extends Dialog {
             if (field != null) {
                 field.setPasswordCharacter('*');
                 field.setPasswordMode(true);
-                field.setOnscreenKeyboard(visible -> Gdx.input.setOnscreenKeyboardVisible(visible, Input.OnscreenKeyboardType.Password));
+                field.setOnscreenKeyboard(new TextField.OnscreenKeyboard() {
+                    @Override public void show(TextField textField) {
+                        Gdx.input.setOnscreenKeyboardVisible(true, Input.OnscreenKeyboardType.Password);
+                    }
+                    @Override public void close() {
+                        Gdx.input.setOnscreenKeyboardVisible(false, Input.OnscreenKeyboardType.Password);
+                    }
+                });
                 field.setOnlyFontChars(false);
             } else {
                 row = label(this, text("push_password_unmasked"), 7, WARNING, 2, row, available - 4).bottom() + 4;

@@ -300,8 +300,8 @@ abstract class NativeGameSceneMixin implements NativePlay.SceneAccess, HudRender
     }
 }
 
-// v4.0.2 GameScene.defaultCellListener (the toolbar calls GameScene.examineCell directly).
-@Mixin(targets = "com.shatteredpixel.shatteredpixeldungeon.scenes.GameScene$11", remap = false)
+// v4.0.3 GameScene.defaultCellListener (the toolbar calls GameScene.examineCell directly).
+@Mixin(targets = "com.shatteredpixel.shatteredpixeldungeon.scenes.GameScene$10", remap = false)
 abstract class NativeGameSceneRightClickMixin {
     @Inject(method = "onRightClick(Ljava/lang/Integer;)V", at = @At(value = "INVOKE",
             target = "Lcom/shatteredpixel/shatteredpixeldungeon/scenes/GameScene;getObjectNames(Ljava/util/ArrayList;)Ljava/util/ArrayList;"),

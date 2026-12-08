@@ -347,7 +347,7 @@ mod tests {
             zip.write_all(b"return {}")?;
             if mixin {
                 zip.start_file("spd.mixin.json", options)?;
-                zip.write_all(br#"{"format":1,"id":"mixed","version":"4.0.2","configs":["mixed.mixins.json"]}"#)?;
+                zip.write_all(br#"{"format":1,"id":"mixed","version":"4.0.3","configs":["mixed.mixins.json"]}"#)?;
             }
             if dex { zip.start_file("classes.dex", options)?; }
             zip.finish()?;

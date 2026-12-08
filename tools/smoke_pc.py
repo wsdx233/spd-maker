@@ -11,7 +11,7 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / 'loader-pc/build/install/spd-pc'
-GAME = ROOT / 'build/vanilla/spd-4.0.2.jar'
+GAME = ROOT / 'build/vanilla/spd-4.0.3.jar'
 PROBE = ROOT / 'loader-pc/smoke-mod/build/libs/smoke-mod.jar'
 DEMO = ROOT / 'example-mods/pc-demo/build/libs/pc-demo.jar'
 API = ROOT / 'example-mods/api-demo/build/libs/api-demo.jar'

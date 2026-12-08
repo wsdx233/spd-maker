@@ -227,7 +227,7 @@ public final class NostrDiscoveryProviderTest {
 
     private static PublishSpec spec(String name) {
         return new PublishSpec("test-room", new ServerListing(name, "8.8.4.4", 33122, ServerListing.Transport.TCP,
-                null, ServerListing.NatHint.FRP, "4.0.2", Wire.VERSION, Wire.Mode.SPLIT, 1, Wire.Phase.PLAYING,
+                null, ServerListing.NatHint.FRP, "4.0.3", Wire.VERSION, Wire.Mode.SPLIT, 1, Wire.Phase.PLAYING,
                 2, 4, 1, 0, 0).withP2p(ServerListing.NatHint.P2P_CONE), false, false, true, false);
     }
 

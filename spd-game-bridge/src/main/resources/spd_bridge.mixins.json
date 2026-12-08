@@ -84,7 +84,7 @@
     "EquipmentArtifactMixin", "EquipmentHeroMixin", "EquipmentMobMixin", "EquipmentCharMixin",
     "EquipmentCursedWandMixin", "EquipmentTrinketCatalystMixin", "EquipmentTrinketUpgradeMixin",
     "EquipmentRingAccuracyMixin", "EquipmentRingArcanaMixin", "EquipmentRingElementsMixin",
-    "EquipmentRingEnergyMixin", "EquipmentRingEvasionMixin", "EquipmentRingForceMixin",
+    "EquipmentArtifactChargeMixin", "EquipmentWandChargeMixin", "EquipmentArmorChargeMixin", "EquipmentRingEvasionMixin", "EquipmentRingForceMixin",
     "EquipmentRingFurorMixin", "EquipmentRingHasteMixin", "EquipmentRingMightMixin",
     "EquipmentRingSharpshootingMixin", "EquipmentRingTenacityMixin", "EquipmentRingWealthMixin",
     "RandomEnchantmentMixin", "RandomGlyphMixin", "WeaponAffixMixin", "ArmorAffixMixin",

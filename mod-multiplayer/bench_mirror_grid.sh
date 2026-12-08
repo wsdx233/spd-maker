@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-game=${1:-"$root/build/vanilla/spd-4.0.2.jar"}
+game=${1:-"$root/build/vanilla/spd-4.0.3.jar"}
 [[ -r "$game" ]] || { echo "Expected the existing vanilla desktop jar: $game" >&2; exit 2; }
 codec="$root/mp-protocol/src/main/java/dev/spdmaker/mp/protocol/MirrorGrid.java"
 bench="$root/mod-multiplayer/MirrorGridBench.java"

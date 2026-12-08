@@ -22,8 +22,8 @@ use tempfile::{NamedTempFile, TempDir};
 
 const SPD_API: &str = "https://api.github.com/repos/00-Evan/shattered-pixel-dungeon/releases";
 const SPD_DOWNLOAD: &str = "https://github.com/00-Evan/shattered-pixel-dungeon/releases/download";
-// This is the upstream JAR the v4.0.2 loader was built against, not a modded JAR.
-const SPD_4_0_2_SHA256: &str = "bcefd52a9c14f69c69d3ccc08a212cdd3830b2dc60d78d80895cd803fa1ec602";
+// This is the upstream JAR the v4.0.3 loader was built against, not a modded JAR.
+const SPD_4_0_3_SHA256: &str = "0976b88673e442e8ec054e00f21d77fff048db271d09a59bb247337695e883be";
 const MAX_PAGE: u32 = 1_000;
 const MAX_METADATA: u64 = 4 * 1024 * 1024;
 const MAX_DOWNLOAD: u64 = 256 * 1024 * 1024;
@@ -102,8 +102,8 @@ fn game_asset(release: &GitHubRelease) -> Result<(&GitHubAsset, &str)> {
     ensure!(assets.next().is_none(), "Ambiguous Java JAR assets");
     let digest = asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:"))
         .context("Official Java JAR has no GitHub SHA-256 digest")?;
-    if release.tag_name == "v4.0.2" {
-        ensure!(digest.eq_ignore_ascii_case(SPD_4_0_2_SHA256), "v4.0.2 SHA-256 differs from the loader pin");
+    if release.tag_name == "v4.0.3" {
+        ensure!(digest.eq_ignore_ascii_case(SPD_4_0_3_SHA256), "v4.0.3 SHA-256 differs from the loader pin");
     }
     let asset_path = asset.browser_download_url.strip_prefix(SPD_DOWNLOAD)
         .and_then(|path| path.strip_prefix('/')).and_then(|path| path.split_once('/'));
@@ -654,7 +654,7 @@ mod tests {
 
     #[test]
     fn uses_only_stable_exact_github_asset_with_digest_and_pin() {
-        let mut entry = github_release("v4.0.2", Some(SPD_4_0_2_SHA256));
+        let mut entry = github_release("v4.0.3", Some(SPD_4_0_3_SHA256));
         assert!(game_asset(&entry).is_ok());
         entry.prerelease = true;
         assert!(game_asset(&entry).is_err());
@@ -664,15 +664,15 @@ mod tests {
         entry.draft = false;
         entry.assets[0].name.push_str(".backup");
         assert!(game_asset(&entry).is_err());
-        entry.assets[0].name = "ShatteredPD-v4.0.2-Java.jar".into();
+        entry.assets[0].name = "ShatteredPD-v4.0.3-Java.jar".into();
         entry.assets[0].digest = None;
         assert!(game_asset(&entry).is_err());
         entry.assets[0].digest = Some(format!("sha256:{}", "1".repeat(64)));
         assert!(game_asset(&entry).is_err());
-        entry.assets[0].digest = Some(format!("sha256:{SPD_4_0_2_SHA256}"));
+        entry.assets[0].digest = Some(format!("sha256:{SPD_4_0_3_SHA256}"));
         entry.assets[0].browser_download_url = "https://example.com/game.jar".into();
         assert!(game_asset(&entry).is_err());
-        for invalid in ["v4.0.2-beta", "v4.0.2/../x", "v4.0.2%2fx", "v4.00.2", "4.0.2"] {
+        for invalid in ["v4.0.3-beta", "v4.0.3/../x", "v4.0.3%2fx", "v4.00.3", "4.0.3"] {
             assert!(!stable_tag(invalid));
         }
     }

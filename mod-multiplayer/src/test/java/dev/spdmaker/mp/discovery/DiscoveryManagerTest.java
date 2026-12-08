@@ -33,7 +33,7 @@ public class DiscoveryManagerTest {
     private static final InetSocketAddress LOOPBACK = new InetSocketAddress("127.0.0.1", 0);
     private static final String ALIAS = "fixture.invalid";
     private static final int NETWORK_SOURCES = ServerListing.NOSTR | ServerListing.DHT | ServerListing.TRACKER;
-    private static final Wire.StatusReply ROOM = new Wire.StatusReply(0, Wire.VERSION, "4.0.2", "Verified room",
+    private static final Wire.StatusReply ROOM = new Wire.StatusReply(0, Wire.VERSION, "4.0.3", "Verified room",
             Wire.Mode.SPLIT, 1, Wire.Phase.PLAYING, 2, Wire.MAX_PLAYERS, 1, false);
 
     @Test(timeout = 12000) public void cacheThenSignedRelayAndMockDhtTrackerMergeAroundPinnedProbe() throws Exception {
@@ -102,7 +102,7 @@ public class DiscoveryManagerTest {
                 host.startPublish(new PublishSpec("room", direct(ALIAS, good.address().getPort(), host.publicKey(), 0),
                         false, false, false, false));
                 ServerListing p2p = new ServerListing("UDP room", "", 0, ServerListing.Transport.P2P_KCP,
-                        p2pHost.publicKey(), ServerListing.NatHint.P2P_CONE, "4.0.2", Wire.VERSION,
+                        p2pHost.publicKey(), ServerListing.NatHint.P2P_CONE, "4.0.3", Wire.VERSION,
                         Wire.Mode.GROUP, 0, Wire.Phase.LOBBY, 1, Wire.MAX_PLAYERS, 0, epoch(), 0);
                 p2pHost.startPublish(new PublishSpec("p2p", p2p, false, false, false, false));
                 List<ServerListing> all = await(views, rows -> rows.size() == 2
@@ -163,7 +163,7 @@ public class DiscoveryManagerTest {
 
     private static ServerListing direct(String host, int port, String key, int sources) {
         return new ServerListing("Unconfirmed name", host, port, ServerListing.Transport.TCP, key,
-                ServerListing.NatHint.DIRECT, "4.0.2", Wire.VERSION, Wire.Mode.GROUP, 0, Wire.Phase.LOBBY,
+                ServerListing.NatHint.DIRECT, "4.0.3", Wire.VERSION, Wire.Mode.GROUP, 0, Wire.Phase.LOBBY,
                 0, Wire.MAX_PLAYERS, 0, epoch(), sources);
     }
 

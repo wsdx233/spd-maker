@@ -13,7 +13,7 @@ tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
 }
 
-def vanilla = rootProject.file(providers.gradleProperty('spdGameJar').getOrElse('build/vanilla/spd-4.0.2.jar'))
+def vanilla = rootProject.file(providers.gradleProperty('spdGameJar').getOrElse('build/vanilla/spd-4.0.3.jar'))
 def overlay = layout.buildDirectory.dir('lua-bytecode/overlay')
 def generated = layout.buildDirectory.dir('lua-bytecode/generated')
 tasks.register('generateLuaBytecode', JavaExec) {

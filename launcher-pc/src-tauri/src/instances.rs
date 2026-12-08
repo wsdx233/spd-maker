@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{fs::{self, File, OpenOptions}, path::{Path, PathBuf}};
 
-pub const AUDITED_VERSION: &str = "4.0.2";
+pub const AUDITED_VERSION: &str = "4.0.3";
 const AREAS: &[&str] = &["mods", "disabled-mods", "saves", "config", "logs"];
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -28,7 +28,7 @@ impl Instance {
             !part.is_empty() && part.len() <= 9 && part.bytes().all(|c| c.is_ascii_digit())
                 && (part == "0" || !part.starts_with('0'))
         }),
-            "Choose a stable SPD version such as 4.0.2");
+            "Choose a stable SPD version such as 4.0.3");
         ensure!(self.mode == Mode::Vanilla || self.version == AUDITED_VERSION,
             "Modded mode requires the audited SPD v{AUDITED_VERSION}");
         Ok(())

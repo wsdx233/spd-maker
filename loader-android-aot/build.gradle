@@ -9,7 +9,7 @@ buildscript {
 plugins { id 'base' }
 
 def commit = providers.gradleProperty('spdUpstreamCommit').get()
-def game = rootProject.file(providers.gradleProperty('spdGameJar').getOrElse('build/vanilla/spd-4.0.2.jar'))
+def game = rootProject.file(providers.gradleProperty('spdGameJar').getOrElse('build/vanilla/spd-4.0.3.jar'))
 def frameTrace = providers.gradleProperty('spdFrameTrace').getOrElse('false') == 'true'
 def traceRevision = providers.exec {
     workingDir rootProject.projectDir

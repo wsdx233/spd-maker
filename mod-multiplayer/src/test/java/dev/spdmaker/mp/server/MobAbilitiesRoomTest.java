@@ -68,7 +68,7 @@ public final class MobAbilitiesRoomTest {
         new HeadlessApplication(new ApplicationAdapter() {
             @Override public void create() {
                 try {
-                    Game.version = "4.0.2";
+                    Game.version = "4.0.3";
                     Game.versionCode = 922;
                     GameSettings.set(new HeadlessPreferences(new FileHandle(root.resolve("prefs").toFile())));
                     FileUtils.setDefaultFileProperties(FileType.Absolute, root.resolve("saves") + "/");

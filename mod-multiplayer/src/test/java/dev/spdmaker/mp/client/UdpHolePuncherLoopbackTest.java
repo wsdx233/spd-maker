@@ -35,7 +35,7 @@ public final class UdpHolePuncherLoopbackTest {
                         && address.getPort() > 0 && address.getAddress().isLoopbackAddress();
             }
         };
-        String version = "4.0.2";
+        String version = "4.0.3";
         try (RoomServer server = RoomServer.listen(LOOPBACK, false, version, Wire.Mode.GROUP)) {
             UdpKcpTransport host = UdpKcpTransport.bind(LOOPBACK, Wire.MAX_FRAME, server, guard);
             boolean attached = false;

@@ -54,7 +54,7 @@ abstract class TitleProbe {
         if (Modifier.isPublic(label.getModifiers()) != demo) throw new AssertionError("Access Widener not isolated");
         if (!demo) label.setAccessible(true);
         String text = ((BitmapText) label.get(this)).text();
-        if (!("v4.0.2" + (demo ? " [spd_demo]" : "")).equals(text) || !"4.0.2".equals(Game.version)) {
+        if (!("v4.0.3" + (demo ? " [spd_demo]" : "")).equals(text) || !"4.0.3".equals(Game.version)) {
             throw new AssertionError("Unexpected version label: " + text + " / " + Game.version);
         }
         Hero hero = new Hero();

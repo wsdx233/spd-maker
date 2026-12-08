@@ -88,8 +88,8 @@ abstract class AlchemyRecipePopulationMixin {
 }
 
 @Mixin(targets = {
-        "com.shatteredpixel.shatteredpixeldungeon.scenes.AlchemyScene$8",
-        "com.shatteredpixel.shatteredpixeldungeon.scenes.AlchemyScene$3$1$1"
+        "com.shatteredpixel.shatteredpixeldungeon.scenes.AlchemyScene$7",
+        "com.shatteredpixel.shatteredpixeldungeon.scenes.AlchemyScene$2$1$1"
 }, remap = false)
 abstract class AlchemyRecipeSelectionMixin {
     @Redirect(method = "onSelect", at = @At(value = "INVOKE", target = "Lcom/shatteredpixel/shatteredpixeldungeon/items/Item;detach(Lcom/shatteredpixel/shatteredpixeldungeon/items/bags/Bag;)Lcom/shatteredpixel/shatteredpixeldungeon/items/Item;"))

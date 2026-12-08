@@ -3,6 +3,6 @@
   "version": "1.0.0",
   "environment": "both",
   "platform": "pc",
-  "depends": { "spd": "=4.0.2" },
+  "depends": { "spd": "=4.0.3" },
   "mixins": ["spd_instance.mixins.json"]
 }

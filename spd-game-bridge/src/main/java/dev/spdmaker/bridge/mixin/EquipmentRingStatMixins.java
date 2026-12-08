@@ -2,17 +2,22 @@ package dev.spdmaker.bridge.mixin;
 
 import com.shatteredpixel.shatteredpixeldungeon.actors.Char;
 import com.shatteredpixel.shatteredpixeldungeon.actors.hero.Hero;
+import com.shatteredpixel.shatteredpixeldungeon.items.KindOfWeapon;
+import com.shatteredpixel.shatteredpixeldungeon.items.armor.ClassArmor;
+import com.shatteredpixel.shatteredpixeldungeon.items.artifacts.Artifact;
 import com.shatteredpixel.shatteredpixeldungeon.items.rings.*;
+import com.shatteredpixel.shatteredpixeldungeon.items.wands.Wand;
 import dev.spdmaker.api.item.RingSpec.Stat;
 import dev.spdmaker.bridge.EquipmentHooks;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 @Mixin(value = RingOfAccuracy.class, remap = false)
 abstract class EquipmentRingAccuracyMixin {
-    @Inject(method = "accuracyMultiplier", at = @At("RETURN"), cancellable = true)
+    @Inject(method = "accuracyMultiplier(Lcom/shatteredpixel/shatteredpixeldungeon/actors/Char;)F", at = @At("RETURN"), cancellable = true)
     private static void spdBridge$adjustMultiplier(Char target, CallbackInfoReturnable<Float> cir) {
         cir.setReturnValue(cir.getReturnValue() * EquipmentHooks.ringMultiplier(target, Stat.ACCURACY));
     }
@@ -20,7 +25,7 @@ abstract class EquipmentRingAccuracyMixin {
 
 @Mixin(value = RingOfArcana.class, remap = false)
 abstract class EquipmentRingArcanaMixin {
-    @Inject(method = "enchantPowerMultiplier", at = @At("RETURN"), cancellable = true)
+    @Inject(method = "enchantPowerMultiplier(Lcom/shatteredpixel/shatteredpixeldungeon/actors/Char;)F", at = @At("RETURN"), cancellable = true)
     private static void spdBridge$adjustMultiplier(Char target, CallbackInfoReturnable<Float> cir) {
         cir.setReturnValue(cir.getReturnValue() * EquipmentHooks.ringMultiplier(target, Stat.ARCANA));
     }
@@ -28,7 +33,7 @@ abstract class EquipmentRingArcanaMixin {
 
 @Mixin(value = RingOfEvasion.class, remap = false)
 abstract class EquipmentRingEvasionMixin {
-    @Inject(method = "evasionMultiplier", at = @At("RETURN"), cancellable = true)
+    @Inject(method = "evasionMultiplier(Lcom/shatteredpixel/shatteredpixeldungeon/actors/Char;)F", at = @At("RETURN"), cancellable = true)
     private static void spdBridge$adjustMultiplier(Char target, CallbackInfoReturnable<Float> cir) {
         cir.setReturnValue(cir.getReturnValue() * EquipmentHooks.ringMultiplier(target, Stat.EVASION));
     }
@@ -36,7 +41,7 @@ abstract class EquipmentRingEvasionMixin {
 
 @Mixin(value = RingOfFuror.class, remap = false)
 abstract class EquipmentRingFurorMixin {
-    @Inject(method = "attackSpeedMultiplier", at = @At("RETURN"), cancellable = true)
+    @Inject(method = "attackSpeedMultiplier(Lcom/shatteredpixel/shatteredpixeldungeon/actors/Char;)F", at = @At("RETURN"), cancellable = true)
     private static void spdBridge$adjustMultiplier(Char target, CallbackInfoReturnable<Float> cir) {
         cir.setReturnValue(cir.getReturnValue() * EquipmentHooks.ringMultiplier(target, Stat.ATTACK_SPEED));
     }
@@ -44,7 +49,7 @@ abstract class EquipmentRingFurorMixin {
 
 @Mixin(value = RingOfHaste.class, remap = false)
 abstract class EquipmentRingHasteMixin {
-    @Inject(method = "speedMultiplier", at = @At("RETURN"), cancellable = true)
+    @Inject(method = "speedMultiplier(Lcom/shatteredpixel/shatteredpixeldungeon/actors/Char;)F", at = @At("RETURN"), cancellable = true)
     private static void spdBridge$adjustMultiplier(Char target, CallbackInfoReturnable<Float> cir) {
         cir.setReturnValue(cir.getReturnValue() * EquipmentHooks.ringMultiplier(target, Stat.SPEED));
     }
@@ -52,11 +57,11 @@ abstract class EquipmentRingHasteMixin {
 
 @Mixin(value = RingOfMight.class, remap = false)
 abstract class EquipmentRingMightMixin {
-    @Inject(method = "HTMultiplier", at = @At("RETURN"), cancellable = true)
+    @Inject(method = "HTMultiplier(Lcom/shatteredpixel/shatteredpixeldungeon/actors/Char;)F", at = @At("RETURN"), cancellable = true)
     private static void spdBridge$adjustMultiplier(Char target, CallbackInfoReturnable<Float> cir) {
         cir.setReturnValue(cir.getReturnValue() * EquipmentHooks.ringMultiplier(target, Stat.MAX_HEALTH));
     }
-    @Inject(method = "strengthBonus", at = @At("RETURN"), cancellable = true)
+    @Inject(method = "strengthBonus(Lcom/shatteredpixel/shatteredpixeldungeon/actors/Char;)I", at = @At("RETURN"), cancellable = true)
     private static void spdBridge$adjustBonus(Char target, CallbackInfoReturnable<Integer> cir) {
         cir.setReturnValue(cir.getReturnValue() + Math.round(EquipmentHooks.ringBonus(target, Stat.STRENGTH, false)));
     }
@@ -64,11 +69,11 @@ abstract class EquipmentRingMightMixin {
 
 @Mixin(value = RingOfSharpshooting.class, remap = false)
 abstract class EquipmentRingSharpshootingMixin {
-    @Inject(method = "durabilityMultiplier", at = @At("RETURN"), cancellable = true)
+    @Inject(method = "durabilityMultiplier(Lcom/shatteredpixel/shatteredpixeldungeon/actors/Char;)F", at = @At("RETURN"), cancellable = true)
     private static void spdBridge$adjustMultiplier(Char target, CallbackInfoReturnable<Float> cir) {
         cir.setReturnValue(cir.getReturnValue() * EquipmentHooks.ringMultiplier(target, Stat.MISSILE_DURABILITY));
     }
-    @Inject(method = "levelDamageBonus", at = @At("RETURN"), cancellable = true)
+    @Inject(method = "levelDamageBonus(Lcom/shatteredpixel/shatteredpixeldungeon/actors/Char;)I", at = @At("RETURN"), cancellable = true)
     private static void spdBridge$adjustBonus(Char target, CallbackInfoReturnable<Integer> cir) {
         cir.setReturnValue(cir.getReturnValue() + Math.round(EquipmentHooks.ringBonus(target, Stat.MISSILE_LEVEL, true)));
     }
@@ -76,7 +81,7 @@ abstract class EquipmentRingSharpshootingMixin {
 
 @Mixin(value = RingOfTenacity.class, remap = false)
 abstract class EquipmentRingTenacityMixin {
-    @Inject(method = "damageMultiplier", at = @At("RETURN"), cancellable = true)
+    @Inject(method = "effectiveDamageMultiplier(Lcom/shatteredpixel/shatteredpixeldungeon/actors/Char;)F", at = @At("RETURN"), cancellable = true)
     private static void spdBridge$adjustMultiplier(Char target, CallbackInfoReturnable<Float> cir) {
         cir.setReturnValue(cir.getReturnValue() * EquipmentHooks.ringMultiplier(target, Stat.DAMAGE_TAKEN));
     }
@@ -84,7 +89,7 @@ abstract class EquipmentRingTenacityMixin {
 
 @Mixin(value = RingOfWealth.class, remap = false)
 abstract class EquipmentRingWealthMixin {
-    @Inject(method = "dropChanceMultiplier", at = @At("RETURN"), cancellable = true)
+    @Inject(method = "dropChanceMultiplier(Lcom/shatteredpixel/shatteredpixeldungeon/actors/Char;)F", at = @At("RETURN"), cancellable = true)
     private static void spdBridge$adjustMultiplier(Char target, CallbackInfoReturnable<Float> cir) {
         cir.setReturnValue(cir.getReturnValue() * EquipmentHooks.ringMultiplier(target, Stat.LOOT));
     }
@@ -92,11 +97,11 @@ abstract class EquipmentRingWealthMixin {
 
 @Mixin(value = RingOfForce.class, remap = false)
 abstract class EquipmentRingForceMixin {
-    @Inject(method = "armedDamageBonus", at = @At("RETURN"), cancellable = true)
-    private static void spdBridge$adjustBonus(Char target, CallbackInfoReturnable<Integer> cir) {
+    @Inject(method = "armedDamageBonus(Lcom/shatteredpixel/shatteredpixeldungeon/actors/Char;Lcom/shatteredpixel/shatteredpixeldungeon/items/KindOfWeapon;)I", at = @At("RETURN"), cancellable = true)
+    private static void spdBridge$adjustBonus(Char target, KindOfWeapon wep, CallbackInfoReturnable<Integer> cir) {
         cir.setReturnValue(cir.getReturnValue() + Math.round(EquipmentHooks.ringBonus(target, Stat.MELEE_DAMAGE, true)));
     }
-    @Inject(method = "damageRoll", at = @At("RETURN"), cancellable = true)
+    @Inject(method = "damageRoll(Lcom/shatteredpixel/shatteredpixeldungeon/actors/hero/Hero;)I", at = @At("RETURN"), cancellable = true)
     private static void spdBridge$unarmedBonus(Hero target, CallbackInfoReturnable<Integer> cir) {
         cir.setReturnValue(cir.getReturnValue() + Math.round(EquipmentHooks.ringBonus(target, Stat.MELEE_DAMAGE, true)));
     }
@@ -117,18 +122,28 @@ abstract class EquipmentRingElementsMixin {
     }
 }
 
-@Mixin(value = RingOfEnergy.class, remap = false)
-abstract class EquipmentRingEnergyMixin {
-    @Inject(method = "wandChargeMultiplier", at = @At("RETURN"), cancellable = true)
-    private static void spdBridge$wandRecharge(Char target, CallbackInfoReturnable<Float> cir) {
-        cir.setReturnValue(cir.getReturnValue() * EquipmentHooks.chargeMultiplier(target, Stat.WAND_CHARGE));
-    }
-    @Inject(method = "artifactChargeMultiplier", at = @At("RETURN"), cancellable = true)
+@Mixin(value = Artifact.class, remap = false)
+abstract class EquipmentArtifactChargeMixin {
+    @Inject(method = "rechargeSpeedMultiplier(Lcom/shatteredpixel/shatteredpixeldungeon/actors/Char;)F", at = @At("RETURN"), cancellable = true)
     private static void spdBridge$artifactRecharge(Char target, CallbackInfoReturnable<Float> cir) {
         cir.setReturnValue(cir.getReturnValue() * EquipmentHooks.chargeMultiplier(target, Stat.ARTIFACT_CHARGE));
     }
-    @Inject(method = "armorChargeMultiplier", at = @At("RETURN"), cancellable = true)
-    private static void spdBridge$armorRecharge(Char target, CallbackInfoReturnable<Float> cir) {
-        cir.setReturnValue(cir.getReturnValue() * EquipmentHooks.chargeMultiplier(target, Stat.ARMOR_CHARGE));
+}
+
+@Mixin(value = Wand.Charger.class, remap = false)
+abstract class EquipmentWandChargeMixin {
+    @Redirect(method = "recharge()V", at = @At(value = "INVOKE",
+            target = "Lcom/shatteredpixel/shatteredpixeldungeon/items/rings/RingOfEnergy;rechargeSpeedMultiplier(Lcom/shatteredpixel/shatteredpixeldungeon/actors/Char;)F"))
+    private float spdBridge$wandRecharge(Char target) {
+        return RingOfEnergy.rechargeSpeedMultiplier(target) * EquipmentHooks.chargeMultiplier(target, Stat.WAND_CHARGE);
+    }
+}
+
+@Mixin(value = ClassArmor.Charger.class, remap = false)
+abstract class EquipmentArmorChargeMixin {
+    @Redirect(method = "act()Z", at = @At(value = "INVOKE",
+            target = "Lcom/shatteredpixel/shatteredpixeldungeon/items/rings/RingOfEnergy;rechargeSpeedMultiplier(Lcom/shatteredpixel/shatteredpixeldungeon/actors/Char;)F"))
+    private float spdBridge$armorRecharge(Char target) {
+        return RingOfEnergy.rechargeSpeedMultiplier(target) * EquipmentHooks.chargeMultiplier(target, Stat.ARMOR_CHARGE);
     }
 }
